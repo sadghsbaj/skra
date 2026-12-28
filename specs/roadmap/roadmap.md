@@ -56,24 +56,24 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M5 — Erster Client: Native Android-App (Kotlin + Jetpack Compose + Material 3 Expressive)
-*(Hinweis: Android steht bewusst als erster Client vor Desktop, um unseren Primärfokus ab Tag 1 erstklassig abzusichern und Mobile-Second-Class-Schulden zu vermeiden. Reihenfolge M5/M6 bleibt bei Bedarf frei tauschbar.)*
-**App:** `apps/android/`
-- Native Kotlin + Jetpack Compose + Material 3 Expressive (`1.5+`, Dynamic Color, `MaterialTheme.motionScheme`, `SharedTransitionLayout`, `en` + `de` via `strings.xml`).
-- Adaptive Architektur (`NavigationSuiteScaffold`, `ListDetailPaneScaffold`) für Smartphones (Listen-/Karten-Default + Formular-Bottom-Sheet + 1-Tap-Grid mit Sticky-Spalte & Predictive-Back-Schutz), Tablets (Master-Detail + Split-Screen-Resilienz) und Android-Laptops (Desktop Windowing, `captionBar`, Multi-Instance, Hover, Rechtsklick, volle Keyboard-Shortcuts).
-- Volle Schema-, Formel-, View- und Dashboard-Bearbeitung offline auf dem Gerät (keine Companion-Degradierung).
-- Zero-Permission Photo Picker & SAF (Import/Export/Backup), Glance-Widgets, App-Shortcuts, Share-Sheet-Intake (`ACTION_SEND`).
-- **Performance-Gate:** Baseline Profiles + R8 Full Mode + Macrobenchmark auf Budget-Hardware (< 500 ms Kaltstart, 60/120 fps).
-
----
-
-## M6 — Zweiter Client: Desktop-App (Tauri v2 — Windows, Linux, macOS)
+## M5 — Erster Client: Desktop-App (Tauri v2 — Windows, Linux, macOS)
+*(Bewusst vor Android: schneller UI-/DevTools-/HMR-Iterationszyklus und sofortiges lokales Dogfooding gegen den fertigen Rust-Core. Android bleibt durch das NDK-Cross-Compile-Gate ab M3 sowie Render-IR/UniFFI ab M4 von Anfang an erstklassig abgesichert.)*
 **App:** `apps/desktop/`
 - Tauri v2 + `tauri-specta` v2 (gepinnte Versionen) gegen denselben Rust-Core.
 - React 19 (React Compiler) + TypeScript, TanStack Table + TanStack Virtual, TanStack Query, Zustand v5 (Tabs, Split-Panes, Detail-Drawer, History), React Aria Components (`en` + `de`), Vanilla CSS Modules + generierte M3-Token-Variablen.
 - `Ctrl+K` Command Palette (React Aria `Dialog` + `Autocomplete`), `motion/react` (mit gemeinsamen Spring-Tokens, `NumberFlow`, `Torph`, `prefers-reduced-motion`).
 - Pointer-Event-DnD (`dnd-kit` für Listen/Spalten/Kanban + eigener Pointer-Events-/XState-v5-Controller für das 2D-Dashboard-Grid gegen die Rust-Reflow-Engine; OS-File-Drops via Tauri v2).
-- Interne Dev-Gallery & **Cross-Platform Golden Visual Tests** (Android Roborazzi/Paparazzi vs. Desktop Playwright gegen dieselbe Render-IR).
+- Interne Dev-Gallery & Playwright-E2E-/Screenshot-Tests gegen die Render-IR.
+
+---
+
+## M6 — Zweiter Client: Native Android-App (Kotlin + Jetpack Compose + Material 3 Expressive)
+**App:** `apps/android/`
+- Native Kotlin + Jetpack Compose + Material 3 Expressive (`1.5+`, Dynamic Color, `MaterialTheme.motionScheme`, `SharedTransitionLayout`, `en` + `de` via `strings.xml`) direkt gegen die bereits verifizierte `skra-ffi`- & Render-IR-Schicht.
+- Adaptive Architektur (`NavigationSuiteScaffold`, `ListDetailPaneScaffold`) für Smartphones (Listen-/Karten-Default + Formular-Bottom-Sheet + 1-Tap-Grid mit Sticky-Spalte & Predictive-Back-Schutz), Tablets (Master-Detail + Split-Screen-Resilienz) und Android-Laptops (Desktop Windowing, `captionBar`, Multi-Instance, Hover, Rechtsklick, volle Keyboard-Shortcuts).
+- Volle Schema-, Formel-, View- und Dashboard-Bearbeitung offline auf dem Gerät (keine Companion-Degradierung).
+- Zero-Permission Photo Picker & SAF (Import/Export/Backup), Glance-Widgets, App-Shortcuts, Share-Sheet-Intake (`ACTION_SEND`).
+- **Performance- & Paritäts-Gate:** Baseline Profiles + R8 Full Mode + Macrobenchmark auf Budget-Hardware (< 500 ms Kaltstart, 60/120 fps) sowie **Cross-Platform Golden Visual Tests** (Android Roborazzi/Paparazzi vs. Desktop Playwright gegen dieselbe Render-IR).
 
 ---
 
