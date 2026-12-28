@@ -1,47 +1,42 @@
 # Skra
 
-> Local-first, high-performance relational database & dashboard platform powered by Rust + SQLite — built for native Android (Material 3 Expressive) and cross-platform Desktop (Tauri).
+Local-first relational database engine and application built with Rust and SQLite, targeting native Android (Kotlin, Jetpack Compose, Material 3 Expressive) and Desktop (Tauri).
 
-*From Old Norse / Icelandic **skrá** — record, registry, catalog, file.*
+From Old Norse / Icelandic *skrá* (record, registry, file).
 
-## Core Principles
+## Goals
 
-- **Local-first & zero lock-in:** Your databases live locally as standard SQLite-backed `.skra` files with first-class export (SQLite, CSV, Excel, reports).
-- **Memory-safe Rust core:** Single source of truth for storage, migrations, queries, sandboxed JS scripting, CRDT sync, and dashboard Render-IR.
-- **Native Android first:** Built for Kotlin + Jetpack Compose + Material 3 Expressive across phones, tablets, and Android laptops — plus Tauri v2 Desktop (Windows, Linux, macOS).
-- **No forced cloud, seamless multi-device sync:** Transport-independent cell-level CRDT/HLC engine supporting automatic LAN P2P sync and bring-your-own storage connectors.
-- **AI-native by design:** Clean command layer, standard JavaScript scripting with schema-generated `.d.ts` definitions, and strict declarative JSON view schemas (no bundled local LLM bloat).
+- Local `.skra` database files backed by SQLite, with full data export (SQLite, CSV, Excel, reports).
+- Shared memory-safe Rust core for storage, migrations, queries, sandboxed JavaScript scripting, sync, and view rendering IR.
+- Native Android client (phones, tablets, Android laptops) and cross-platform Desktop client (Windows, Linux, macOS).
+- Multi-device sync without mandatory cloud (LAN peer-to-peer and pluggable bring-your-own storage connectors).
+- Clean command interfaces and standard formats (JavaScript, typed JSON schemas) suitable for both users and AI tooling.
 
-## Repository Layout
+## Layout
 
 ```text
-├── crates/
-│   ├── skra-model/      # Domain types, UUIDv7 IDs, HLC timestamps, schema & Render-IR contracts
-│   ├── skra-storage/    # SQLite engine, transactional migrations, integrity checks, export
-│   ├── skra-query/      # Query planner, keyset pagination, formula dependency DAG
-│   ├── skra-script/     # Sandboxed JS runtime abstraction
-│   ├── skra-sync/       # Cell-level CRDT operation log & deterministic conflict resolution
-│   ├── skra-ffi/        # Coarse-grained UniFFI facade for native Android
-│   └── skra-cli/        # CLI & agentic automation entrypoint
-├── xtask/               # Tiered verification & workspace automation runner
-├── schemas/             # Shared JSON Schemas & M3 Expressive design tokens
-├── apps/                # Native Android & Tauri Desktop clients (added in upcoming milestones)
-└── specs/               # Architecture Decision Records (ADRs), specs, roadmap, and plans
+crates/
+  skra-model/     Domain types, UUIDv7 IDs, HLC timestamps, schema & Render-IR contracts
+  skra-storage/   SQLite storage, migrations, integrity checks, import/export
+  skra-query/     Query execution, keyset pagination, formula dependency DAG
+  skra-script/    Sandboxed JS runtime abstraction
+  skra-sync/      Cell-level CRDT operation log and conflict resolution
+  skra-ffi/       Coarse-grained UniFFI boundary for Android
+  skra-cli/       CLI and automation entrypoint
+xtask/            Workspace verification runner (tier1, tier2, tier3)
+schemas/          Shared JSON Schemas and design tokens
+apps/             Client apps (Android, Desktop — added in later milestones)
+specs/            ADRs, architecture specs, and implementation plans
 ```
 
-## Quick Verification
+## Development
 
 ```bash
-# Tier 1: Fast local gate (rustfmt, clippy -D warnings, tests)
-cargo tier1
-
-# Tier 2: Pre-push gate (Tier 1 + doc-tests + cargo-deny/cargo-audit if installed)
-cargo tier2
-
-# CLI smoke check
-cargo run -p skra-cli -- info
+cargo tier1                    # Format check, clippy (-D warnings), unit tests
+cargo tier2                    # Tier 1 + doc-tests + cargo-deny/cargo-audit
+cargo run -p skra-cli -- info  # CLI check
 ```
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).
