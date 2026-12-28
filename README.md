@@ -6,7 +6,7 @@ From Old Norse / Icelandic *skrá* (record, registry, file).
 
 ## Goals
 
-- Local `.skra` database files backed by SQLite, with full data export (SQLite, CSV, Excel, reports).
+- Local SQLite-backed databases (`data.sqlite` + content-addressed blob storage), portable `.skra` archive export, and full data export (SQLite, CSV, Excel, reports).
 - Shared memory-safe Rust core for storage, migrations, queries, sandboxed JavaScript scripting, sync, and view rendering IR.
 - Native Android client (phones, tablets, Android laptops) and cross-platform Desktop client (Windows, Linux, macOS).
 - Multi-device sync without mandatory cloud (LAN peer-to-peer and pluggable bring-your-own storage connectors).

@@ -11,10 +11,24 @@ specs/
 ├── README.md              # Diese Übersicht & Arbeitsweise
 ├── braindumps/            # Ungefilterte Ideen, Visionen & Diskussionsgrundlagen
 │   └── 001-initial-vision.md
+├── research/              # Markt-, Nutzer-, UX- & Wettbewerbsstudien
+│   ├── 00-synthesis.md
+│   ├── 01-ninox-filemaker-classics.md
+│   ├── 02-modern-tables-and-oss.md
+│   ├── 03-local-first-and-pkm.md
+│   ├── 04-mobile-and-android-ux.md
+│   └── 05-scripting-reports-sync-ai.md
 ├── adrs/                  # Architecture Decision Records (warum wir X statt Y gewählt haben)
+│   ├── 0001-stack-monorepo-and-rendering.md
+│   ├── 0002-sqlite-data-model-and-migrations.md
+│   ├── 0003-sync-and-encryption.md
+│   ├── 0004-scripting-formulas-and-mobile-efficiency.md
+│   └── 0005-views-reports-i18n-and-parsing.md
 ├── architecture/          # Technische System-, Datenmodell-, Security- & Schnittstellen-Specs
 ├── roadmap/               # Phasen & Milestones
+│   └── roadmap.md
 └── plans/                 # Konkrete, ausführbare Umsetzungspläne pro Milestone/Feature
+    └── 0001-base-scaffold.md
 ```
 
 ## Rollenverteilung & Arbeitsweise
@@ -26,6 +40,12 @@ specs/
 
 ## Aktueller Stand
 
-- **Projektname & Lizenz:** **Skra** (`Apache-2.0`) — festgehalten in [ADR-0001](adrs/0001-stack-monorepo-and-rendering.md).
-- **Phase 1 – Basis-Scaffold:** Abgeschlossen gemäß [Plan 0001](plans/0001-base-scaffold.md) (`cargo tier2` grün, 0 Warnings).
-- **Nächste Schritte:** ADR-0002 (SQLite-Datenmodell & Migrationen), ADR-0003 (Sync-OpLog & HLC), ADR-0004 (JS-Runtime-Spike mit QuickJS-ng), danach Roadmap & Milestone 1.
+- **Projektname & Lizenz:** **Skra** (`Apache-2.0`) — [ADR-0001](adrs/0001-stack-monorepo-and-rendering.md).
+- **Architektur-Fundament (ADRs abgeschlossen):**
+  - [ADR-0001](adrs/0001-stack-monorepo-and-rendering.md) — Stack, Monorepo, Render-IR, Motion & Tiered Gates
+  - [ADR-0002](adrs/0002-sqlite-data-model-and-migrations.md) — Ordner-Bundle, Tiered Blobs, SQLite-Schema & Migrationen
+  - [ADR-0003](adrs/0003-sync-and-encryption.md) — Sync-OpLog, HLC, PQ-Verschlüsselung & 4 Schutzschilde
+  - [ADR-0004](adrs/0004-scripting-formulas-and-mobile-efficiency.md) — QuickJS-ng, Sandbox, Formel-DAG, `.d.ts` & Mobile-Effizienz
+  - [ADR-0005](adrs/0005-views-reports-i18n-and-parsing.md) — Views, Widget-Linking, Find Mode, Typst-Reports, i18n & AI-Grenzen
+- **Markt- & Nutzerstudie:** [specs/research/00-synthesis.md](research/00-synthesis.md) (5 Einzelstudien).
+- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0 abgeschlossen → nächster Schritt: Plan & Umsetzung **M1: Storage-Kern & Migrationen**).

@@ -22,7 +22,8 @@ Gesucht waren: ein unverwechselbarer Name, eine passende Open-Source-Lizenz, ein
 - Herkunft: Altnordisch / Isländisch *skrá* (Register, Datensatz, Chronik, Datei).
 - Kurz, international eindeutig aussprech- und schreibbar, kollisionsfrei im DB-Ökosystem.
 - Konventionen:
-  - Dateiformat: `*.skra` (SQLite-basiert)
+  - Arbeitsformat: Ordner-Bundle (`data.sqlite` + `blobs/` + `manifest.json`, Details in ADR-0002)
+  - Portables Archiv-/Exportformat: `*.skra` (ZIP-Container)
   - CLI-Binary: `skra`
   - Rust-Crates: `skra-*`
 
@@ -30,9 +31,17 @@ Gesucht waren: ein unverwechselbarer Name, eine passende Open-Source-Lizenz, ein
 - Permissiv, wirtschafts- und contributor-freundlich, inkl. explizitem Patentschutz — Standard im Rust- und Infrastruktur-Ökosystem.
 
 ### 3. Plattform- & Tech-Stack
-- **Shared Core:** **Rust** (Edition 2024, Memory-Safe, `#![forbid(unsafe_code)]` in allen Pure-Rust-Core-Crates) + **SQLite** (WAL-Modus, `PRAGMA foreign_keys = ON`, echte physische SQLite-Tabellen + Metadaten-Katalog, UUIDv7-IDs).
+- **Shared Core:** **Rust** (Edition 2024, Memory-Safe, `#![forbid(unsafe_code)]` in allen Pure-Rust-Core-Crates) + **SQLite via `rusqlite` (`bundled`)** (WAL-Modus, `PRAGMA foreign_keys = ON`, echte physische SQLite-Tabellen + Metadaten-Katalog, UUIDv7-IDs).
 - **Android UI:** Native **Kotlin + Jetpack Compose + Material 3 Expressive** (stabil seit Compose Material 3 `1.5.0`), angebunden an den Rust-Core über **UniFFI** (bevorzugt nativer JNI-Backend-Pfad, grobgranulare gebatchte/gefensterte FFI-Grenze).
-- **Desktop UI:** **Tauri v2** (Windows, Linux, macOS) — nutzt denselben Rust-Core direkt ohne Netzwerk-Overhead.
+- **Desktop UI:** **Tauri v2** (Windows, Linux, macOS) — dünner UI-Client über demselben Rust-Core:
+  - **IPC-Bridge:** `tauri-specta` v2 (gepinnte Versionen) für End-to-End-typsichere TypeScript-Bindings für Commands & Events.
+  - **UI-Basis:** **React 19 + TypeScript** (mit React Compiler), **TanStack Table + TanStack Virtual**, **TanStack Query** (Read-Cache über Tauri IPC, invalidiert über Rust-Core-Events), **Zustand v5** (Client-UI- & Tab-/Split-Pane-Navigation-State inkl. History; kein React Router, kein `dockview-react` zum Start).
+  - **Komponenten & Command Palette:** **React Aria Components** (inkl. `<Form>` mit Rust-Validierungsfehlern und eigener `Ctrl+K`-Command-Palette auf Basis von `Dialog` + `Autocomplete` + `ListBox` statt `cmdk`).
+  - **Styling:** Ausschließlich **natives modernes CSS** (CSS Modules + `@layer` + Nesting + CSS Custom Properties aus `schemas/tokens/`) — kein Tailwind, kein Mix zweier Styling-Systeme.
+  - **State-Machines & Verzicht auf unnötige Layer:** **Gezieltes XState v5** ausschließlich für komplexe UI-Interaktions-Automaten (Inline-Grid-Editor, Dashboard-Drag-and-Drop-Builder, Sync-Pairing-Flow). Kein Effect-TS, kein Zod (Typen über `tauri-specta`, Geschäftsvalidierung zentral in Rust), kein React Hook Form, kein Storybook (stattdessen kleine interne Dev-Gallery für Komponenten & Visual-Tests).
+  - **Drag & Drop (Pointer-Events, kein natives HTML5-DnD wegen Linux-WebKitGTK/Wayland-Quirks):** `dnd-kit` für Listen/Spalten/Kanban/Sidebar + eigener Pointer-Events-/XState-Controller für das 2D-Dashboard-Grid (mit gemeinsamer Reflow-/Kollisionslogik im Rust-Core); OS-Datei-Drops über Tauri-v2-Events.
+  - **Motion & Morphs:** `motion/react` (Spring-Physik + `layout`/`layoutId`-Morphs) auf Basis gemeinsamer Motion-Tokens aus `schemas/tokens/` (gespiegelt zu Android `MaterialTheme.motionScheme`: Spatial vs. Effects Springs), ergänzt durch `NumberFlow` (KPI-/Aggregations-Zahlen) und `Torph` (Status-/Text-Morphs) — strikt nur auf strukturellen UI-Elementen, niemals auf virtualisierten Tabellenzellen; `prefers-reduced-motion` verpflichtend.
+- **Zukünftige Clients (nicht im aktuellen Scope, aber durch Architektur vorbereitet):** Durch den plattformagnostischen Rust-Core und UniFFI sind spätere native Clients (z. B. iOS/iPadOS via SwiftUI oder natives Windows) ohne Core-Umbau möglich.
 - **Scripting:** Standard-**JavaScript** (keine proprietäre DSL), gekapselt hinter einem `ScriptRuntime`-Trait; primäre Evaluierung mit **QuickJS-ng (`rquickjs`)** inkl. strenger Memory-/Timeout-Sandbox und schema-generierten `.d.ts`-Typdefinitionen für Menschen & KI.
 - **Sync-Fundament:** Transportunabhängiger Sync-Kern im Rust-Core (Operation Log + Hybrid Logical Clocks + zellenbasiertes CRDT-Merging + Konflikt-Historie), nutzbar sowohl über **LAN/WLAN-P2P (mDNS + E2E-Verschlüsselung)** als auch über **optionale BYO-Cloud-/Storage-Konnektoren** (WebDAV, S3, Nextcloud, lokaler Sync-Ordner etc.).
 - **AI-Native Architektur:** Kein gebündeltes lokales LLM; stattdessen läuft jede Mutation über eine einheitliche **Command/Action-Schicht** im Core (für UI + Undo/Redo, JS-Skripte, CLI/MCP und später optionales BYOK mit Preview/Approval).
@@ -62,7 +71,7 @@ Gesucht waren: ein unverwechselbarer Name, eine passende Open-Source-Lizenz, ein
 ### 5. Konsistentes Dashboard-Rendering zwischen Android & Desktop
 - **Kein HTML/CSS-Rendering für interaktive Dashboards.** Stattdessen ein strikt typisiertes **deklaratives JSON-Komponentenschema** (`schemas/`).
 - **Render-IR im Rust-Core:** Rust löst Queries, Formeln, Aggregationen, Locale-Formatierung, bedingte Formatierung und das logische 12-Spalten-Grid (inkl. deterministischer Reflow-Regeln für schmale Bildschirme) vollständig auf. Beide Clients rendern exakt dieselbe Render-IR.
-- **Gemeinsame Design-Tokens (M3 Expressive):** Eine gemeinsame Token-Definition mappt auf Android direkt auf natives Material 3 Expressive + Dynamic Color und auf Desktop auf identische CSS-Variablen.
+- **Gemeinsame Design- & Motion-Tokens (M3 Expressive):** Eine gemeinsame Token-Definition (Farbrollen, Abstände, Radien, Typografie sowie Spatial- & Effects-Spring-Parameter) mappt auf Android direkt auf natives Material 3 Expressive (`Dynamic Color`, `MaterialTheme.motionScheme`, `SharedTransitionLayout`) und auf Desktop auf identische CSS-Variablen + `motion/react`-Springs.
 - **Charts als Vektor-Szene aus Rust:** Diagramme werden im Core als theming-fähige Vektor-Szene berechnet und auf Android (`Canvas`) und Desktop (`<svg>`) pixelgenau identisch gezeichnet.
 - **Druck/PDF-Reports:** Separates Dokument-Format (Evaluierung **Typst** vs. HTML→PDF in eigenem ADR).
 
