@@ -1,0 +1,10 @@
+[package]
+name = "skra-model"
+description = "Core domain types, schema primitives, HLC timestamps, and Render-IR contracts for Skra."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

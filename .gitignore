@@ -1,0 +1,39 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+mutants.out*/
+fuzz/artifacts/
+fuzz/corpus/
+
+# SQLite / local test databases
+*.skra
+*.skra-wal
+*.skra-shm
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Desktop / Tauri / Node
+node_modules/
+dist/
+.pnpm-store/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+[package]
+name = "skra-query"
+description = "Query planner, keyset pagination, filtering/sorting, and formula dependency DAG for Skra."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+skra-model.workspace = true
+
+[lints]
+workspace = true

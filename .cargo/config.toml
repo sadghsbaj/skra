@@ -1,0 +1,5 @@
+[alias]
+xtask = "run --package xtask --"
+tier1 = "run --package xtask -- tier1"
+tier2 = "run --package xtask -- tier2"
+tier3 = "run --package xtask -- tier3"

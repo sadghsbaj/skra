@@ -1,0 +1,10 @@
+[package]
+name = "skra-ffi"
+description = "Coarse-grained FFI boundary (UniFFI) exposing the Skra Rust core to native Android."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

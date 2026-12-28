@@ -1,0 +1,13 @@
+[package]
+name = "skra-storage"
+description = "SQLite storage engine, transactional migrations, integrity verification, and export for Skra."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+skra-model.workspace = true
+
+[lints]
+workspace = true

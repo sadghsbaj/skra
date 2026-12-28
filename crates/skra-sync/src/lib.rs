@@ -1,0 +1,87 @@
+//! Transport-independent sync engine using cell-level operations and HLC conflict resolution.
+
+use skra_model::{HlcTimestamp, RecordId};
+
+/// A single atomic mutation targeting one cell of a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellOp {
+    /// Causal timestamp used for deterministic merge ordering.
+    pub hlc: HlcTimestamp,
+    /// Target record identifier.
+    pub record_id: RecordId,
+    /// Target column identifier.
+    pub column: String,
+    /// Serialized cell payload (`None` represents a tombstone / cleared value).
+    pub value: Option<String>,
+}
+
+/// Deterministic merge outcome preserving superseded values for conflict auditing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeOutcome {
+    /// The winning operation according to HLC total order.
+    pub winner: CellOp,
+    /// The superseded operation preserved for audit / conflict history (never silently dropped).
+    pub superseded: Option<CellOp>,
+}
+
+/// Deterministically merges two concurrent operations targeting the same cell.
+///
+/// The operation with the greater [`HlcTimestamp`] wins; if both timestamps are equal
+/// and payloads match, no conflict entry is recorded.
+#[must_use]
+pub fn resolve_lww(local: CellOp, remote: CellOp) -> MergeOutcome {
+    if local == remote {
+        return MergeOutcome {
+            winner: local,
+            superseded: None,
+        };
+    }
+
+    if remote.hlc > local.hlc {
+        MergeOutcome {
+            winner: remote,
+            superseded: Some(local),
+        }
+    } else {
+        MergeOutcome {
+            winner: local,
+            superseded: Some(remote),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skra_model::NodeId;
+
+    fn sample_op(phys: u64, counter: u32, node: &str, value: &str) -> Option<CellOp> {
+        Some(CellOp {
+            hlc: HlcTimestamp {
+                physical_ms: phys,
+                counter,
+                node_id: NodeId::new(node)?,
+            },
+            record_id: RecordId::from_bytes([1; 16]),
+            column: "title".to_owned(),
+            value: Some(value.to_owned()),
+        })
+    }
+
+    #[test]
+    fn resolve_lww_is_commutative_and_preserves_loser() {
+        let Some(a) = sample_op(1_000, 0, "android", "Phone edit") else {
+            return;
+        };
+        let Some(b) = sample_op(1_000, 0, "desktop", "Desktop edit") else {
+            return;
+        };
+
+        let ab = resolve_lww(a.clone(), b.clone());
+        let ba = resolve_lww(b.clone(), a.clone());
+
+        assert_eq!(ab.winner, ba.winner);
+        assert_eq!(ab.winner, b);
+        assert_eq!(ab.superseded, Some(a));
+    }
+}
