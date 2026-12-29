@@ -1,0 +1,425 @@
+//! Query-time SQLite scalar functions, exact `i128` decimal aggregates, and Unicode
+//! case-insensitive collation (`SKRA_NOCASE`).
+//!
+//! Registered strictly on read-only query connections — never persisted in table/index DDL
+//! so external SQLite tools remain 100% compatible with `data.sqlite` (ADR-0002).
+
+use core::cmp::Ordering;
+use std::panic::RefUnwindSafe;
+
+use rusqlite::Connection;
+use rusqlite::functions::{Aggregate, Context, FunctionFlags};
+use skra_model::{Decimal, IsoDate, Weekday};
+
+use crate::error::QueryError;
+
+/// Query-time Unicode case-insensitive collation name.
+pub const SKRA_NOCASE_COLLATION: &str = "SKRA_NOCASE";
+
+/// Encodes a signed `i128` into a 16-byte big-endian `BLOB` whose unsigned bytewise
+/// (`memcmp`) order matches exact mathematical `i128` order (including negatives).
+#[must_use]
+pub fn encode_order_preserving_i128(val: i128) -> Vec<u8> {
+    let flipped = u128::from_be_bytes(val.to_be_bytes()) ^ (1u128 << 127);
+    flipped.to_be_bytes().to_vec()
+}
+
+/// Decodes a 16-byte order-preserving `BLOB` back into a signed `i128`.
+///
+/// # Errors
+/// Returns [`QueryError::CorruptedResult`] if `bytes.len() != 16`.
+pub fn decode_order_preserving_i128(bytes: &[u8]) -> Result<i128, QueryError> {
+    let arr: [u8; 16] = bytes.try_into().map_err(|_| {
+        QueryError::CorruptedResult(format!(
+            "expected 16-byte order-preserving i128 blob, got {} bytes",
+            bytes.len()
+        ))
+    })?;
+    let flipped = u128::from_be_bytes(arr);
+    Ok(i128::from_be_bytes(
+        (flipped ^ (1u128 << 127)).to_be_bytes(),
+    ))
+}
+
+/// Unicode case-insensitive comparison with an allocation-free ASCII fast path.
+#[must_use]
+pub fn cmp_unicode_nocase(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ab, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// Exact half-to-even (banker's) division of `sum / count` for `count > 0`.
+#[must_use]
+pub fn div_round_half_to_even(sum: i128, count: i128) -> i128 {
+    let q = sum / count;
+    let r = sum % count;
+    if r == 0 {
+        return q;
+    }
+    let abs_r = r.unsigned_abs();
+    let abs_c = count.unsigned_abs();
+    let doubled = abs_r.saturating_mul(2);
+    let step: i128 = if sum >= 0 { 1 } else { -1 };
+    match doubled.cmp(&abs_c) {
+        Ordering::Greater => q + step,
+        Ordering::Less => q,
+        Ordering::Equal => {
+            if q % 2 != 0 {
+                q + step
+            } else {
+                q
+            }
+        }
+    }
+}
+
+/// Registers Skra's query-time collation and functions on a read-only SQLite connection.
+///
+/// # Errors
+/// Returns [`QueryError::Sqlite`] if any function or collation registration fails.
+#[allow(clippy::too_many_lines)]
+pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
+    conn.create_collation(SKRA_NOCASE_COLLATION, cmp_unicode_nocase)?;
+
+    let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+
+    conn.create_scalar_function("skra_contains", 3, det, |ctx| {
+        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+            return Ok(None::<i64>);
+        };
+        let Some(needle) = ctx.get::<Option<String>>(1)? else {
+            return Ok(None::<i64>);
+        };
+        let case_sensitive = ctx.get::<i64>(2)? != 0;
+        let matched = if case_sensitive {
+            haystack.contains(&needle)
+        } else if haystack.is_ascii() && needle.is_ascii() {
+            contains_ascii_ci(&haystack, &needle)
+        } else {
+            haystack.to_lowercase().contains(&needle.to_lowercase())
+        };
+        Ok(Some(i64::from(matched)))
+    })?;
+
+    conn.create_scalar_function("skra_starts_with", 3, det, |ctx| {
+        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+            return Ok(None::<i64>);
+        };
+        let Some(prefix) = ctx.get::<Option<String>>(1)? else {
+            return Ok(None::<i64>);
+        };
+        let case_sensitive = ctx.get::<i64>(2)? != 0;
+        let matched = if case_sensitive {
+            haystack.starts_with(&prefix)
+        } else if haystack.is_ascii() && prefix.is_ascii() {
+            haystack.len() >= prefix.len()
+                && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        } else {
+            haystack.to_lowercase().starts_with(&prefix.to_lowercase())
+        };
+        Ok(Some(i64::from(matched)))
+    })?;
+
+    conn.create_scalar_function("skra_ends_with", 3, det, |ctx| {
+        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+            return Ok(None::<i64>);
+        };
+        let Some(suffix) = ctx.get::<Option<String>>(1)? else {
+            return Ok(None::<i64>);
+        };
+        let case_sensitive = ctx.get::<i64>(2)? != 0;
+        let matched = if case_sensitive {
+            haystack.ends_with(&suffix)
+        } else if haystack.is_ascii() && suffix.is_ascii() {
+            haystack.len() >= suffix.len()
+                && haystack.as_bytes()[haystack.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
+        } else {
+            haystack.to_lowercase().ends_with(&suffix.to_lowercase())
+        };
+        Ok(Some(i64::from(matched)))
+    })?;
+
+    conn.create_scalar_function("skra_contains_folded", 2, det, |ctx| {
+        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+            return Ok(None::<i64>);
+        };
+        let Some(needle) = ctx.get::<Option<String>>(1)? else {
+            return Ok(None::<i64>);
+        };
+        let matched = fold_diacritics_lower(&haystack).contains(&fold_diacritics_lower(&needle));
+        Ok(Some(i64::from(matched)))
+    })?;
+
+    conn.create_scalar_function("skra_dec_fmt", 2, det, |ctx| {
+        let Some(scaled) = ctx.get::<Option<i64>>(0)? else {
+            return Ok(None::<String>);
+        };
+        let scale_i64 = ctx.get::<i64>(1)?;
+        let scale = u8::try_from(scale_i64).unwrap_or(0);
+        match Decimal::from_scaled_i64(scaled, scale) {
+            Ok(d) => Ok(Some(d.to_string())),
+            Err(_) => Ok(None::<String>),
+        }
+    })?;
+
+    conn.create_scalar_function("skra_week_bucket", 4, det, |ctx| {
+        let is_ms = ctx.get::<i64>(1)? != 0;
+        let offset_min = ctx.get::<i64>(2)?;
+        let week_start_sun = ctx.get::<i64>(3)? != 0;
+        let date = if is_ms {
+            let Some(ms) = ctx.get::<Option<i64>>(0)? else {
+                return Ok(None::<String>);
+            };
+            let shifted_ms = ms.saturating_add(offset_min.saturating_mul(60_000));
+            let days = i32::try_from(shifted_ms.div_euclid(86_400_000)).unwrap_or(0);
+            let Ok(d) = IsoDate::from_days_since_epoch(days) else {
+                return Ok(None::<String>);
+            };
+            d
+        } else {
+            let Some(raw) = ctx.get::<Option<String>>(0)? else {
+                return Ok(None::<String>);
+            };
+            let Ok(d) = raw.parse::<IsoDate>() else {
+                return Ok(None::<String>);
+            };
+            d
+        };
+        Ok(Some(format_week_bucket(date, week_start_sun)))
+    })?;
+
+    conn.create_aggregate_function("skra_dec_sum", 1, det, DecSumAggregate)?;
+    conn.create_aggregate_function("skra_dec_avg", 1, det, DecAvgAggregate)?;
+
+    Ok(())
+}
+
+/// Folds case and common Latin diacritics (plus combining marks) to align with FTS5
+/// `unicode61 remove_diacritics 2`.
+#[must_use]
+pub fn fold_diacritics_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let folded = match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' => 'e',
+            'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+            'ñ' | 'ń' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ž' | 'ź' | 'ż' => 'z',
+            'š' | 'ś' => 's',
+            'ł' => 'l',
+            other => other,
+        };
+        out.push(folded);
+    }
+    out
+}
+
+/// Formats `date` as an ISO-8601 week (`YYYY-Www`, Monday start) or Sunday-anchored week bucket.
+#[must_use]
+pub fn format_week_bucket(date: IsoDate, week_start_sun: bool) -> String {
+    if !week_start_sun {
+        // ISO-8601 week: week belongs to the year containing its Thursday.
+        let mon = date.start_of_week(Weekday::Mon).unwrap_or(date);
+        let thu = mon.add_days(3).unwrap_or(mon);
+        let iso_year = thu.year();
+        let jan4 = IsoDate::new(iso_year, 1, 4).unwrap_or(thu);
+        let week1_mon = jan4.start_of_week(Weekday::Mon).unwrap_or(jan4);
+        let week_num = ((mon.to_days_since_epoch() - week1_mon.to_days_since_epoch()) / 7) + 1;
+        return format!("{iso_year:04}-W{week_num:02}");
+    }
+    // Sunday-start week: belongs to the year containing its Wednesday (mid-week anchor),
+    // preventing split `W00` weeks across year boundaries.
+    let sun = date.start_of_week(Weekday::Sun).unwrap_or(date);
+    let wed = sun.add_days(3).unwrap_or(sun);
+    let yr = wed.year();
+    let jan4 = IsoDate::new(yr, 1, 4).unwrap_or(wed);
+    let week1_sun = jan4.start_of_week(Weekday::Sun).unwrap_or(jan4);
+    let week_num = ((sun.to_days_since_epoch() - week1_sun.to_days_since_epoch()) / 7) + 1;
+    format!("{yr:04}-W{week_num:02}")
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[derive(Default)]
+struct DecSumState {
+    sum: i128,
+    has_value: bool,
+    overflowed: bool,
+}
+
+impl RefUnwindSafe for DecSumState {}
+
+struct DecSumAggregate;
+
+impl Aggregate<DecSumState, Option<Vec<u8>>> for DecSumAggregate {
+    fn init(&self, _ctx: &mut Context<'_>) -> rusqlite::Result<DecSumState> {
+        Ok(DecSumState::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, acc: &mut DecSumState) -> rusqlite::Result<()> {
+        match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => Ok(()),
+            rusqlite::types::ValueRef::Integer(n) => {
+                acc.has_value = true;
+                match acc.sum.checked_add(i128::from(n)) {
+                    Some(v) => acc.sum = v,
+                    None => acc.overflowed = true,
+                }
+                Ok(())
+            }
+            _ => Err(rusqlite::Error::UserFunctionError(
+                "skra_dec_sum expects INTEGER input".into(),
+            )),
+        }
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut Context<'_>,
+        acc: Option<DecSumState>,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        let Some(state) = acc else {
+            return Ok(None);
+        };
+        if state.overflowed {
+            return Err(rusqlite::Error::UserFunctionError(
+                "skra_dec_sum i128 overflow".into(),
+            ));
+        }
+        if !state.has_value {
+            return Ok(None);
+        }
+        Ok(Some(encode_order_preserving_i128(state.sum)))
+    }
+}
+
+#[derive(Default)]
+struct DecAvgState {
+    sum: i128,
+    count: i128,
+    overflowed: bool,
+}
+
+impl RefUnwindSafe for DecAvgState {}
+
+struct DecAvgAggregate;
+
+impl Aggregate<DecAvgState, Option<Vec<u8>>> for DecAvgAggregate {
+    fn init(&self, _ctx: &mut Context<'_>) -> rusqlite::Result<DecAvgState> {
+        Ok(DecAvgState::default())
+    }
+
+    fn step(&self, ctx: &mut Context<'_>, acc: &mut DecAvgState) -> rusqlite::Result<()> {
+        match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Null => Ok(()),
+            rusqlite::types::ValueRef::Integer(n) => {
+                match acc.sum.checked_add(i128::from(n)) {
+                    Some(v) => acc.sum = v,
+                    None => acc.overflowed = true,
+                }
+                match acc.count.checked_add(1) {
+                    Some(c) => acc.count = c,
+                    None => acc.overflowed = true,
+                }
+                Ok(())
+            }
+            _ => Err(rusqlite::Error::UserFunctionError(
+                "skra_dec_avg expects INTEGER input".into(),
+            )),
+        }
+    }
+
+    fn finalize(
+        &self,
+        _ctx: &mut Context<'_>,
+        acc: Option<DecAvgState>,
+    ) -> rusqlite::Result<Option<Vec<u8>>> {
+        let Some(state) = acc else {
+            return Ok(None);
+        };
+        if state.overflowed {
+            return Err(rusqlite::Error::UserFunctionError(
+                "skra_dec_avg i128 overflow".into(),
+            ));
+        }
+        if state.count == 0 {
+            return Ok(None);
+        }
+        let rounded = div_round_half_to_even(state.sum, state.count);
+        Ok(Some(encode_order_preserving_i128(rounded)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_preserving_i128_blob_matches_signed_ordering() -> Result<(), QueryError> {
+        let samples = [
+            i128::MIN,
+            i128::from(i64::MIN) * 10,
+            -1_000,
+            -1,
+            0,
+            1,
+            1_000,
+            i128::from(i64::MAX) * 10,
+            i128::MAX,
+        ];
+        let encoded: Vec<Vec<u8>> = samples
+            .iter()
+            .map(|&v| encode_order_preserving_i128(v))
+            .collect();
+        for pair in encoded.windows(2) {
+            assert!(pair[0] < pair[1], "bytewise order broke");
+        }
+        for (&orig, enc) in samples.iter().zip(&encoded) {
+            assert_eq!(decode_order_preserving_i128(enc)?, orig);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn half_to_even_rounding_handles_positive_and_negative_ties() {
+        assert_eq!(div_round_half_to_even(1, 2), 0);
+        assert_eq!(div_round_half_to_even(3, 2), 2);
+        assert_eq!(div_round_half_to_even(5, 2), 2);
+        assert_eq!(div_round_half_to_even(-1, 2), 0);
+        assert_eq!(div_round_half_to_even(-3, 2), -2);
+        assert_eq!(div_round_half_to_even(-5, 2), -2);
+    }
+
+    #[test]
+    fn unicode_nocase_handles_german_umlauts() {
+        assert_eq!(cmp_unicode_nocase("Äpfel", "äpfel"), Ordering::Equal);
+        assert_eq!(cmp_unicode_nocase("Müller", "MÜLLER"), Ordering::Equal);
+    }
+}

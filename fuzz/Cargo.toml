@@ -10,10 +10,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 skra-model = { path = "../crates/skra-model" }
+skra-query = { path = "../crates/skra-query" }
 
 [[bin]]
 name = "fuzz_decimal_and_names"
 path = "fuzz_targets/fuzz_decimal_and_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_quick_filter_and_fts"
+path = "fuzz_targets/fuzz_quick_filter_and_fts.rs"
 test = false
 doc = false
 bench = false
