@@ -375,22 +375,21 @@ fn apply_undo_actions(
         }
     }
     for (rel_id, src_id, dst_id) in touched_links {
-        if let Ok(rel) = catalog::load_relation(&tx, rel_id) {
-            let _ = crate::formulas::recompute_cross_table_formulas(
-                &tx,
-                rel.source_table_id,
-                src_id,
-                None,
-                &[(rel.target_table_id, dst_id)],
-            )?;
-            let _ = crate::formulas::recompute_cross_table_formulas(
-                &tx,
-                rel.target_table_id,
-                dst_id,
-                None,
-                &[(rel.source_table_id, src_id)],
-            )?;
-        }
+        let rel = catalog::load_relation(&tx, rel_id)?;
+        let _ = crate::formulas::recompute_cross_table_formulas(
+            &tx,
+            rel.source_table_id,
+            src_id,
+            None,
+            &[(rel.target_table_id, dst_id)],
+        )?;
+        let _ = crate::formulas::recompute_cross_table_formulas(
+            &tx,
+            rel.target_table_id,
+            dst_id,
+            None,
+            &[(rel.source_table_id, src_id)],
+        )?;
     }
     tx.execute(
         "UPDATE _skra_undo_log SET undone = ?1 WHERE tx_seq = ?2",

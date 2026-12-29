@@ -182,6 +182,38 @@ pub(crate) fn create_catalog_v1(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Ensures hot partial and composite SQLite indexes exist on system catalog tables
+/// (called both during initial database creation and on opening existing databases).
+pub(crate) fn ensure_hot_indexes(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        r"
+        CREATE INDEX IF NOT EXISTS idx_skra_undo_log_undone
+            ON _skra_undo_log(tx_seq) WHERE undone = 1;
+        CREATE INDEX IF NOT EXISTS idx_skra_oplog_unsynced
+            ON _skra_oplog(op_seq) WHERE synced_batch IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_skra_oplog_synced_batch
+            ON _skra_oplog(synced_batch) WHERE synced_batch IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_skra_conflicts_open
+            ON _skra_conflicts(created_at DESC) WHERE resolved_at IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_skra_conflicts_dedup
+            ON _skra_conflicts(table_id, record_id, conflict_kind, winner_op_id, loser_op_id);
+        ",
+    )?;
+    let has_scripts: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_scripts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_scripts {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_skra_scripts_triggers
+                 ON _skra_scripts(table_id, trigger_event)
+                 WHERE kind = 'trigger' AND enabled = 1 AND archived_at IS NULL;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Populates required `_skra_meta` entries on initial database creation.
 pub(crate) fn write_initial_meta(
     conn: &Connection,
@@ -286,28 +318,112 @@ pub(crate) fn next_hlc(conn: &Connection) -> Result<HlcTimestamp, StorageError> 
     Ok(next)
 }
 
+/// Returns the existing v4 HLC watermark for the entity targeted by `op`, if any.
+fn existing_watermark_hlc(
+    conn: &Connection,
+    op: &SyncOp,
+) -> Result<Option<HlcTimestamp>, StorageError> {
+    use crate::sync_bridge::schema_v4::{
+        has_sync_v4_tables, load_cell_hlc, load_link_hlc, load_record_hlc, load_schema_hlc,
+        schema_op_lww_key,
+    };
+    use skra_model::{SchemaOp, SyncOpKind};
+
+    if !has_sync_v4_tables(conn)? {
+        return Ok(None);
+    }
+    match op.kind {
+        SyncOpKind::CellSet => {
+            if let (Some(tid), Some(rid), Some(cid)) =
+                (op.target_table, op.target_record, op.target_column)
+            {
+                return Ok(load_cell_hlc(conn, tid, rid, cid)?.map(|(h, _)| h));
+            }
+        }
+        SyncOpKind::RecordInsert | SyncOpKind::RecordRestore | SyncOpKind::RecordTombstone => {
+            if let (Some(tid), Some(rid)) = (op.target_table, op.target_record) {
+                return Ok(load_record_hlc(conn, tid, rid)?.map(|(_, h, _)| h));
+            }
+        }
+        SyncOpKind::RelationLink | SyncOpKind::RelationUnlink => {
+            if let Some(src_id) = op.target_record
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&op.payload_json)
+                && let Some(rel_s) = v.get("relation_id").and_then(serde_json::Value::as_str)
+                && let Some(dst_s) = v.get("target_id").and_then(serde_json::Value::as_str)
+                && let (Ok(rel_id), Ok(dst_id)) =
+                    (rel_s.parse::<RelationId>(), dst_s.parse::<RecordId>())
+            {
+                return Ok(load_link_hlc(conn, rel_id, src_id, dst_id)?.map(|(_, _, h, _)| h));
+            }
+        }
+        SyncOpKind::SchemaOp => {
+            if let Ok(schema_op) = serde_json::from_str::<SchemaOp>(&op.payload_json) {
+                if let SchemaOp::ChangeColumnType { column_id, .. } = schema_op {
+                    let mut max_hlc: Option<HlcTimestamp> = None;
+                    for attr in ["field_type", "type_config", "constraints"] {
+                        if let Some((h, _)) =
+                            load_schema_hlc(conn, "column", column_id.as_bytes(), attr)?
+                            && max_hlc.as_ref().is_none_or(|cur| h > *cur)
+                        {
+                            max_hlc = Some(h);
+                        }
+                    }
+                    return Ok(max_hlc);
+                }
+                if let Some((ekind, eid, attr)) = schema_op_lww_key(conn, &schema_op) {
+                    return Ok(load_schema_hlc(conn, ekind, &eid, attr)?.map(|(h, _)| h));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Appends an atomic operation-log entry into `_skra_oplog`.
+///
+/// If the target entity's v4 HLC watermark already carries a higher timestamp (e.g. from an
+/// explicitly approved clock-skewed peer), stamps *this op only* strictly above that watermark
+/// without advancing `_skra_meta.last_hlc_phys_ms`.
 pub(crate) fn append_oplog(conn: &Connection, op: &SyncOp) -> Result<(), StorageError> {
-    let phys = i64::try_from(op.hlc.physical_ms).unwrap_or(i64::MAX);
-    let counter = i64::from(op.hlc.counter);
+    let mut effective_op;
+    let op_ref = if let Some(existing) = existing_watermark_hlc(conn, op)?
+        && op.hlc <= existing
+    {
+        let (phys_ms, counter) = match existing.counter.checked_add(1) {
+            Some(c) => (existing.physical_ms, c),
+            None => (existing.physical_ms.saturating_add(1), 0),
+        };
+        effective_op = op.clone();
+        effective_op.hlc = HlcTimestamp {
+            physical_ms: phys_ms,
+            counter,
+            node_id: op.hlc.node_id.clone(),
+        };
+        &effective_op
+    } else {
+        op
+    };
+
+    let phys = i64::try_from(op_ref.hlc.physical_ms).unwrap_or(i64::MAX);
+    let counter = i64::from(op_ref.hlc.counter);
     conn.execute(
         "INSERT INTO _skra_oplog(
             op_id, hlc_phys_ms, hlc_counter, hlc_node_id, op_kind,
             target_table, target_record, target_column, payload_json
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            op.op_id.as_bytes().as_slice(),
+            op_ref.op_id.as_bytes().as_slice(),
             phys,
             counter,
-            op.hlc.node_id.as_str(),
-            op.kind.as_tag(),
-            op.target_table.map(|id| id.as_bytes().to_vec()),
-            op.target_record.map(|id| id.as_bytes().to_vec()),
-            op.target_column.map(|id| id.as_bytes().to_vec()),
-            op.payload_json,
+            op_ref.hlc.node_id.as_str(),
+            op_ref.kind.as_tag(),
+            op_ref.target_table.map(|id| id.as_bytes().to_vec()),
+            op_ref.target_record.map(|id| id.as_bytes().to_vec()),
+            op_ref.target_column.map(|id| id.as_bytes().to_vec()),
+            op_ref.payload_json,
         ],
     )?;
-    crate::sync_bridge::schema_v4::record_local_watermark_from_op(conn, op)?;
+    crate::sync_bridge::schema_v4::record_local_watermark_from_op(conn, op_ref)?;
     Ok(())
 }
 
@@ -445,6 +561,39 @@ pub(crate) fn load_all_scripts(conn: &Connection) -> Result<Vec<ScriptDef>, Stor
          ORDER BY created_at ASC",
     )?;
     let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(decode_script_row(r)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_active_trusted_triggers(
+    conn: &Connection,
+    table_id: TableId,
+    event: TriggerEvent,
+) -> Result<Vec<ScriptDef>, StorageError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_scripts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT script_id, table_id, api_name, display_name, kind, trigger_event,
+                source, trust_state, enabled, created_at, updated_at, archived_at
+         FROM _skra_scripts
+         WHERE table_id = ?1
+           AND trigger_event = ?2
+           AND kind = 'trigger'
+           AND trust_state = 'trusted'
+           AND enabled = 1
+           AND archived_at IS NULL
+         ORDER BY created_at ASC",
+    )?;
+    let mut rows = stmt.query(params![table_id.as_bytes().as_slice(), event.as_tag()])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
         out.push(decode_script_row(r)?);
@@ -779,21 +928,18 @@ pub(crate) fn clear_cell_issues(
 /// Lists persisted cell issues for active (non-deleted) records (optionally scoped to a table).
 ///
 /// Quarantined values on soft-deleted records stay safely persisted in `_skra_cell_issues`
-/// until `RestoreRecord` or `PurgeTable`, and are filtered out of active issue listings.
+/// until `RestoreRecord` or `PurgeTable`, and are filtered out via a SQL `JOIN` per active table.
 pub(crate) fn list_cell_issues(
     conn: &Connection,
     table_id: Option<TableId>,
 ) -> Result<Vec<CellIssue>, StorageError> {
     let tables = load_all_tables(conn)?;
-    let mut active_table_phys: std::collections::HashMap<TableId, String> =
-        std::collections::HashMap::new();
-    for t in tables {
-        if t.archived_at.is_none() {
-            active_table_phys.insert(t.id, t.physical_name);
-        }
-    }
+    let active_tables: std::collections::HashMap<TableId, String> = tables
+        .into_iter()
+        .filter(|t| t.archived_at.is_none())
+        .map(|t| (t.id, t.physical_name))
+        .collect();
 
-    let mut raw_issues = Vec::new();
     let decode = |r: &rusqlite::Row<'_>| -> Result<CellIssue, StorageError> {
         let id_b: Vec<u8> = r.get(0)?;
         let tbl_b: Vec<u8> = r.get(1)?;
@@ -818,46 +964,86 @@ pub(crate) fn list_cell_issues(
         })
     };
 
-    if let Some(tid) = table_id {
-        let mut stmt = conn.prepare(
-            "SELECT issue_id, table_id, record_id, column_id, raw_value_json,
-                    issue_kind, severity, details_json, created_at
-             FROM _skra_cell_issues
-             WHERE table_id = ?1
-             ORDER BY created_at ASC",
-        )?;
+    let target_tables: Vec<(TableId, String)> = if let Some(tid) = table_id {
+        active_tables
+            .get(&tid)
+            .map(|phys| vec![(tid, phys.clone())])
+            .unwrap_or_default()
+    } else {
+        let mut stmt = conn.prepare("SELECT DISTINCT table_id FROM _skra_cell_issues")?;
+        let mut rows = stmt.query([])?;
+        let mut out_tbls = Vec::new();
+        while let Some(r) = rows.next()? {
+            let b: Vec<u8> = r.get(0)?;
+            let tid = TableId::from_slice(&b)?;
+            if let Some(phys) = active_tables.get(&tid) {
+                out_tbls.push((tid, phys.clone()));
+            }
+        }
+        out_tbls
+    };
+
+    let mut out = Vec::new();
+    for (tid, phys) in target_tables {
+        let tbl_q = crate::ddl::quote_ident(&phys);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT i.issue_id, i.table_id, i.record_id, i.column_id, i.raw_value_json,
+                    i.issue_kind, i.severity, i.details_json, i.created_at
+             FROM _skra_cell_issues AS i
+             JOIN {tbl_q} AS r ON r._id = i.record_id AND r._deleted_at IS NULL
+             WHERE i.table_id = ?1
+             ORDER BY i.created_at ASC"
+        ))?;
         let mut rows = stmt.query(params![tid.as_bytes().as_slice()])?;
         while let Some(r) = rows.next()? {
-            raw_issues.push(decode(r)?);
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT issue_id, table_id, record_id, column_id, raw_value_json,
-                    issue_kind, severity, details_json, created_at
-             FROM _skra_cell_issues
-             ORDER BY created_at ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            raw_issues.push(decode(r)?);
+            out.push(decode(r)?);
         }
     }
 
-    let mut out = Vec::with_capacity(raw_issues.len());
-    for issue in raw_issues {
-        let Some(phys) = active_table_phys.get(&issue.table_id) else {
-            continue;
-        };
-        let tbl_q = crate::ddl::quote_ident(phys);
-        let is_active: bool = conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {tbl_q} WHERE _id = ?1 AND _deleted_at IS NULL)"),
-            params![issue.record_id.as_bytes().as_slice()],
-            |r| r.get(0),
-        )?;
-        if is_active {
-            out.push(issue);
-        }
+    if table_id.is_none() && out.len() > 1 {
+        out.sort_by_key(|i| (i.created_at, i.id));
     }
 
     Ok(out)
+}
+
+/// Counts persisted cell issues on active (non-deleted) records across all active tables
+/// without loading or deserializing issue payloads.
+pub(crate) fn count_open_cell_issues(conn: &Connection) -> Result<u64, StorageError> {
+    let tables = load_all_tables(conn)?;
+    let active_tables: std::collections::HashMap<TableId, String> = tables
+        .into_iter()
+        .filter(|t| t.archived_at.is_none())
+        .map(|t| (t.id, t.physical_name))
+        .collect();
+
+    let mut stmt = conn.prepare("SELECT DISTINCT table_id FROM _skra_cell_issues")?;
+    let mut rows = stmt.query([])?;
+    let mut issue_tables = Vec::new();
+    while let Some(r) = rows.next()? {
+        let b: Vec<u8> = r.get(0)?;
+        let tid = TableId::from_slice(&b)?;
+        if let Some(phys) = active_tables.get(&tid) {
+            issue_tables.push((tid, phys.clone()));
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    let mut total = 0u64;
+    for (tid, phys) in issue_tables {
+        let tbl_q = crate::ddl::quote_ident(&phys);
+        let cnt: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*)
+                 FROM _skra_cell_issues AS i
+                 JOIN {tbl_q} AS r ON r._id = i.record_id AND r._deleted_at IS NULL
+                 WHERE i.table_id = ?1"
+            ),
+            params![tid.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?;
+        total = total.saturating_add(u64::try_from(cnt).unwrap_or(0));
+    }
+    Ok(total)
 }

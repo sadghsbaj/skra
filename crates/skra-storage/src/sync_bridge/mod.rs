@@ -7,25 +7,31 @@
 mod apply;
 mod checkpoint;
 mod conflicts;
+mod post_apply;
+mod rebootstrap;
 mod schema_apply;
 pub(crate) mod schema_v4;
+mod shields;
+
+pub use rebootstrap::{
+    AppliedBatchRange, CellIssueEntry, CheckpointRebootstrapInput, PurgedEntityEntry,
+    StaleCheckpointPeer,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use skra_model::{
-    BlobHash, ColumnId, ConflictId, ConflictKind, HlcTimestamp, NodeId, OnDeletePolicy, OpId,
-    RecordId, RelationKind, SchemaOp, SyncConflict, SyncOp, SyncOpKind, SyncStatusSummary, TableId,
+    BlobHash, ColumnId, ConflictId, HlcTimestamp, NodeId, OpId, RecordId, SyncConflict, SyncOp,
+    SyncOpKind, SyncStatusSummary, TableId,
 };
 use uuid::Uuid;
 
 use crate::Database;
 use crate::blobs::{self, BlobMeta};
-use crate::bundle::{
-    BundlePaths, create_online_backup, detect_cloud_sync_folder, validate_header_readonly,
-};
+use crate::bundle::{BundlePaths, create_online_backup, validate_header_readonly};
 use crate::catalog::{self, now_ms};
 use crate::ddl::quote_ident;
 use crate::error::StorageError;
@@ -33,7 +39,34 @@ use crate::error::StorageError;
 use apply::apply_remote_ops_inner;
 use checkpoint::export_checkpoint_ops_on_conn;
 use conflicts::resolve_conflict_inner;
-use schema_v4::{has_sync_v4_tables, is_op_applied};
+use rebootstrap::{
+    applied_batch_op_seq_ranges_on_conn, collapse_contiguous_applied_batches_on_conn,
+    find_stale_checkpoint_peer_on_conn, list_cell_issues_on_conn, list_lan_peer_watermarks_on_conn,
+    list_out_of_order_applied_batches_on_conn, list_peer_batch_max_op_seqs_on_conn,
+    list_purged_entities_on_conn, mark_batch_applied_with_op_range_on_conn,
+    rebootstrap_database_from_checkpoint, record_contiguous_batch_max_op_seq_on_conn,
+    restore_applied_batches_on_conn, restore_cell_issues_on_conn,
+    restore_lan_peer_watermarks_on_conn, restore_peer_batch_max_op_seqs_on_conn,
+    restore_purged_entities_on_conn,
+};
+use schema_v4::{has_sync_v4_tables, upsert_schema_hlc_monotonic};
+use shields::{estimate_effective_deletions_on_conn, list_conflicts_on_conn, sync_status_on_conn};
+
+/// Persisted schema-attribute HLC watermark exported inside compacted checkpoints so
+/// active schema attributes survive checkpoint restoration without losing LWW precedence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaHlcWatermark {
+    /// Catalog entity kind (`"table"`, `"column"`, `"relation"`, `"script"`).
+    pub entity_kind: String,
+    /// Raw 16-byte entity UUID.
+    pub entity_id: [u8; 16],
+    /// Schema attribute name (e.g. `"display_name"`, `"field_type"`, `"archived_at"`).
+    pub attr: String,
+    /// Winning HLC timestamp.
+    pub hlc: HlcTimestamp,
+    /// Winning operation ID.
+    pub op_id: OpId,
+}
 
 /// Summary returned after applying a batch of remote [`SyncOp`]s into SQLite.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +374,41 @@ impl Database {
         Ok(())
     }
 
+    /// Records the highest local `_skra_oplog.op_seq` confirmed as observed by `peer_node_id`
+    /// over LAN-P2P (`last_sent_lan_op_seq`), enabling causally exact `UpdateVsDelete` detection.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn update_peer_observed_local_op_seq(
+        &self,
+        peer_node_id: &NodeId,
+        observed_local_op_seq: u64,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let max_local_op_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(op_seq), 0) FROM _skra_oplog",
+            [],
+            |r| r.get(0),
+        )?;
+        let seq_i64 = i64::try_from(observed_local_op_seq)
+            .unwrap_or(i64::MAX)
+            .min(max_local_op_seq);
+        if seq_i64 <= 0 {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO _skra_sync_peers(
+                node_id, last_batch_seq, last_lan_op_seq, last_sent_lan_op_seq,
+                last_hlc_phys_ms, last_hlc_counter, updated_at
+             ) VALUES (?1, 0, 0, ?2, 0, 0, ?3)
+             ON CONFLICT(node_id) DO UPDATE SET
+                last_sent_lan_op_seq = MAX(last_sent_lan_op_seq, excluded.last_sent_lan_op_seq),
+                updated_at           = excluded.updated_at",
+            params![peer_node_id.as_str(), seq_i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// Returns the set of BYO-Storage batch sequence numbers already applied for `peer_node_id`.
     ///
     /// # Errors
@@ -373,14 +441,57 @@ impl Database {
         peer_node_id: &NodeId,
         batch_seq: u64,
     ) -> Result<(), StorageError> {
+        self.mark_batch_applied_with_op_range(peer_node_id, batch_seq, 0, 0)
+    }
+
+    /// Records `(peer_node_id, batch_seq)` with its `[min_op_seq, max_op_seq]` range.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn mark_batch_applied_with_op_range(
+        &self,
+        peer_node_id: &NodeId,
+        batch_seq: u64,
+        min_op_seq: i64,
+        max_op_seq: i64,
+    ) -> Result<(), StorageError> {
         let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let b_i64 = i64::try_from(batch_seq).unwrap_or(i64::MAX);
-        conn.execute(
-            "INSERT OR IGNORE INTO _skra_sync_applied_batches(node_id, batch_seq, applied_at)
-             VALUES (?1, ?2, ?3)",
-            params![peer_node_id.as_str(), b_i64, now_ms()],
-        )?;
-        Ok(())
+        mark_batch_applied_with_op_range_on_conn(
+            &conn,
+            peer_node_id.as_str(),
+            batch_seq,
+            min_op_seq,
+            max_op_seq,
+        )
+    }
+
+    /// Returns recorded `(min_op_seq, max_op_seq)` ranges for applied BYO batches of `peer_node_id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn applied_batch_op_seq_ranges(
+        &self,
+        peer_node_id: &NodeId,
+    ) -> Result<Vec<(i64, i64)>, StorageError> {
+        self.with_reader(|c| applied_batch_op_seq_ranges_on_conn(c, peer_node_id.as_str()))
+    }
+
+    /// Returns the maximum recorded `max_op_seq` across contiguous BYO batches `<= contiguous_batch_seq`
+    /// and updates `_skra_sync_peers.last_batch_max_op_seq`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn record_contiguous_batch_max_op_seq(
+        &self,
+        peer_node_id: &NodeId,
+        contiguous_batch_seq: u64,
+    ) -> Result<i64, StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        record_contiguous_batch_max_op_seq_on_conn(
+            &conn,
+            peer_node_id.as_str(),
+            contiguous_batch_seq,
+        )
     }
 
     /// Lists all persisted BYO-Storage peer batch watermarks (`node_id -> last_batch_seq`)
@@ -478,171 +589,17 @@ impl Database {
     }
 
     /// Estimates the exact number of currently active local rows per table that `incoming_ops`
-    /// would newly delete (including `RecordTombstone`, `SchemaOp::ArchiveTable`/`PurgeTable`,
+    /// would newly delete (including `RecordTombstone`, net `SchemaOp::ArchiveTable`/`PurgeTable`,
     /// and transitive `OnDeletePolicy::Cascade` children, while excluding already-applied ops,
-    /// already-deleted local rows, and rows created/restored in the same incoming batch).
+    /// already-deleted local rows, and ops superseded by newer local HLCs).
     ///
     /// # Errors
     /// Returns [`StorageError`] on SQLite query failure.
-    #[allow(clippy::too_many_lines)]
     pub fn estimate_effective_deletions(
         &self,
         incoming_ops: &[SyncOp],
     ) -> Result<HashMap<TableId, u64>, StorageError> {
-        self.with_reader(|conn| {
-            let mut created_in_batch: HashSet<(TableId, RecordId)> = HashSet::new();
-            let mut latest_rec_op: HashMap<(TableId, RecordId), (SyncOpKind, &HlcTimestamp, OpId)> =
-                HashMap::new();
-            let mut wiped_tables: HashSet<TableId> = HashSet::new();
-
-            for op in incoming_ops {
-                if has_sync_v4_tables(conn)? && is_op_applied(conn, op.op_id)? {
-                    continue;
-                }
-                match op.kind {
-                    SyncOpKind::RecordInsert => {
-                        if let (Some(tid), Some(rid)) = (op.target_table, op.target_record) {
-                            created_in_batch.insert((tid, rid));
-                        }
-                    }
-                    SyncOpKind::RecordTombstone | SyncOpKind::RecordRestore => {
-                        if let (Some(tid), Some(rid)) = (op.target_table, op.target_record) {
-                            latest_rec_op
-                                .entry((tid, rid))
-                                .and_modify(|e| {
-                                    if (&op.hlc, op.op_id) > (e.1, e.2) {
-                                        *e = (op.kind, &op.hlc, op.op_id);
-                                    }
-                                })
-                                .or_insert((op.kind, &op.hlc, op.op_id));
-                        }
-                    }
-                    SyncOpKind::SchemaOp => {
-                        if let Ok(
-                            SchemaOp::ArchiveTable { table_id }
-                            | SchemaOp::PurgeTable { table_id, .. },
-                        ) = serde_json::from_str::<SchemaOp>(&op.payload_json)
-                        {
-                            wiped_tables.insert(table_id);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            let mut deleted_by_table: HashMap<TableId, HashSet<RecordId>> = HashMap::new();
-            for ((tid, rid), (kind, _, _)) in latest_rec_op {
-                if kind != SyncOpKind::RecordTombstone || created_in_batch.contains(&(tid, rid)) {
-                    continue;
-                }
-                let Ok(tbl) = catalog::load_table(conn, tid) else {
-                    continue;
-                };
-                if tbl.archived_at.is_some() {
-                    continue;
-                }
-                let q = quote_ident(&tbl.physical_name);
-                let is_active: bool = conn.query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {q} WHERE _id = ?1 AND _deleted_at IS NULL)"
-                    ),
-                    params![rid.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )?;
-                if is_active {
-                    deleted_by_table.entry(tid).or_default().insert(rid);
-                }
-            }
-
-            // Expand transitive 1:N Cascade children so deleting 1 parent with 1,000 cascaded
-            // children cannot bypass the Mass-Deletion Fail-Safe!
-            let rels = catalog::load_all_relations(conn)?;
-            let cascade_rels: Vec<_> = rels
-                .iter()
-                .filter(|r| {
-                    r.archived_at.is_none()
-                        && r.on_delete == OnDeletePolicy::Cascade
-                        && matches!(
-                            r.kind,
-                            RelationKind::Reference1ToN | RelationKind::Composition1ToN
-                        )
-                })
-                .collect();
-
-            let max_rounds = cascade_rels.len().saturating_add(2);
-            for _ in 0..max_rounds {
-                let mut added_any = false;
-                for rel in &cascade_rels {
-                    let Some(parent_rids) = deleted_by_table.get(&rel.target_table_id).cloned()
-                    else {
-                        continue;
-                    };
-                    if parent_rids.is_empty() {
-                        continue;
-                    }
-                    let Ok(src_tbl) = catalog::load_table(conn, rel.source_table_id) else {
-                        continue;
-                    };
-                    if src_tbl.archived_at.is_some() {
-                        continue;
-                    }
-                    let Ok(src_col) = crate::schema_ops::load_column(
-                        conn,
-                        rel.source_table_id,
-                        rel.source_column_id,
-                    ) else {
-                        continue;
-                    };
-                    let sq = quote_ident(&src_tbl.physical_name);
-                    let cq = quote_ident(&src_col.physical_name);
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT _id FROM {sq} WHERE _deleted_at IS NULL AND {cq} = ?1"
-                    ))?;
-                    for pid in &parent_rids {
-                        let mut rows = stmt.query(params![pid.as_bytes().as_slice()])?;
-                        while let Some(r) = rows.next()? {
-                            let cb: Vec<u8> = r.get(0)?;
-                            let crid = RecordId::from_slice(&cb)?;
-                            if deleted_by_table
-                                .entry(rel.source_table_id)
-                                .or_default()
-                                .insert(crid)
-                            {
-                                added_any = true;
-                            }
-                        }
-                    }
-                }
-                if !added_any {
-                    break;
-                }
-            }
-
-            let mut out: HashMap<TableId, u64> = deleted_by_table
-                .into_iter()
-                .map(|(tid, set)| (tid, u64::try_from(set.len()).unwrap_or(0)))
-                .collect();
-
-            // Count full active rows of any active table being archived or purged!
-            for tid in wiped_tables {
-                if let Ok(tbl) = catalog::load_table(conn, tid)
-                    && tbl.archived_at.is_none()
-                {
-                    let q = quote_ident(&tbl.physical_name);
-                    let cnt: i64 = conn.query_row(
-                        &format!("SELECT COUNT(*) FROM {q} WHERE _deleted_at IS NULL"),
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    let active_cnt = u64::try_from(cnt).unwrap_or(0);
-                    if active_cnt > 0 {
-                        out.insert(tid, active_cnt);
-                    }
-                }
-            }
-
-            Ok(out)
-        })
+        self.with_reader(|conn| estimate_effective_deletions_on_conn(conn, incoming_ops))
     }
 
     /// Applies a batch of remote [`SyncOp`]s deterministically and idempotently into SQLite.
@@ -688,7 +645,6 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError`] on I/O or backup failure.
     pub fn create_sync_snapshot(&self, label: &str) -> Result<PathBuf, StorageError> {
-        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         let safe_label: String = label
             .chars()
             .map(|c| {
@@ -705,7 +661,7 @@ impl Database {
             now_ms(),
             Uuid::now_v7()
         ));
-        create_online_backup(&conn, &self.paths.sqlite, &dest)?;
+        self.with_reader(|conn| create_online_backup(conn, &self.paths.sqlite, &dest))?;
         Ok(dest)
     }
 
@@ -789,6 +745,142 @@ impl Database {
             }
             Ok(out)
         })
+    }
+
+    /// Returns `true` if `hash` is present locally (metadata-only check on `_skra_blobs` plus
+    /// `symlink_metadata` file presence check for external tier, zero file reads or re-hashing).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn has_local_blob(&self, hash: BlobHash) -> Result<bool, StorageError> {
+        let tier_opt: Option<String> = self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT storage_tier FROM _skra_blobs WHERE blake3_hash = ?1",
+                params![hash.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })?;
+        let Some(tier) = tier_opt else {
+            return Ok(false);
+        };
+        if tier == "external" {
+            let path = blobs::external_blob_path(&self.paths, hash);
+            Ok(std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()))
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Lists locally stored blobs not yet marked `remote_present = 1` in `_skra_sync_blobs`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn list_unpushed_local_blobs(&self) -> Result<Vec<BlobMeta>, StorageError> {
+        self.with_reader(|conn| {
+            let sql = if has_sync_v4_tables(conn)? {
+                "SELECT b.blake3_hash, b.mime_type, b.original_name, b.size_bytes,
+                        b.storage_tier, b.created_at
+                 FROM _skra_blobs b
+                 LEFT JOIN _skra_sync_blobs s ON s.blake3_hash = b.blake3_hash
+                 WHERE COALESCE(s.remote_present, 0) = 0
+                 ORDER BY b.created_at ASC"
+            } else {
+                "SELECT blake3_hash, mime_type, original_name, size_bytes, storage_tier, created_at
+                 FROM _skra_blobs
+                 ORDER BY created_at ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let hb: Vec<u8> = r.get(0)?;
+                let tier_s: String = r.get(4)?;
+                out.push(BlobMeta {
+                    hash: BlobHash::from_slice(&hb)?,
+                    mime_type: r.get(1)?,
+                    original_name: r.get(2)?,
+                    size_bytes: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    tier: if tier_s == "inline" {
+                        blobs::BlobTier::Inline
+                    } else {
+                        blobs::BlobTier::External
+                    },
+                    created_at: r.get(5)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists all persisted `_skra_schema_hlc` watermarks for embedding inside checkpoints.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite or decode failure.
+    pub fn list_schema_hlcs(&self) -> Result<Vec<SchemaHlcWatermark>, StorageError> {
+        self.with_reader(|conn| {
+            if !has_sync_v4_tables(conn)? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT entity_kind, entity_id, attr, hlc_phys_ms, hlc_counter, hlc_node_id, op_id
+                 FROM _skra_schema_hlc
+                 ORDER BY entity_kind ASC, entity_id ASC, attr ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let entity_kind: String = r.get(0)?;
+                let id_b: Vec<u8> = r.get(1)?;
+                let entity_id: [u8; 16] = id_b.try_into().map_err(|_| {
+                    StorageError::CorruptedCatalog("invalid schema_hlc entity_id".to_owned())
+                })?;
+                let attr: String = r.get(2)?;
+                let phys: i64 = r.get(3)?;
+                let cnt: i64 = r.get(4)?;
+                let node_s: String = r.get(5)?;
+                let op_b: Vec<u8> = r.get(6)?;
+                let node_id = NodeId::new(node_s).ok_or_else(|| {
+                    StorageError::CorruptedCatalog("invalid schema_hlc node_id".to_owned())
+                })?;
+                out.push(SchemaHlcWatermark {
+                    entity_kind,
+                    entity_id,
+                    attr,
+                    hlc: HlcTimestamp {
+                        physical_ms: u64::try_from(phys).unwrap_or(0),
+                        counter: u32::try_from(cnt).unwrap_or(0),
+                        node_id,
+                    },
+                    op_id: OpId::from_slice(&op_b)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Replaces `_skra_schema_hlc` with the exact watermarks exported in a checkpoint
+    /// (clearing any synthetic `ReorderColumns` / Phase-B HLC entries written during replay).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn restore_schema_hlcs(&self, entries: &[SchemaHlcWatermark]) -> Result<(), StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM _skra_schema_hlc", [])?;
+        for entry in entries {
+            upsert_schema_hlc_monotonic(
+                &tx,
+                &entry.entity_kind,
+                &entry.entity_id,
+                &entry.attr,
+                &entry.hlc,
+                entry.op_id,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Tracks a remote blob's metadata in `_skra_sync_blobs` without downloading bytes (Lazy Sync).
@@ -899,6 +991,152 @@ impl Database {
         self.with_reader(export_checkpoint_ops_on_conn)
     }
 
+    /// Exports all `_skra_sync_purged_entities` tombstones for embedding in checkpoints.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn list_purged_entities(&self) -> Result<Vec<PurgedEntityEntry>, StorageError> {
+        self.with_reader(list_purged_entities_on_conn)
+    }
+
+    /// Restores `_skra_sync_purged_entities` tombstones from a checkpoint payload.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn restore_purged_entities(
+        &self,
+        entries: &[PurgedEntityEntry],
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        restore_purged_entities_on_conn(&conn, entries)
+    }
+
+    /// Exports all `_skra_cell_issues` rows (quarantined raw values & soft warnings) for checkpoints.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn list_cell_issues_for_checkpoint(&self) -> Result<Vec<CellIssueEntry>, StorageError> {
+        self.with_reader(list_cell_issues_on_conn)
+    }
+
+    /// Restores `_skra_cell_issues` rows from a checkpoint payload.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn restore_cell_issues(&self, entries: &[CellIssueEntry]) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        restore_cell_issues_on_conn(&conn, entries)
+    }
+
+    /// Lists persisted LAN-P2P peer op-seq watermarks (`node_id -> last_lan_op_seq`) plus this
+    /// replica's own `MAX(op_seq)` for embedding in checkpoints.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn list_lan_peer_watermarks(&self) -> Result<BTreeMap<String, i64>, StorageError> {
+        self.with_reader(list_lan_peer_watermarks_on_conn)
+    }
+
+    /// Restores LAN-P2P peer op-seq watermarks (`node_id -> last_lan_op_seq`) from a checkpoint
+    /// into `_skra_sync_peers` so post-checkpoint LAN sync skips already-captured historical ops.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn restore_lan_peer_watermarks(
+        &self,
+        watermarks: &BTreeMap<String, i64>,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        restore_lan_peer_watermarks_on_conn(&conn, watermarks)
+    }
+
+    /// Checks whether a checkpoint's BYO (contiguous + out-of-order) or LAN peer watermarks lag
+    /// behind any already-synced remote peer on this non-empty replica.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn find_stale_checkpoint_peer(
+        &self,
+        ckpt_peer_watermarks: &BTreeMap<String, u64>,
+        ckpt_applied_batches: &BTreeMap<String, Vec<(u64, i64, i64)>>,
+        ckpt_lan_watermarks: &BTreeMap<String, i64>,
+    ) -> Result<Option<StaleCheckpointPeer>, StorageError> {
+        self.with_reader(|conn| {
+            find_stale_checkpoint_peer_on_conn(
+                conn,
+                ckpt_peer_watermarks,
+                ckpt_applied_batches,
+                ckpt_lan_watermarks,
+            )
+        })
+    }
+
+    /// Exports out-of-order applied BYO batch markers `(batch_seq, min_op_seq, max_op_seq)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn list_out_of_order_applied_batches(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<AppliedBatchRange>>, StorageError> {
+        self.with_reader(list_out_of_order_applied_batches_on_conn)
+    }
+
+    /// Restores out-of-order applied BYO batch markers `(batch_seq, min_op_seq, max_op_seq)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn restore_applied_batches(
+        &self,
+        applied: &BTreeMap<String, Vec<(u64, i64, i64)>>,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        restore_applied_batches_on_conn(&conn, applied)
+    }
+
+    /// Exports known `last_batch_max_op_seq` bounds per peer for embedding in checkpoints.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite query failure.
+    pub fn list_peer_batch_max_op_seqs(&self) -> Result<BTreeMap<String, i64>, StorageError> {
+        self.with_reader(list_peer_batch_max_op_seqs_on_conn)
+    }
+
+    /// Restores `last_batch_max_op_seq` bounds from a checkpoint payload.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn restore_peer_batch_max_op_seqs(
+        &self,
+        bounds: &BTreeMap<String, i64>,
+    ) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        restore_peer_batch_max_op_seqs_on_conn(&conn, bounds)
+    }
+
+    /// Collapses any contiguous applied BYO batches in `_skra_sync_applied_batches` into
+    /// `_skra_sync_peers` (`last_batch_seq`, `last_batch_max_op_seq`, and `last_lan_op_seq`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite write failure.
+    pub fn collapse_contiguous_applied_batches(&self) -> Result<(), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        collapse_contiguous_applied_batches_on_conn(&conn)
+    }
+
+    /// Atomically rebuilds a non-empty database from a compacted checkpoint while preserving
+    /// local identity, monotonic HLC / `op_seq` / strictly-bumped `schema_version` / `synced_batch`
+    /// / BYO+LAN peer watermarks / purged tombstones / cell issues / blob manifests, remote-peer
+    /// carry-over data, and CRDT-merged uncheckpointed local `_skra_oplog` delta operations.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite, backup, or replay failure (leaving the live DB intact).
+    pub fn rebootstrap_from_checkpoint(
+        &self,
+        input: &CheckpointRebootstrapInput<'_>,
+    ) -> Result<RemoteApplyOutcome, StorageError> {
+        rebootstrap_database_from_checkpoint(self, input)
+    }
+
     /// Reads [`SyncStatusSummary`] strictly read-only from `bundle_dir` without mutating any files.
     ///
     /// # Errors
@@ -923,97 +1161,4 @@ impl Database {
         let (conn, _ver) = validate_header_readonly(&paths.sqlite)?;
         list_conflicts_on_conn(&conn, include_resolved)
     }
-}
-
-fn sync_status_on_conn(conn: &Connection, root: &Path) -> Result<SyncStatusSummary, StorageError> {
-    let node_raw = catalog::get_meta(conn, "local_node_id")?;
-    let local_node_id = NodeId::new(node_raw)
-        .ok_or_else(|| StorageError::CorruptedCatalog("invalid local_node_id".to_owned()))?;
-    let pending_local_ops: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM _skra_oplog WHERE synced_batch IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    let open_conflicts: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM _skra_conflicts WHERE resolved_at IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    let (pending_remote_ops, known_peers, lazy_remote_blobs) = if has_sync_v4_tables(conn)? {
-        let p: i64 = conn.query_row("SELECT COUNT(*) FROM _skra_sync_pending", [], |r| r.get(0))?;
-        let peers: i64 =
-            conn.query_row("SELECT COUNT(*) FROM _skra_sync_peers", [], |r| r.get(0))?;
-        let lazy: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM _skra_sync_blobs WHERE remote_present = 1 AND local_present = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        (p, peers, lazy)
-    } else {
-        (0, 0, 0)
-    };
-    Ok(SyncStatusSummary {
-        local_node_id,
-        pending_local_ops: u64::try_from(pending_local_ops).unwrap_or(0),
-        pending_remote_ops: u64::try_from(pending_remote_ops).unwrap_or(0),
-        open_conflicts: u64::try_from(open_conflicts).unwrap_or(0),
-        known_peers: u64::try_from(known_peers).unwrap_or(0),
-        lazy_remote_blobs: u64::try_from(lazy_remote_blobs).unwrap_or(0),
-        cloud_folder_warning: detect_cloud_sync_folder(root).is_some(),
-    })
-}
-
-fn list_conflicts_on_conn(
-    conn: &Connection,
-    include_resolved: bool,
-) -> Result<Vec<SyncConflict>, StorageError> {
-    let sql = if include_resolved {
-        "SELECT conflict_id, table_id, record_id, column_id, conflict_kind,
-                winner_op_id, loser_op_id, loser_value_json, loser_hlc_json,
-                resolved_at, created_at
-         FROM _skra_conflicts
-         ORDER BY created_at DESC"
-    } else {
-        "SELECT conflict_id, table_id, record_id, column_id, conflict_kind,
-                winner_op_id, loser_op_id, loser_value_json, loser_hlc_json,
-                resolved_at, created_at
-         FROM _skra_conflicts
-         WHERE resolved_at IS NULL
-         ORDER BY created_at DESC"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
-    while let Some(r) = rows.next()? {
-        let cid_b: Vec<u8> = r.get(0)?;
-        let tid_b: Vec<u8> = r.get(1)?;
-        let rid_b: Vec<u8> = r.get(2)?;
-        let col_b: Option<Vec<u8>> = r.get(3)?;
-        let kind_s: String = r.get(4)?;
-        let win_b: Vec<u8> = r.get(5)?;
-        let lose_b: Vec<u8> = r.get(6)?;
-        let loser_value_json: String = r.get(7)?;
-        let loser_hlc_json: String = r.get(8)?;
-        let resolved_at: Option<i64> = r.get(9)?;
-        let created_at: i64 = r.get(10)?;
-
-        let kind = ConflictKind::from_tag(&kind_s).ok_or_else(|| {
-            StorageError::CorruptedCatalog(format!("unknown conflict_kind `{kind_s}`"))
-        })?;
-        let loser_hlc: HlcTimestamp = serde_json::from_str(&loser_hlc_json)?;
-        out.push(SyncConflict {
-            id: ConflictId::from_slice(&cid_b)?,
-            table_id: TableId::from_slice(&tid_b)?,
-            record_id: RecordId::from_slice(&rid_b)?,
-            column_id: col_b.as_deref().map(ColumnId::from_slice).transpose()?,
-            kind,
-            winner_op_id: OpId::from_slice(&win_b)?,
-            loser_op_id: OpId::from_slice(&lose_b)?,
-            loser_value_json,
-            loser_hlc,
-            resolved_at,
-            created_at,
-        });
-    }
-    Ok(out)
 }

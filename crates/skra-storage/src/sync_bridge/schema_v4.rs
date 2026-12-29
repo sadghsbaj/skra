@@ -4,8 +4,8 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use skra_model::{
-    ColumnId, HlcTimestamp, NodeId, OpId, RecordId, RelationId, RelationKind, SchemaOp, SyncOp,
-    SyncOpKind, TableId,
+    ColumnId, HlcTimestamp, NodeId, OpId, RecordId, RelationId, SchemaOp, SyncOp, SyncOpKind,
+    TableId,
 };
 
 use crate::catalog::{self, now_ms};
@@ -67,18 +67,22 @@ pub(crate) fn create_sync_v4(conn: &Connection) -> Result<(), StorageError> {
         ) STRICT;
 
         CREATE TABLE IF NOT EXISTS _skra_sync_peers (
-            node_id          TEXT PRIMARY KEY NOT NULL,
-            last_batch_seq   INTEGER NOT NULL DEFAULT 0,
-            last_lan_op_seq  INTEGER NOT NULL DEFAULT 0,
-            last_hlc_phys_ms INTEGER NOT NULL DEFAULT 0,
-            last_hlc_counter INTEGER NOT NULL DEFAULT 0,
-            updated_at       INTEGER NOT NULL
+            node_id               TEXT PRIMARY KEY NOT NULL,
+            last_batch_seq        INTEGER NOT NULL DEFAULT 0,
+            last_batch_max_op_seq INTEGER NOT NULL DEFAULT 0,
+            last_lan_op_seq       INTEGER NOT NULL DEFAULT 0,
+            last_sent_lan_op_seq  INTEGER NOT NULL DEFAULT 0,
+            last_hlc_phys_ms      INTEGER NOT NULL DEFAULT 0,
+            last_hlc_counter      INTEGER NOT NULL DEFAULT 0,
+            updated_at            INTEGER NOT NULL
         ) STRICT;
 
         CREATE TABLE IF NOT EXISTS _skra_sync_applied_batches (
             node_id    TEXT NOT NULL,
             batch_seq  INTEGER NOT NULL,
             applied_at INTEGER NOT NULL,
+            min_op_seq INTEGER NOT NULL DEFAULT 0,
+            max_op_seq INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (node_id, batch_seq)
         ) STRICT;
 
@@ -100,57 +104,151 @@ pub(crate) fn create_sync_v4(conn: &Connection) -> Result<(), StorageError> {
         ) STRICT;
         ",
     )?;
+    ensure_sync_v4_extensions(conn)?;
+    Ok(())
+}
+
+/// Ensures v4 sync extensions (lazy blob partial index and purged-entity tombstones) exist
+/// on an already-migrated Engine v4+ database.
+pub(crate) fn ensure_sync_v4_extensions(conn: &Connection) -> Result<(), StorageError> {
+    if !has_sync_v4_tables(conn)? {
+        return Ok(());
+    }
+    conn.execute_batch(
+        r"
+        CREATE INDEX IF NOT EXISTS idx_skra_sync_blobs_lazy
+            ON _skra_sync_blobs(blake3_hash)
+            WHERE remote_present = 1 AND local_present = 0;
+
+        CREATE TABLE IF NOT EXISTS _skra_sync_purged_entities (
+            entity_kind TEXT NOT NULL,
+            entity_id   BLOB NOT NULL CHECK(length(entity_id) = 16),
+            purged_at   INTEGER NOT NULL,
+            PRIMARY KEY (entity_kind, entity_id)
+        ) STRICT;
+        ",
+    )?;
+    let mut stmt = conn.prepare("PRAGMA table_info(_skra_sync_peers)")?;
+    let mut rows = stmt.query([])?;
+    let mut has_sent_lan_col = false;
+    let mut has_batch_max_op_col = false;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(1)?;
+        if name == "last_sent_lan_op_seq" {
+            has_sent_lan_col = true;
+        } else if name == "last_batch_max_op_seq" {
+            has_batch_max_op_col = true;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    if !has_sent_lan_col {
+        conn.execute(
+            "ALTER TABLE _skra_sync_peers ADD COLUMN last_sent_lan_op_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_batch_max_op_col {
+        conn.execute(
+            "ALTER TABLE _skra_sync_peers ADD COLUMN last_batch_max_op_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let mut stmt_ab = conn.prepare("PRAGMA table_info(_skra_sync_applied_batches)")?;
+    let mut rows_ab = stmt_ab.query([])?;
+    let mut has_min_op_col = false;
+    let mut has_max_op_col = false;
+    while let Some(r) = rows_ab.next()? {
+        let name: String = r.get(1)?;
+        if name == "min_op_seq" {
+            has_min_op_col = true;
+        } else if name == "max_op_seq" {
+            has_max_op_col = true;
+        }
+    }
+    drop(rows_ab);
+    drop(stmt_ab);
+    if !has_min_op_col {
+        conn.execute(
+            "ALTER TABLE _skra_sync_applied_batches ADD COLUMN min_op_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_max_op_col {
+        conn.execute(
+            "ALTER TABLE _skra_sync_applied_batches ADD COLUMN max_op_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
 /// Backfills v4 HLC watermark & applied-op tables from existing `_skra_oplog` and `_skra_blobs`
-/// rows when migrating a v1/v2/v3 bundle up to v4.
+/// rows when migrating a v1/v2/v3 bundle up to v4, paging in 1,000-op keyset chunks.
 pub(crate) fn backfill_sync_v4(conn: &Connection) -> Result<(), StorageError> {
+    const CHUNK_SIZE: usize = 1_000;
     let ts = now_ms();
-    let mut stmt = conn.prepare(
-        "SELECT op_id, hlc_phys_ms, hlc_counter, hlc_node_id, op_kind,
-                target_table, target_record, target_column, payload_json
-         FROM _skra_oplog
-         ORDER BY op_seq ASC",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut ops = Vec::new();
-    while let Some(r) = rows.next()? {
-        let op_id_b: Vec<u8> = r.get(0)?;
-        let phys: i64 = r.get(1)?;
-        let counter: i64 = r.get(2)?;
-        let node_s: String = r.get(3)?;
-        let kind_s: String = r.get(4)?;
-        let tbl_b: Option<Vec<u8>> = r.get(5)?;
-        let rec_b: Option<Vec<u8>> = r.get(6)?;
-        let col_b: Option<Vec<u8>> = r.get(7)?;
-        let payload_json: String = r.get(8)?;
+    let mut last_seq = 0i64;
 
-        let Some(kind) = SyncOpKind::from_tag(&kind_s) else {
-            continue;
-        };
-        let Some(node_id) = NodeId::new(node_s) else {
-            continue;
-        };
-        ops.push(SyncOp {
-            op_id: OpId::from_slice(&op_id_b)?,
-            hlc: HlcTimestamp {
-                physical_ms: u64::try_from(phys).unwrap_or(0),
-                counter: u32::try_from(counter).unwrap_or(0),
-                node_id,
-            },
-            kind,
-            target_table: tbl_b.as_deref().map(TableId::from_slice).transpose()?,
-            target_record: rec_b.as_deref().map(RecordId::from_slice).transpose()?,
-            target_column: col_b.as_deref().map(ColumnId::from_slice).transpose()?,
-            payload_json,
-        });
-    }
-    drop(rows);
-    drop(stmt);
+    loop {
+        let mut stmt = conn.prepare(
+            "SELECT op_seq, op_id, hlc_phys_ms, hlc_counter, hlc_node_id, op_kind,
+                    target_table, target_record, target_column, payload_json
+             FROM _skra_oplog
+             WHERE op_seq > ?1
+             ORDER BY op_seq ASC
+             LIMIT 1000",
+        )?;
+        let mut rows = stmt.query(params![last_seq])?;
+        let mut ops = Vec::with_capacity(CHUNK_SIZE);
+        let mut fetched = 0usize;
+        while let Some(r) = rows.next()? {
+            fetched += 1;
+            last_seq = r.get(0)?;
+            let op_id_b: Vec<u8> = r.get(1)?;
+            let phys: i64 = r.get(2)?;
+            let counter: i64 = r.get(3)?;
+            let node_s: String = r.get(4)?;
+            let kind_s: String = r.get(5)?;
+            let tbl_b: Option<Vec<u8>> = r.get(6)?;
+            let rec_b: Option<Vec<u8>> = r.get(7)?;
+            let col_b: Option<Vec<u8>> = r.get(8)?;
+            let payload_json: String = r.get(9)?;
 
-    for op in &ops {
-        record_local_watermark_from_op(conn, op)?;
+            let Some(kind) = SyncOpKind::from_tag(&kind_s) else {
+                continue;
+            };
+            let Some(node_id) = NodeId::new(node_s) else {
+                continue;
+            };
+            ops.push(SyncOp {
+                op_id: OpId::from_slice(&op_id_b)?,
+                hlc: HlcTimestamp {
+                    physical_ms: u64::try_from(phys).unwrap_or(0),
+                    counter: u32::try_from(counter).unwrap_or(0),
+                    node_id,
+                },
+                kind,
+                target_table: tbl_b.as_deref().map(TableId::from_slice).transpose()?,
+                target_record: rec_b.as_deref().map(RecordId::from_slice).transpose()?,
+                target_column: col_b.as_deref().map(ColumnId::from_slice).transpose()?,
+                payload_json,
+            });
+        }
+        drop(rows);
+        drop(stmt);
+
+        if fetched == 0 {
+            break;
+        }
+
+        for op in &ops {
+            record_local_watermark_from_op_assuming_v4(conn, op)?;
+        }
+
+        if fetched < CHUNK_SIZE {
+            break;
+        }
     }
 
     // Seed `_skra_sync_blobs` from existing `_skra_blobs`.
@@ -177,7 +275,8 @@ pub(crate) fn has_sync_v4_tables(conn: &Connection) -> Result<bool, StorageError
 }
 
 /// Updates v4 CRDT watermarks (`_skra_cell_hlc`, `_skra_record_hlc`, `_skra_link_hlc`,
-/// `_skra_sync_applied`) for a locally committed [`SyncOp`].
+/// `_skra_schema_hlc`, `_skra_sync_applied`, `_skra_sync_purged_entities`) for a locally
+/// committed [`SyncOp`], strictly guarding every watermark with `hlc_op_wins`.
 pub(crate) fn record_local_watermark_from_op(
     conn: &Connection,
     op: &SyncOp,
@@ -185,6 +284,14 @@ pub(crate) fn record_local_watermark_from_op(
     if !has_sync_v4_tables(conn)? {
         return Ok(());
     }
+    record_local_watermark_from_op_assuming_v4(conn, op)
+}
+
+#[allow(clippy::too_many_lines)]
+fn record_local_watermark_from_op_assuming_v4(
+    conn: &Connection,
+    op: &SyncOp,
+) -> Result<(), StorageError> {
     let ts = now_ms();
     mark_op_applied(conn, op.op_id, ts)?;
 
@@ -193,17 +300,39 @@ pub(crate) fn record_local_watermark_from_op(
             if let (Some(tid), Some(rid), Some(cid)) =
                 (op.target_table, op.target_record, op.target_column)
             {
-                upsert_cell_hlc(conn, tid, rid, cid, &op.hlc, op.op_id)?;
+                let should_write = match load_cell_hlc(conn, tid, rid, cid)? {
+                    None => true,
+                    Some((prev_hlc, prev_op)) => hlc_op_wins(&op.hlc, op.op_id, &prev_hlc, prev_op),
+                };
+                if should_write {
+                    upsert_cell_hlc(conn, tid, rid, cid, &op.hlc, op.op_id)?;
+                }
             }
         }
         SyncOpKind::RecordInsert | SyncOpKind::RecordRestore => {
             if let (Some(tid), Some(rid)) = (op.target_table, op.target_record) {
-                upsert_record_hlc(conn, tid, rid, "active", &op.hlc, op.op_id)?;
+                let should_write = match load_record_hlc(conn, tid, rid)? {
+                    None => true,
+                    Some((_, prev_hlc, prev_op)) => {
+                        hlc_op_wins(&op.hlc, op.op_id, &prev_hlc, prev_op)
+                    }
+                };
+                if should_write {
+                    upsert_record_hlc(conn, tid, rid, "active", &op.hlc, op.op_id)?;
+                }
             }
         }
         SyncOpKind::RecordTombstone => {
             if let (Some(tid), Some(rid)) = (op.target_table, op.target_record) {
-                upsert_record_hlc(conn, tid, rid, "deleted", &op.hlc, op.op_id)?;
+                let should_write = match load_record_hlc(conn, tid, rid)? {
+                    None => true,
+                    Some((_, prev_hlc, prev_op)) => {
+                        hlc_op_wins(&op.hlc, op.op_id, &prev_hlc, prev_op)
+                    }
+                };
+                if should_write {
+                    upsert_record_hlc(conn, tid, rid, "deleted", &op.hlc, op.op_id)?;
+                }
             }
         }
         SyncOpKind::RelationLink | SyncOpKind::RelationUnlink => {
@@ -214,32 +343,323 @@ pub(crate) fn record_local_watermark_from_op(
                 && let (Ok(rel_id), Ok(dst_id)) =
                     (rel_s.parse::<RelationId>(), dst_s.parse::<RecordId>())
             {
-                let is_linked = op.kind == SyncOpKind::RelationLink;
-                let sort_order = v
-                    .get("sort_order")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0);
-                upsert_link_hlc(
-                    conn, rel_id, src_id, dst_id, is_linked, sort_order, &op.hlc, op.op_id,
-                )?;
+                let should_write = match load_link_hlc(conn, rel_id, src_id, dst_id)? {
+                    None => true,
+                    Some((_, _, prev_hlc, prev_op)) => {
+                        hlc_op_wins(&op.hlc, op.op_id, &prev_hlc, prev_op)
+                    }
+                };
+                if should_write {
+                    let is_linked = op.kind == SyncOpKind::RelationLink;
+                    let sort_order = v
+                        .get("sort_order")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    upsert_link_hlc(
+                        conn, rel_id, src_id, dst_id, is_linked, sort_order, &op.hlc, op.op_id,
+                    )?;
+                }
             }
         }
         SyncOpKind::SchemaOp => {
-            if let Ok(schema_op) = serde_json::from_str::<SchemaOp>(&op.payload_json)
-                && let Some((ekind, eid, attr)) = schema_op_lww_key(conn, &schema_op)
-            {
-                let should_write = match load_schema_hlc(conn, ekind, &eid, attr)? {
-                    None => true,
-                    Some((prev_hlc, prev_op)) => hlc_op_wins(&op.hlc, op.op_id, &prev_hlc, prev_op),
-                };
-                if should_write {
-                    upsert_schema_hlc(conn, ekind, &eid, attr, &op.hlc, op.op_id)?;
+            if let Ok(schema_op) = serde_json::from_str::<SchemaOp>(&op.payload_json) {
+                match &schema_op {
+                    SchemaOp::ChangeColumnType { column_id, .. } => {
+                        for attr in ["field_type", "type_config", "constraints"] {
+                            upsert_schema_hlc_monotonic(
+                                conn,
+                                "column",
+                                column_id.as_bytes(),
+                                attr,
+                                &op.hlc,
+                                op.op_id,
+                            )?;
+                        }
+                    }
+                    SchemaOp::PurgeTable { table_id, .. } => {
+                        mark_entity_purged(conn, "table", table_id.as_bytes(), ts)?;
+                        purge_pending_ops_for_entity(conn, Some(*table_id), None, ts)?;
+                    }
+                    SchemaOp::PurgeColumn { column_id, .. } => {
+                        mark_entity_purged(conn, "column", column_id.as_bytes(), ts)?;
+                        purge_pending_ops_for_entity(conn, None, Some(*column_id), ts)?;
+                    }
+                    _ => {
+                        if let Some((ekind, eid, attr)) = schema_op_lww_key(conn, &schema_op) {
+                            upsert_schema_hlc_monotonic(
+                                conn, ekind, &eid, attr, &op.hlc, op.op_id,
+                            )?;
+                        }
+                    }
                 }
             }
         }
     }
 
     Ok(())
+}
+
+/// Monotonically updates `_skra_schema_hlc` only when `(hlc, op_id)` beats any existing entry.
+pub(crate) fn upsert_schema_hlc_monotonic(
+    conn: &Connection,
+    entity_kind: &str,
+    entity_id: &[u8; 16],
+    attr: &str,
+    hlc: &HlcTimestamp,
+    op_id: OpId,
+) -> Result<(), StorageError> {
+    let should_write = match load_schema_hlc(conn, entity_kind, entity_id, attr)? {
+        None => true,
+        Some((prev_hlc, prev_op)) => hlc_op_wins(hlc, op_id, &prev_hlc, prev_op),
+    };
+    if should_write {
+        upsert_schema_hlc(conn, entity_kind, entity_id, attr, hlc, op_id)?;
+    }
+    Ok(())
+}
+
+/// Records an irreversibly purged table or column ID in `_skra_sync_purged_entities`.
+pub(crate) fn mark_entity_purged(
+    conn: &Connection,
+    entity_kind: &str,
+    entity_id: &[u8; 16],
+    ts: i64,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO _skra_sync_purged_entities(entity_kind, entity_id, purged_at)
+         VALUES (?1, ?2, ?3)",
+        params![entity_kind, entity_id.as_slice(), ts],
+    )?;
+    Ok(())
+}
+
+/// Returns `true` if `(entity_kind, entity_id)` was previously irreversibly purged.
+pub(crate) fn is_entity_purged(
+    conn: &Connection,
+    entity_kind: &str,
+    entity_id: &[u8; 16],
+) -> Result<bool, StorageError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM _skra_sync_purged_entities
+            WHERE entity_kind = ?1 AND entity_id = ?2
+         )",
+        params![entity_kind, entity_id.as_slice()],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Drops any deferred `_skra_sync_pending` rows targeting a newly purged table or column and
+/// marks their `op_id`s applied so replays never re-queue them indefinitely.
+pub(crate) fn purge_pending_ops_for_entity(
+    conn: &Connection,
+    purged_table: Option<TableId>,
+    purged_column: Option<ColumnId>,
+    ts: i64,
+) -> Result<(), StorageError> {
+    let mut stmt = conn.prepare("SELECT op_id, op_json FROM _skra_sync_pending")?;
+    let mut rows = stmt.query([])?;
+    let mut to_remove = Vec::new();
+    while let Some(r) = rows.next()? {
+        let op_id_b: Vec<u8> = r.get(0)?;
+        let op_json: String = r.get(1)?;
+        let Ok(op_id) = OpId::from_slice(&op_id_b) else {
+            continue;
+        };
+        let Ok(op) = serde_json::from_str::<SyncOp>(&op_json) else {
+            continue;
+        };
+        let matches = purged_table.is_some_and(|tid| op.target_table == Some(tid))
+            || purged_column.is_some_and(|cid| op.target_column == Some(cid))
+            || (op.kind == SyncOpKind::SchemaOp
+                && serde_json::from_str::<SchemaOp>(&op.payload_json)
+                    .is_ok_and(|sop| schema_op_matches_entity(&sop, purged_table, purged_column)));
+        if matches {
+            to_remove.push(op_id);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+
+    for op_id in to_remove {
+        conn.execute(
+            "DELETE FROM _skra_sync_pending WHERE op_id = ?1",
+            params![op_id.as_bytes().as_slice()],
+        )?;
+        mark_op_applied(conn, op_id, ts)?;
+    }
+    Ok(())
+}
+
+/// Returns `true` if `schema_op` directly targets `purged_table` or `purged_column`.
+pub(crate) fn schema_op_matches_entity(
+    schema_op: &SchemaOp,
+    purged_table: Option<TableId>,
+    purged_column: Option<ColumnId>,
+) -> bool {
+    let match_t = |tid: TableId| purged_table == Some(tid);
+    let match_c = |cid: ColumnId| purged_column == Some(cid);
+    match schema_op {
+        SchemaOp::CreateTable { table_id, .. } | SchemaOp::CreateScript { table_id, .. } => {
+            table_id.is_some_and(match_t)
+        }
+        SchemaOp::RenameTableDisplay { table_id, .. }
+        | SchemaOp::RenameTableApi { table_id, .. }
+        | SchemaOp::ArchiveTable { table_id }
+        | SchemaOp::RestoreTable { table_id }
+        | SchemaOp::PurgeTable { table_id, .. }
+        | SchemaOp::ReorderColumns { table_id, .. } => match_t(*table_id),
+        SchemaOp::AddColumn { table_id, column } => {
+            match_t(*table_id) || column.column_id.is_some_and(match_c)
+        }
+        SchemaOp::RenameColumnDisplay {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::RenameColumnApi {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::UpdateColumnConfig {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::UpdateColumnConstraints {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::ChangeColumnType {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::ArchiveColumn {
+            table_id,
+            column_id,
+        }
+        | SchemaOp::RestoreColumn {
+            table_id,
+            column_id,
+        }
+        | SchemaOp::PurgeColumn {
+            table_id,
+            column_id,
+            ..
+        } => match_t(*table_id) || match_c(*column_id),
+        SchemaOp::CreateRelation {
+            source_column_id,
+            source_table_id,
+            target_table_id,
+            ..
+        } => {
+            match_t(*source_table_id)
+                || match_t(*target_table_id)
+                || source_column_id.is_some_and(match_c)
+        }
+        SchemaOp::UpdateRelationOnDelete { .. }
+        | SchemaOp::ArchiveRelation { .. }
+        | SchemaOp::UpdateScript { .. }
+        | SchemaOp::SetScriptTrust { .. }
+        | SchemaOp::ArchiveScript { .. } => false,
+    }
+}
+
+/// Returns `true` if any table or column directly referenced by `schema_op` is recorded in
+/// `_skra_sync_purged_entities`.
+pub(crate) fn schema_op_targets_purged_entity(
+    conn: &Connection,
+    schema_op: &SchemaOp,
+) -> Result<bool, StorageError> {
+    match schema_op {
+        SchemaOp::CreateTable { table_id, .. } | SchemaOp::CreateScript { table_id, .. } => {
+            match table_id {
+                Some(tid) => is_entity_purged(conn, "table", tid.as_bytes()),
+                None => Ok(false),
+            }
+        }
+        SchemaOp::RenameTableDisplay { table_id, .. }
+        | SchemaOp::RenameTableApi { table_id, .. }
+        | SchemaOp::ArchiveTable { table_id }
+        | SchemaOp::RestoreTable { table_id }
+        | SchemaOp::PurgeTable { table_id, .. }
+        | SchemaOp::ReorderColumns { table_id, .. } => {
+            is_entity_purged(conn, "table", table_id.as_bytes())
+        }
+        SchemaOp::AddColumn { table_id, column } => {
+            if is_entity_purged(conn, "table", table_id.as_bytes())? {
+                return Ok(true);
+            }
+            if let Some(cid) = column.column_id {
+                return is_entity_purged(conn, "column", cid.as_bytes());
+            }
+            Ok(false)
+        }
+        SchemaOp::RenameColumnDisplay {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::RenameColumnApi {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::UpdateColumnConfig {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::UpdateColumnConstraints {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::ChangeColumnType {
+            table_id,
+            column_id,
+            ..
+        }
+        | SchemaOp::ArchiveColumn {
+            table_id,
+            column_id,
+        }
+        | SchemaOp::RestoreColumn {
+            table_id,
+            column_id,
+        }
+        | SchemaOp::PurgeColumn {
+            table_id,
+            column_id,
+            ..
+        } => Ok(is_entity_purged(conn, "table", table_id.as_bytes())?
+            || is_entity_purged(conn, "column", column_id.as_bytes())?),
+        SchemaOp::CreateRelation {
+            source_column_id,
+            source_table_id,
+            target_table_id,
+            ..
+        } => {
+            if is_entity_purged(conn, "table", source_table_id.as_bytes())?
+                || is_entity_purged(conn, "table", target_table_id.as_bytes())?
+            {
+                return Ok(true);
+            }
+            if let Some(cid) = source_column_id {
+                return is_entity_purged(conn, "column", cid.as_bytes());
+            }
+            Ok(false)
+        }
+        SchemaOp::UpdateRelationOnDelete { .. }
+        | SchemaOp::ArchiveRelation { .. }
+        | SchemaOp::UpdateScript { .. }
+        | SchemaOp::SetScriptTrust { .. }
+        | SchemaOp::ArchiveScript { .. } => Ok(false),
+    }
 }
 
 /// Computes the canonical LWW attribute key `(entity_kind, entity_id, attr)` for mutable
@@ -284,12 +704,7 @@ pub(crate) fn schema_op_lww_key(
             Some(("relation", *relation_id.as_bytes(), "on_delete"))
         }
         SchemaOp::ArchiveRelation { relation_id } => {
-            if let Ok(rel) = catalog::load_relation(conn, *relation_id)
-                && matches!(
-                    rel.kind,
-                    RelationKind::Reference1ToN | RelationKind::Composition1ToN
-                )
-            {
+            if let Ok(rel) = catalog::load_relation(conn, *relation_id) {
                 return Some(("column", *rel.source_column_id.as_bytes(), "archived_at"));
             }
             Some(("relation", *relation_id.as_bytes(), "archived_at"))

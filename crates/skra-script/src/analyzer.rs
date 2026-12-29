@@ -12,7 +12,7 @@ use skra_model::{
 };
 
 use crate::error::{FormulaError, MAX_SCRIPT_SOURCE_BYTES};
-use crate::lexer::{JsTok, ensure_balanced_expression, lex_js};
+use crate::lexer::{JsTok, ensure_balanced_tokens, lex_js};
 use crate::sandbox::QuickJsRuntime;
 
 /// Result of analyzing and validating a candidate formula expression against a catalog.
@@ -53,7 +53,7 @@ pub fn analyze_formula(
 
     // 1. Lex source & verify single balanced expression BEFORE touching QuickJS.
     let tokens = lex_js(source)?;
-    ensure_balanced_expression(source)?;
+    ensure_balanced_tokens(&tokens)?;
 
     // 2. Validate strict-mode JavaScript syntax via hardened QuickJS-ng (zero execution).
     let rt = QuickJsRuntime::new();
@@ -71,11 +71,13 @@ pub fn analyze_formula(
         .filter(|c| c.table_id == table_id && c.archived_at.is_none())
         .collect();
 
+    let empty_shadows = HashSet::new();
     extract_from_tokens(
         catalog,
         table_id,
         &active_cols,
         &tokens,
+        &empty_shadows,
         &mut deps,
         &mut dep_set,
         &mut volatile,
@@ -98,12 +100,13 @@ pub fn analyze_formula(
 
 // --- Dependency Extraction, Lexical Shadow Tracking & Soundness Validation ---
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn extract_from_tokens(
     catalog: &CatalogSnapshot,
     table_id: TableId,
     active_cols: &[&ColumnDef],
     tokens: &[JsTok],
+    inherited_shadows: &HashSet<String>,
     deps: &mut Vec<FormulaDep>,
     dep_set: &mut HashSet<FormulaDep>,
     volatile: &mut bool,
@@ -115,15 +118,29 @@ fn extract_from_tokens(
     while i < tokens.len() {
         active_shadows.retain(|(end_idx, _)| i <= *end_idx);
 
-        // Detect `function [name](params...) { ... }` parameter shadowing (`row`/`rel`).
+        // Detect `function [*] [name](params...) { ... }` parameter shadowing & default initializers.
         if let JsTok::Ident(kw) = &tokens[i]
             && kw == "function"
-            && let Some((params, body_open)) = parse_function_header(tokens, i)
+            && let Some((param_slice, body_open)) = parse_function_header(tokens, i)
         {
+            let outer_shadows = current_shadow_set(inherited_shadows, &active_shadows);
+            let extracted = extract_param_list(param_slice, &outer_shadows);
+            for (expr_shadows, expr_slice) in extracted.initializers {
+                extract_from_tokens(
+                    catalog,
+                    table_id,
+                    active_cols,
+                    expr_slice,
+                    &expr_shadows,
+                    deps,
+                    dep_set,
+                    volatile,
+                )?;
+            }
             if let Some(body_close) = find_matching_brace(tokens, body_open)
-                && !params.is_empty()
+                && !extracted.shadowed.is_empty()
             {
-                active_shadows.push((body_close, params));
+                active_shadows.push((body_close, extracted.shadowed));
             }
             i = body_open + 1;
             continue;
@@ -143,21 +160,35 @@ fn extract_from_tokens(
             continue;
         }
 
-        // Detect parenthesized arrow `(a, row) => ...`.
+        // Detect parenthesized arrow `(a, row = expr) => ...` including default initializers.
         if tokens[i] == JsTok::LParen
-            && let Some((params, arrow_idx)) = parse_paren_arrow_header(tokens, i)
+            && let Some((param_slice, arrow_idx)) = parse_paren_arrow_header(tokens, i)
         {
+            let outer_shadows = current_shadow_set(inherited_shadows, &active_shadows);
+            let extracted = extract_param_list(param_slice, &outer_shadows);
+            for (expr_shadows, expr_slice) in extracted.initializers {
+                extract_from_tokens(
+                    catalog,
+                    table_id,
+                    active_cols,
+                    expr_slice,
+                    &expr_shadows,
+                    deps,
+                    dep_set,
+                    volatile,
+                )?;
+            }
             let body_start = arrow_idx + 1;
             let body_end = find_arrow_body_end(tokens, body_start);
-            if !params.is_empty() {
-                active_shadows.push((body_end, params));
+            if !extracted.shadowed.is_empty() {
+                active_shadows.push((body_end, extracted.shadowed));
             }
             i = body_start;
             continue;
         }
 
-        // Detect object destructuring `const|let|var { a, b: alias } = row` (when `row` is NOT shadowed).
-        let row_shadowed = is_shadowed(&active_shadows, "row");
+        // Detect object destructuring `const|let|var { a = expr, b: alias } = row` (when `row` is NOT shadowed).
+        let row_shadowed = is_shadowed(inherited_shadows, &active_shadows, "row");
         if !row_shadowed
             && let JsTok::Ident(kw) = &tokens[i]
             && matches!(kw.as_str(), "const" | "let" | "var")
@@ -171,7 +202,20 @@ fn extract_from_tokens(
                 Some(JsTok::Dot | JsTok::QuestionDot | JsTok::LBracket)
             )
         {
-            let names = extract_destructured_keys(&tokens[i + 2..close_idx])?;
+            let (names, init_exprs) = extract_destructured_keys(&tokens[i + 2..close_idx])?;
+            let outer_shadows = current_shadow_set(inherited_shadows, &active_shadows);
+            for expr_slice in init_exprs {
+                extract_from_tokens(
+                    catalog,
+                    table_id,
+                    active_cols,
+                    expr_slice,
+                    &outer_shadows,
+                    deps,
+                    dep_set,
+                    volatile,
+                )?;
+            }
             for name in names {
                 resolve_row_property(
                     catalog,
@@ -264,7 +308,7 @@ fn extract_from_tokens(
             }
 
             // Root `rel` access (`rel.items` or `rel["items"]`, unless shadowed).
-            if ident == "rel" && !is_shadowed(&active_shadows, "rel") {
+            if ident == "rel" && !is_shadowed(inherited_shadows, &active_shadows, "rel") {
                 let (rel_name, after_prop) = parse_static_member_access(tokens, i, "rel")?;
                 resolve_rel_collection(catalog, table_id, active_cols, &rel_name, deps, dep_set)?;
                 i = after_prop;
@@ -301,12 +345,30 @@ fn is_volatile_reference(ident: &str, tokens: &[JsTok], idx: usize) -> bool {
     }
 }
 
-fn is_shadowed(shadows: &[(usize, HashSet<String>)], name: &str) -> bool {
-    shadows.iter().any(|(_, set)| set.contains(name))
+fn is_shadowed(
+    inherited: &HashSet<String>,
+    local: &[(usize, HashSet<String>)],
+    name: &str,
+) -> bool {
+    inherited.contains(name) || local.iter().any(|(_, set)| set.contains(name))
 }
 
-fn parse_function_header(tokens: &[JsTok], fn_idx: usize) -> Option<(HashSet<String>, usize)> {
+fn current_shadow_set(
+    inherited: &HashSet<String>,
+    local: &[(usize, HashSet<String>)],
+) -> HashSet<String> {
+    let mut set = inherited.clone();
+    for (_, s) in local {
+        set.extend(s.iter().cloned());
+    }
+    set
+}
+
+fn parse_function_header(tokens: &[JsTok], fn_idx: usize) -> Option<(&[JsTok], usize)> {
     let mut p = fn_idx + 1;
+    if tokens.get(p) == Some(&JsTok::Other('*')) {
+        p += 1;
+    }
     if matches!(tokens.get(p), Some(JsTok::Ident(_))) {
         p += 1;
     }
@@ -318,50 +380,222 @@ fn parse_function_header(tokens: &[JsTok], fn_idx: usize) -> Option<(HashSet<Str
     if tokens.get(body_open) != Some(&JsTok::LBrace) {
         return None;
     }
-    let params = extract_shadowed_params(&tokens[p + 1..close_paren]);
-    Some((params, body_open))
+    Some((&tokens[p + 1..close_paren], body_open))
 }
 
-fn parse_paren_arrow_header(tokens: &[JsTok], open_idx: usize) -> Option<(HashSet<String>, usize)> {
+fn parse_paren_arrow_header(tokens: &[JsTok], open_idx: usize) -> Option<(&[JsTok], usize)> {
     let close_paren = find_matching_paren(tokens, open_idx)?;
     let arrow_idx = close_paren + 1;
     if tokens.get(arrow_idx) != Some(&JsTok::Arrow) {
         return None;
     }
-    let params = extract_shadowed_params(&tokens[open_idx + 1..close_paren]);
-    Some((params, arrow_idx))
+    Some((&tokens[open_idx + 1..close_paren], arrow_idx))
 }
 
-fn extract_shadowed_params(inner: &[JsTok]) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn split_top_level_commas(tokens: &[JsTok]) -> Vec<&[JsTok]> {
+    let mut parts = Vec::new();
     let mut depth = 0usize;
-    let mut expect_param = true;
-    for tok in inner {
-        if depth > 0 {
-            match tok {
-                JsTok::LParen | JsTok::LBracket | JsTok::LBrace => depth += 1,
-                JsTok::RParen | JsTok::RBracket | JsTok::RBrace => depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
+    let mut start = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
         match tok {
-            JsTok::Comma => expect_param = true,
-            JsTok::Spread => {}
-            JsTok::LParen | JsTok::LBracket | JsTok::LBrace => {
-                depth += 1;
-                expect_param = false;
+            JsTok::LParen | JsTok::LBracket | JsTok::LBrace => depth += 1,
+            JsTok::RParen | JsTok::RBracket | JsTok::RBrace => depth = depth.saturating_sub(1),
+            JsTok::Comma if depth == 0 => {
+                parts.push(&tokens[start..idx]);
+                start = idx + 1;
             }
-            JsTok::Ident(name) if expect_param => {
-                if matches!(name.as_str(), "row" | "rel") {
-                    out.insert(name.clone());
-                }
-                expect_param = false;
-            }
-            _ => expect_param = false,
+            _ => {}
         }
     }
-    out
+    if start <= tokens.len() {
+        parts.push(&tokens[start..]);
+    }
+    parts
+}
+
+fn split_top_level_eq(tokens: &[JsTok]) -> (&[JsTok], Option<&[JsTok]>) {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            JsTok::LParen | JsTok::LBracket | JsTok::LBrace => depth += 1,
+            JsTok::RParen | JsTok::RBracket | JsTok::RBrace => depth = depth.saturating_sub(1),
+            JsTok::Eq if depth == 0 => {
+                return (&tokens[..idx], Some(&tokens[idx + 1..]));
+            }
+            _ => {}
+        }
+    }
+    (tokens, None)
+}
+
+fn find_matching_delim(
+    tokens: &[JsTok],
+    open_idx: usize,
+    open: &JsTok,
+    close: &JsTok,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, tok) in tokens[open_idx..].iter().enumerate() {
+        if tok == open {
+            depth += 1;
+        } else if tok == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open_idx + offset);
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_paren(tokens: &[JsTok], open_idx: usize) -> Option<usize> {
+    find_matching_delim(tokens, open_idx, &JsTok::LParen, &JsTok::RParen)
+}
+
+fn find_matching_brace(tokens: &[JsTok], open_idx: usize) -> Option<usize> {
+    find_matching_delim(tokens, open_idx, &JsTok::LBrace, &JsTok::RBrace)
+}
+
+fn find_matching_bracket(tokens: &[JsTok], open_idx: usize) -> Option<usize> {
+    find_matching_delim(tokens, open_idx, &JsTok::LBracket, &JsTok::RBracket)
+}
+
+fn record_shadow_ident(tok: &JsTok, bound_shadows: &mut HashSet<String>) {
+    if let JsTok::Ident(name) = tok
+        && matches!(name.as_str(), "row" | "rel")
+    {
+        bound_shadows.insert(name.clone());
+    }
+}
+
+fn collect_sub_pattern<'a>(
+    tokens: &'a [JsTok],
+    bound_shadows: &mut HashSet<String>,
+    expr_slices: &mut Vec<&'a [JsTok]>,
+) {
+    let (sub_pat, def_expr) = split_top_level_eq(tokens);
+    collect_pattern_bindings_and_exprs(sub_pat, bound_shadows, expr_slices);
+    if let Some(expr) = def_expr
+        && !expr.is_empty()
+    {
+        expr_slices.push(expr);
+    }
+}
+
+struct ExtractedParams<'a> {
+    shadowed: HashSet<String>,
+    initializers: Vec<(HashSet<String>, &'a [JsTok])>,
+}
+
+/// Extracts shadowed `row`/`rel` parameter bindings and every default-value initializer or
+/// computed-key expression sub-slice from a function or arrow parameter list.
+fn extract_param_list<'a>(
+    inner: &'a [JsTok],
+    outer_shadows: &HashSet<String>,
+) -> ExtractedParams<'a> {
+    let mut shadowed = HashSet::new();
+    let mut running_shadows = outer_shadows.clone();
+    let mut initializers = Vec::new();
+
+    for raw_item in split_top_level_commas(inner) {
+        let item = raw_item.strip_prefix(&[JsTok::Spread]).unwrap_or(raw_item);
+        if item.is_empty() {
+            continue;
+        }
+        let (pat, default_expr) = split_top_level_eq(item);
+        let shadows_for_this_param = running_shadows.clone();
+        let mut pat_bound = HashSet::new();
+        let mut pat_exprs = Vec::new();
+        collect_pattern_bindings_and_exprs(pat, &mut pat_bound, &mut pat_exprs);
+
+        if let Some(expr) = default_expr
+            && !expr.is_empty()
+        {
+            initializers.push((shadows_for_this_param.clone(), expr));
+        }
+        for expr in pat_exprs {
+            if !expr.is_empty() {
+                initializers.push((shadows_for_this_param.clone(), expr));
+            }
+        }
+        for name in pat_bound {
+            running_shadows.insert(name.clone());
+            shadowed.insert(name);
+        }
+    }
+    ExtractedParams {
+        shadowed,
+        initializers,
+    }
+}
+
+fn find_top_level_colon(tokens: &[JsTok]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            JsTok::LParen | JsTok::LBracket | JsTok::LBrace => depth += 1,
+            JsTok::RParen | JsTok::RBracket | JsTok::RBrace => depth = depth.saturating_sub(1),
+            JsTok::Colon if depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_pattern_bindings_and_exprs<'a>(
+    pat: &'a [JsTok],
+    bound_shadows: &mut HashSet<String>,
+    expr_slices: &mut Vec<&'a [JsTok]>,
+) {
+    match pat {
+        [tok @ JsTok::Ident(_)] => record_shadow_ident(tok, bound_shadows),
+        [JsTok::LBrace, rest @ .., JsTok::RBrace] => {
+            for item in split_top_level_commas(rest) {
+                if item.is_empty() {
+                    continue;
+                }
+                if item[0] == JsTok::Spread {
+                    collect_pattern_bindings_and_exprs(&item[1..], bound_shadows, expr_slices);
+                } else if item[0] == JsTok::LBracket {
+                    if let Some(close_b) = find_matching_bracket(item, 0) {
+                        expr_slices.push(&item[1..close_b]);
+                        if item.get(close_b + 1) == Some(&JsTok::Colon) {
+                            collect_sub_pattern(&item[close_b + 2..], bound_shadows, expr_slices);
+                        }
+                    }
+                } else {
+                    match item.get(1) {
+                        Some(JsTok::Colon) => {
+                            collect_sub_pattern(&item[2..], bound_shadows, expr_slices);
+                        }
+                        Some(JsTok::Eq) => {
+                            record_shadow_ident(&item[0], bound_shadows);
+                            expr_slices.push(&item[2..]);
+                        }
+                        None => record_shadow_ident(&item[0], bound_shadows),
+                        _ => {
+                            if let Some(colon_idx) = find_top_level_colon(item) {
+                                collect_sub_pattern(
+                                    &item[colon_idx + 1..],
+                                    bound_shadows,
+                                    expr_slices,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        [JsTok::LBracket, rest @ .., JsTok::RBracket] => {
+            for raw_item in split_top_level_commas(rest) {
+                let item = raw_item.strip_prefix(&[JsTok::Spread]).unwrap_or(raw_item);
+                if !item.is_empty() {
+                    collect_sub_pattern(item, bound_shadows, expr_slices);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn find_arrow_body_end(tokens: &[JsTok], body_start: usize) -> usize {
@@ -389,23 +623,6 @@ fn find_arrow_body_end(tokens: &[JsTok], body_start: usize) -> usize {
         j += 1;
     }
     tokens.len().saturating_sub(1)
-}
-
-fn find_matching_paren(tokens: &[JsTok], open_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (offset, tok) in tokens[open_idx..].iter().enumerate() {
-        match tok {
-            JsTok::LParen => depth += 1,
-            JsTok::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(open_idx + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 /// Parses `.ident`, `?.ident`, `["lit"]`, or `?.["lit"]` starting right after `base_idx`.
@@ -457,41 +674,18 @@ fn parse_static_member_access(
     }
 }
 
-fn find_matching_brace(tokens: &[JsTok], open_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (offset, tok) in tokens[open_idx..].iter().enumerate() {
-        match tok {
-            JsTok::LBrace => depth += 1,
-            JsTok::RBrace => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(open_idx + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn extract_destructured_keys(inner: &[JsTok]) -> Result<Vec<String>, FormulaError> {
+fn extract_destructured_keys(
+    inner: &[JsTok],
+) -> Result<(Vec<String>, Vec<&[JsTok]>), FormulaError> {
     let mut keys = Vec::new();
-    let mut i = 0usize;
-    let mut nested = 0usize;
-    let mut expect_key = true;
+    let mut expr_slices = Vec::new();
+    let mut ignored_shadows = HashSet::new();
 
-    while i < inner.len() {
-        let tok = &inner[i];
-        if nested > 0 {
-            match tok {
-                JsTok::LBrace | JsTok::LBracket | JsTok::LParen => nested += 1,
-                JsTok::RBrace | JsTok::RBracket | JsTok::RParen => nested -= 1,
-                _ => {}
-            }
-            i += 1;
+    for item in split_top_level_commas(inner) {
+        if item.is_empty() {
             continue;
         }
-        match tok {
+        match &item[0] {
             JsTok::Spread => {
                 return Err(FormulaError::DynamicAccessNotAllowed {
                     ident: "row",
@@ -499,32 +693,43 @@ fn extract_destructured_keys(inner: &[JsTok]) -> Result<Vec<String>, FormulaErro
                         .to_owned(),
                 });
             }
-            JsTok::LBracket if expect_key => {
+            JsTok::LBracket => {
                 return Err(FormulaError::DynamicAccessNotAllowed {
                     ident: "row",
                     detail: "computed property keys while destructuring `row` are not allowed"
                         .to_owned(),
                 });
             }
-            JsTok::Comma => {
-                expect_key = true;
-            }
-            JsTok::LBrace | JsTok::LBracket | JsTok::LParen => {
-                nested += 1;
-            }
-            JsTok::Ident(name) if expect_key => {
+            JsTok::Ident(name) | JsTok::StringLit(name) => {
                 keys.push(name.clone());
-                expect_key = false;
+                match item.get(1) {
+                    Some(JsTok::Eq) => {
+                        if !item[2..].is_empty() {
+                            expr_slices.push(&item[2..]);
+                        }
+                    }
+                    Some(JsTok::Colon) => {
+                        collect_sub_pattern(&item[2..], &mut ignored_shadows, &mut expr_slices);
+                    }
+                    _ => {}
+                }
             }
-            JsTok::StringLit(name) if expect_key => {
-                keys.push(name.clone());
-                expect_key = false;
+            _ => {
+                // Numeric or other literal property keys (e.g. `const { 0: x = today() } = row`):
+                // extract any sub-pattern / default initializer for full soundness & volatility
+                // scanning AND record the unknown key so `resolve_row_property` rejects it cleanly.
+                if let Some(colon_idx) = find_top_level_colon(item) {
+                    collect_sub_pattern(
+                        &item[colon_idx + 1..],
+                        &mut ignored_shadows,
+                        &mut expr_slices,
+                    );
+                }
+                keys.push("<numeric>".to_owned());
             }
-            _ => {}
         }
-        i += 1;
     }
-    Ok(keys)
+    Ok((keys, expr_slices))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

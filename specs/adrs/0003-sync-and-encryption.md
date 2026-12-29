@@ -70,7 +70,7 @@ Alle Daten-, Schema- und Artefakt-Änderungen laufen über typisierte, atomare O
 
 ### 5. Transport-Adapter & UX-Modell
 Alle asynchronen Speicher-Konnektoren implementieren ein minimales 4-Methoden-Trait (`SyncBackend`: `list`, `get`, `put_atomic`, `delete`):
-- **LAN / WLAN P2P:** `mdns-sd` Auto-Discovery + TLS 1.3 (`X25519MLKEM768`) + direkter Delta-Austausch über Peer-Watermarks (erfordert gleichzeitig geöffnete Apps im selben WLAN).
+- **LAN / WLAN P2P:** `mdns-sd` Auto-Discovery (stündlich rotierender blinder Tag) + pure-Rust `SKLP v2` (`X25519` + NIST FIPS 203 `fips203::ml_kem_768` + Pre-KEM `SyncKey`-Authenticator + direktionales `XChaCha20-Poly1305`) + direkter Delta-Austausch über isolierte LAN-Peer-Watermarks (`last_lan_op_seq`; erfordert gleichzeitig geöffnete Apps im selben WLAN).
 - **BYO-Storage (asynchron):**
   1. **Lokaler Sync-Ordner** (100 % Syncthing-/rsync-sicher, da nur unveränderliche `.enc`-Chunks)
   2. **WebDAV / Nextcloud**

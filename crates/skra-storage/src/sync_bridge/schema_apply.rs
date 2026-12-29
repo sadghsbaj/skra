@@ -1,11 +1,17 @@
-//! Remote [`SchemaOp`] CRDT application with LWW conflict resolution (`_skra_schema_hlc`)
-//! and deterministic disambiguation on concurrent `DuplicateName` collisions.
+//! Remote [`SchemaOp`] CRDT application with LWW conflict resolution (`_skra_schema_hlc`),
+//! purged-entity tombstones (`_skra_sync_purged_entities`), and strictly symmetric deterministic
+//! disambiguation on concurrent `DuplicateName` collisions.
 
-use rusqlite::Connection;
-use skra_model::{ApiName, ConflictKind, DisplayName, RecordId, SchemaOp, SyncOp, TableId};
+use rusqlite::{Connection, params};
+use skra_model::{
+    ApiName, ColumnId, ConflictKind, DisplayName, RecordId, SchemaOp, ScriptId, SyncOp, TableId,
+};
 
 use super::conflicts::insert_conflict;
-use super::schema_v4::{hlc_op_wins, load_schema_hlc, schema_op_lww_key, upsert_schema_hlc};
+use super::schema_v4::{
+    hlc_op_wins, load_schema_hlc, mark_entity_purged, purge_pending_ops_for_entity,
+    schema_op_lww_key, schema_op_targets_purged_entity, upsert_schema_hlc_monotonic,
+};
 use crate::bundle::BundlePaths;
 use crate::catalog::{self, now_ms};
 use crate::error::StorageError;
@@ -18,7 +24,8 @@ pub(super) enum SchemaApplyResult {
         table_id: Option<TableId>,
         conflict_logged: bool,
     },
-    /// Already present or superseded by a strictly newer `_skra_schema_hlc` entry.
+    /// Already present, superseded by a strictly newer `_skra_schema_hlc` entry, or targeting an
+    /// irreversibly purged entity.
     Superseded,
     /// Missing causal prerequisite (table/column/relation/script not yet present); defer to pending.
     Defer(String),
@@ -33,26 +40,37 @@ pub(super) fn apply_remote_schema_op(
 ) -> Result<SchemaApplyResult, StorageError> {
     let schema_op: SchemaOp = serde_json::from_str(&sync_op.payload_json)?;
 
-    // Idempotency & causal deferral checks for CreateTable / AddColumn / CreateRelation / CreateScript.
+    // Drop any op targeting an irreversibly purged table/column so it never wedges `_skra_sync_pending`.
+    if schema_op_targets_purged_entity(conn, &schema_op)? {
+        return Ok(SchemaApplyResult::Superseded);
+    }
+
+    // Idempotency & causal deferral checks (matching strictly on `*NotFound` so real DB errors propagate!).
     match &schema_op {
         SchemaOp::CreateTable {
             table_id: Some(tid),
             ..
-        } => {
-            if catalog::load_table(conn, *tid).is_ok() {
-                return Ok(SchemaApplyResult::Superseded);
-            }
-        }
+        } => match catalog::load_table(conn, *tid) {
+            Ok(_) => return Ok(SchemaApplyResult::Superseded),
+            Err(StorageError::TableNotFound(_)) => {}
+            Err(e) => return Err(e),
+        },
         SchemaOp::AddColumn { table_id, column } => {
-            if catalog::load_table(conn, *table_id).is_err() {
-                return Ok(SchemaApplyResult::Defer(format!(
-                    "waiting_for_table:{table_id}"
-                )));
+            match catalog::load_table(conn, *table_id) {
+                Ok(_) => {}
+                Err(StorageError::TableNotFound(_)) => {
+                    return Ok(SchemaApplyResult::Defer(format!(
+                        "waiting_for_table:{table_id}"
+                    )));
+                }
+                Err(e) => return Err(e),
             }
-            if let Some(cid) = column.column_id
-                && schema_ops::load_column(conn, *table_id, cid).is_ok()
-            {
-                return Ok(SchemaApplyResult::Superseded);
+            if let Some(cid) = column.column_id {
+                match schema_ops::load_column(conn, *table_id, cid) {
+                    Ok(_) => return Ok(SchemaApplyResult::Superseded),
+                    Err(StorageError::ColumnNotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         SchemaOp::CreateRelation {
@@ -61,15 +79,21 @@ pub(super) fn apply_remote_schema_op(
             target_table_id,
             ..
         } => {
-            if catalog::load_relation(conn, *rid).is_ok() {
-                return Ok(SchemaApplyResult::Superseded);
+            match catalog::load_relation(conn, *rid) {
+                Ok(_) => return Ok(SchemaApplyResult::Superseded),
+                Err(StorageError::RelationNotFound(_)) => {}
+                Err(e) => return Err(e),
             }
-            if catalog::load_table(conn, *source_table_id).is_err()
-                || catalog::load_table(conn, *target_table_id).is_err()
-            {
-                return Ok(SchemaApplyResult::Defer(format!(
-                    "waiting_for_relation_tables:{rid}"
-                )));
+            for &tid in &[*source_table_id, *target_table_id] {
+                match catalog::load_table(conn, tid) {
+                    Ok(_) => {}
+                    Err(StorageError::TableNotFound(_)) => {
+                        return Ok(SchemaApplyResult::Defer(format!(
+                            "waiting_for_relation_tables:{rid}"
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         SchemaOp::CreateScript {
@@ -77,15 +101,21 @@ pub(super) fn apply_remote_schema_op(
             table_id,
             ..
         } => {
-            if catalog::load_script(conn, *sid).is_ok() {
-                return Ok(SchemaApplyResult::Superseded);
+            match catalog::load_script(conn, *sid) {
+                Ok(_) => return Ok(SchemaApplyResult::Superseded),
+                Err(StorageError::ScriptNotFound(_)) => {}
+                Err(e) => return Err(e),
             }
-            if let Some(tid) = table_id
-                && catalog::load_table(conn, *tid).is_err()
-            {
-                return Ok(SchemaApplyResult::Defer(format!(
-                    "waiting_for_script_table:{tid}"
-                )));
+            if let Some(tid) = table_id {
+                match catalog::load_table(conn, *tid) {
+                    Ok(_) => {}
+                    Err(StorageError::TableNotFound(_)) => {
+                        return Ok(SchemaApplyResult::Defer(format!(
+                            "waiting_for_script_table:{tid}"
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         _ => {}
@@ -104,52 +134,15 @@ pub(super) fn apply_remote_schema_op(
         schema_ops::apply_schema_op_with_sync_flag(conn, paths, &schema_op, false, None, false);
     match res {
         Ok(cmd_out) => {
-            record_schema_hlc_if_applicable(conn, lww_key, sync_op)?;
+            record_schema_hlc_if_applicable(conn, &schema_op, lww_key, sync_op)?;
+            record_purge_tombstone_if_applicable(conn, &schema_op)?;
             Ok(SchemaApplyResult::Applied {
                 table_id: cmd_out.table_id,
                 conflict_logged: false,
             })
         }
         Err(StorageError::DuplicateName { .. }) => {
-            // Concurrent peers created or renamed distinct entities with the exact same name.
-            // Deterministically disambiguate with a short UUID suffix so sync NEVER bricks!
-            if let Some(disambiguated) = disambiguate_schema_op_name(&schema_op, sync_op) {
-                match schema_ops::apply_schema_op_with_sync_flag(
-                    conn,
-                    paths,
-                    &disambiguated,
-                    false,
-                    None,
-                    false,
-                ) {
-                    Ok(cmd_out) => {
-                        record_schema_hlc_if_applicable(conn, lww_key, sync_op)?;
-                        log_schema_conflict(
-                            conn,
-                            &schema_op,
-                            sync_op,
-                            "duplicate_name_disambiguated",
-                        )?;
-                        Ok(SchemaApplyResult::Applied {
-                            table_id: cmd_out.table_id,
-                            conflict_logged: true,
-                        })
-                    }
-                    Err(StorageError::DuplicateName { .. }) => {
-                        log_schema_conflict(
-                            conn,
-                            &schema_op,
-                            sync_op,
-                            "duplicate_name_superseded",
-                        )?;
-                        Ok(SchemaApplyResult::Superseded)
-                    }
-                    Err(other) => Err(other),
-                }
-            } else {
-                log_schema_conflict(conn, &schema_op, sync_op, "duplicate_name_superseded")?;
-                Ok(SchemaApplyResult::Superseded)
-            }
+            resolve_duplicate_name_symmetrically(conn, paths, &schema_op, lww_key, sync_op)
         }
         Err(
             StorageError::TableNotFound(_)
@@ -166,7 +159,7 @@ pub(super) fn apply_remote_schema_op(
                 | "relation_already_archived"
                 | "script_is_archived",
         }) => {
-            record_schema_hlc_if_applicable(conn, lww_key, sync_op)?;
+            record_schema_hlc_if_applicable(conn, &schema_op, lww_key, sync_op)?;
             Ok(SchemaApplyResult::Superseded)
         }
         Err(
@@ -175,11 +168,24 @@ pub(super) fn apply_remote_schema_op(
                     "must_archive_before_purge"
                     | "table_referenced_by_relation"
                     | "column_referenced_by_formula"
-                    | "cannot_archive_relation_column",
+                    | "relation_referenced_by_formula"
+                    | "table_referenced_by_formula"
+                    | "formula_referenced_by_materialized_formula"
+                    | "formula_referenced_by_relation_formula"
+                    | "relation_referenced_by_rollup"
+                    | "table_referenced_by_rollup"
+                    | "column_referenced_by_rollup"
+                    | "cannot_archive_relation_column"
+                    | "table_is_archived"
+                    | "column_is_archived"
+                    | "relation_is_archived"
+                    | "relation_target_table_archived",
             }
-            | StorageError::ValidationFailed { .. },
+            | StorageError::ValidationFailed { .. }
+            | StorageError::Formula(_)
+            | StorageError::Script(_),
         ) => {
-            // Causal race (e.g., formula/relation referencing target or archive not yet applied):
+            // Causal race (dependency not yet archived/restored or formula/script prerequisite missing):
             // defer cleanly instead of aborting the entire sync batch.
             Ok(SchemaApplyResult::Defer(
                 "schema_precondition_pending".to_owned(),
@@ -189,13 +195,608 @@ pub(super) fn apply_remote_schema_op(
     }
 }
 
+/// Strictly symmetric `DuplicateName` resolution so all peers converge to identical entity names:
+/// - Across ALL distinct-entity collisions (`CreateTable`, `AddColumn`, `CreateRelation`,
+///   `CreateScript`, `RenameTable*`, `RenameColumn*`), the **smaller entity UUID**
+///   (`incoming_id < existing_id`) wins the canonical unsuffixed name.
+/// - Only the colliding attribute (`api_name` and/or `display_name`) is suffixed, both when
+///   renaming an existing local entity and when disambiguating the incoming op.
+#[allow(clippy::too_many_lines)]
+fn resolve_duplicate_name_symmetrically(
+    conn: &mut Connection,
+    paths: &BundlePaths,
+    schema_op: &SchemaOp,
+    lww_key: Option<(&'static str, [u8; 16], &'static str)>,
+    sync_op: &SyncOp,
+) -> Result<SchemaApplyResult, StorageError> {
+    let Some((effective_op, existing_disambiguated)) =
+        prepare_symmetric_disambiguation(conn, paths, schema_op, sync_op)?
+    else {
+        log_schema_conflict(conn, schema_op, sync_op, "duplicate_name_superseded")?;
+        return Ok(SchemaApplyResult::Superseded);
+    };
+
+    match schema_ops::apply_schema_op_with_sync_flag(conn, paths, &effective_op, false, None, false)
+    {
+        Ok(cmd_out) => {
+            record_schema_hlc_if_applicable(conn, schema_op, lww_key, sync_op)?;
+            let reason = if existing_disambiguated {
+                "duplicate_name_existing_disambiguated"
+            } else {
+                "duplicate_name_disambiguated"
+            };
+            log_schema_conflict(conn, schema_op, sync_op, reason)?;
+            Ok(SchemaApplyResult::Applied {
+                table_id: cmd_out.table_id,
+                conflict_logged: true,
+            })
+        }
+        Err(StorageError::DuplicateName { .. }) => {
+            log_schema_conflict(conn, schema_op, sync_op, "duplicate_name_superseded")?;
+            Ok(SchemaApplyResult::Superseded)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Resolves each colliding attribute (`api_name` and/or `display_name`) independently using
+/// `incoming_id < existing_id`: when incoming wins an attribute, the colliding local entity's
+/// attribute ONLY is renamed (`record_sync = false`); when incoming loses an attribute, ONLY
+/// incoming's colliding attribute is suffixed.
+#[allow(clippy::too_many_lines)]
+fn prepare_symmetric_disambiguation(
+    conn: &mut Connection,
+    paths: &BundlePaths,
+    schema_op: &SchemaOp,
+    sync_op: &SyncOp,
+) -> Result<Option<(SchemaOp, bool)>, StorageError> {
+    match schema_op {
+        SchemaOp::CreateTable {
+            table_id,
+            api_name,
+            display_name,
+            description,
+            columns,
+        } => {
+            let incoming_id =
+                table_id.unwrap_or_else(|| TableId::from_bytes(*sync_op.op_id.as_bytes()));
+            let incoming_sfx = short_suffix(incoming_id.as_bytes());
+            let tables = catalog::load_all_tables(conn)?;
+            let api_coll = tables
+                .iter()
+                .find(|t| {
+                    t.archived_at.is_none()
+                        && t.id != incoming_id
+                        && t.api_name.as_str().eq_ignore_ascii_case(api_name.as_str())
+                })
+                .cloned();
+            let disp_coll = tables
+                .iter()
+                .find(|t| {
+                    t.archived_at.is_none()
+                        && t.id != incoming_id
+                        && t.display_name
+                            .as_str()
+                            .eq_ignore_ascii_case(display_name.as_str())
+                })
+                .cloned();
+            if api_coll.is_none() && disp_coll.is_none() {
+                return Ok(None);
+            }
+
+            let mut next_api = api_name.clone();
+            let mut next_disp = display_name.clone();
+            let mut existing_renamed = false;
+
+            if let Some(existing) = api_coll {
+                if incoming_id < existing.id {
+                    let sfx = short_suffix(existing.id.as_bytes());
+                    let Some(new_api) = append_api_suffix(&existing.api_name, &sfx) else {
+                        return Ok(None);
+                    };
+                    let op = SchemaOp::RenameTableApi {
+                        table_id: existing.id,
+                        new_api_name: new_api,
+                    };
+                    if schema_ops::apply_schema_op_with_sync_flag(
+                        conn, paths, &op, false, None, false,
+                    )
+                    .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    existing_renamed = true;
+                } else {
+                    let Some(suffixed) = append_api_suffix(api_name, &incoming_sfx) else {
+                        return Ok(None);
+                    };
+                    next_api = suffixed;
+                }
+            }
+
+            if let Some(existing) = disp_coll {
+                if incoming_id < existing.id {
+                    let sfx = short_suffix(existing.id.as_bytes());
+                    let Some(new_disp) = append_display_suffix(&existing.display_name, &sfx) else {
+                        return Ok(None);
+                    };
+                    let op = SchemaOp::RenameTableDisplay {
+                        table_id: existing.id,
+                        new_display_name: new_disp,
+                    };
+                    if schema_ops::apply_schema_op_with_sync_flag(
+                        conn, paths, &op, false, None, false,
+                    )
+                    .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    existing_renamed = true;
+                } else {
+                    let Some(suffixed) = append_display_suffix(display_name, &incoming_sfx) else {
+                        return Ok(None);
+                    };
+                    next_disp = suffixed;
+                }
+            }
+
+            Ok(Some((
+                SchemaOp::CreateTable {
+                    table_id: *table_id,
+                    api_name: next_api,
+                    display_name: next_disp,
+                    description: description.clone(),
+                    columns: columns.clone(),
+                },
+                existing_renamed,
+            )))
+        }
+        SchemaOp::AddColumn { table_id, column } => {
+            let incoming_id = column
+                .column_id
+                .unwrap_or_else(|| ColumnId::from_bytes(*sync_op.op_id.as_bytes()));
+            let Some((next_api, next_disp, existing_renamed)) = resolve_column_name_collision(
+                conn,
+                paths,
+                *table_id,
+                incoming_id,
+                &column.api_name,
+                &column.display_name,
+            )?
+            else {
+                return Ok(None);
+            };
+            let mut next = column.as_ref().clone();
+            next.api_name = next_api;
+            next.display_name = next_disp;
+            Ok(Some((
+                SchemaOp::AddColumn {
+                    table_id: *table_id,
+                    column: Box::new(next),
+                },
+                existing_renamed,
+            )))
+        }
+        SchemaOp::CreateRelation {
+            relation_id,
+            source_column_id,
+            source_table_id,
+            target_table_id,
+            api_name,
+            display_name,
+            kind,
+            on_delete,
+            reverse_api_name,
+            reverse_display_name,
+        } => {
+            // Use `source_column_id` as the canonical column UUID (falling back to `relation_id`
+            // only if `source_column_id` is absent) so `AddColumn` vs `CreateRelation` and
+            // `CreateRelation` vs `CreateRelation` share the exact same tie-break and suffix.
+            let incoming_col_id = source_column_id.unwrap_or_else(|| {
+                relation_id.map_or_else(
+                    || ColumnId::from_bytes(*sync_op.op_id.as_bytes()),
+                    |r| ColumnId::from_bytes(*r.as_bytes()),
+                )
+            });
+            let Some((next_api, next_disp, existing_renamed)) = resolve_column_name_collision(
+                conn,
+                paths,
+                *source_table_id,
+                incoming_col_id,
+                api_name,
+                display_name,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((
+                SchemaOp::CreateRelation {
+                    relation_id: *relation_id,
+                    source_column_id: *source_column_id,
+                    source_table_id: *source_table_id,
+                    target_table_id: *target_table_id,
+                    api_name: next_api,
+                    display_name: next_disp,
+                    kind: *kind,
+                    on_delete: *on_delete,
+                    reverse_api_name: reverse_api_name.clone(),
+                    reverse_display_name: reverse_display_name.clone(),
+                },
+                existing_renamed,
+            )))
+        }
+        SchemaOp::CreateScript {
+            script_id,
+            table_id,
+            api_name,
+            display_name,
+            kind,
+            trigger_event,
+            source,
+            trust_state,
+            enabled,
+        } => {
+            let incoming_id =
+                script_id.unwrap_or_else(|| ScriptId::from_bytes(*sync_op.op_id.as_bytes()));
+            let colliding = catalog::load_all_scripts(conn)?.into_iter().find(|s| {
+                s.archived_at.is_none()
+                    && s.id != incoming_id
+                    && s.table_id == *table_id
+                    && s.api_name.as_str().eq_ignore_ascii_case(api_name.as_str())
+            });
+            let Some(existing) = colliding else {
+                return Ok(None);
+            };
+            if incoming_id < existing.id {
+                let sfx = short_suffix(existing.id.as_bytes());
+                let Some(new_api) = append_api_suffix(&existing.api_name, &sfx) else {
+                    return Ok(None);
+                };
+                conn.execute(
+                    "UPDATE _skra_scripts SET api_name = ?1, updated_at = ?2 WHERE script_id = ?3",
+                    params![
+                        new_api.as_str(),
+                        now_ms(),
+                        existing.id.as_bytes().as_slice()
+                    ],
+                )?;
+                Ok(Some((schema_op.clone(), true)))
+            } else {
+                let sfx = short_suffix(incoming_id.as_bytes());
+                let Some(new_api) = append_api_suffix(api_name, &sfx) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    SchemaOp::CreateScript {
+                        script_id: *script_id,
+                        table_id: *table_id,
+                        api_name: new_api,
+                        display_name: display_name.clone(),
+                        kind: *kind,
+                        trigger_event: *trigger_event,
+                        source: source.clone(),
+                        trust_state: *trust_state,
+                        enabled: *enabled,
+                    },
+                    false,
+                )))
+            }
+        }
+        SchemaOp::RenameTableDisplay {
+            table_id,
+            new_display_name,
+        } => {
+            let colliding = catalog::load_all_tables(conn)?.into_iter().find(|t| {
+                t.archived_at.is_none()
+                    && t.id != *table_id
+                    && t.display_name
+                        .as_str()
+                        .eq_ignore_ascii_case(new_display_name.as_str())
+            });
+            let Some(existing) = colliding else {
+                return Ok(None);
+            };
+            if *table_id < existing.id {
+                let sfx = short_suffix(existing.id.as_bytes());
+                let Some(new_disp) = append_display_suffix(&existing.display_name, &sfx) else {
+                    return Ok(None);
+                };
+                let op = SchemaOp::RenameTableDisplay {
+                    table_id: existing.id,
+                    new_display_name: new_disp,
+                };
+                if schema_ops::apply_schema_op_with_sync_flag(conn, paths, &op, false, None, false)
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                Ok(Some((schema_op.clone(), true)))
+            } else {
+                let sfx = short_suffix(table_id.as_bytes());
+                let Some(new_disp) = append_display_suffix(new_display_name, &sfx) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    SchemaOp::RenameTableDisplay {
+                        table_id: *table_id,
+                        new_display_name: new_disp,
+                    },
+                    false,
+                )))
+            }
+        }
+        SchemaOp::RenameTableApi {
+            table_id,
+            new_api_name,
+        } => {
+            let colliding = catalog::load_all_tables(conn)?.into_iter().find(|t| {
+                t.archived_at.is_none()
+                    && t.id != *table_id
+                    && t.api_name
+                        .as_str()
+                        .eq_ignore_ascii_case(new_api_name.as_str())
+            });
+            let Some(existing) = colliding else {
+                return Ok(None);
+            };
+            if *table_id < existing.id {
+                let sfx = short_suffix(existing.id.as_bytes());
+                let Some(new_api) = append_api_suffix(&existing.api_name, &sfx) else {
+                    return Ok(None);
+                };
+                let op = SchemaOp::RenameTableApi {
+                    table_id: existing.id,
+                    new_api_name: new_api,
+                };
+                if schema_ops::apply_schema_op_with_sync_flag(conn, paths, &op, false, None, false)
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                Ok(Some((schema_op.clone(), true)))
+            } else {
+                let sfx = short_suffix(table_id.as_bytes());
+                let Some(new_api) = append_api_suffix(new_api_name, &sfx) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    SchemaOp::RenameTableApi {
+                        table_id: *table_id,
+                        new_api_name: new_api,
+                    },
+                    false,
+                )))
+            }
+        }
+        SchemaOp::RenameColumnDisplay {
+            table_id,
+            column_id,
+            new_display_name,
+        } => {
+            let colliding = catalog::load_table_columns(conn, *table_id)?
+                .into_iter()
+                .find(|c| {
+                    c.archived_at.is_none()
+                        && c.id != *column_id
+                        && c.display_name
+                            .as_str()
+                            .eq_ignore_ascii_case(new_display_name.as_str())
+                });
+            let Some(existing) = colliding else {
+                return Ok(None);
+            };
+            if *column_id < existing.id {
+                let sfx = short_suffix(existing.id.as_bytes());
+                let Some(new_disp) = append_display_suffix(&existing.display_name, &sfx) else {
+                    return Ok(None);
+                };
+                let op = SchemaOp::RenameColumnDisplay {
+                    table_id: *table_id,
+                    column_id: existing.id,
+                    new_display_name: new_disp,
+                };
+                if schema_ops::apply_schema_op_with_sync_flag(conn, paths, &op, false, None, false)
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                Ok(Some((schema_op.clone(), true)))
+            } else {
+                let sfx = short_suffix(column_id.as_bytes());
+                let Some(new_disp) = append_display_suffix(new_display_name, &sfx) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    SchemaOp::RenameColumnDisplay {
+                        table_id: *table_id,
+                        column_id: *column_id,
+                        new_display_name: new_disp,
+                    },
+                    false,
+                )))
+            }
+        }
+        SchemaOp::RenameColumnApi {
+            table_id,
+            column_id,
+            new_api_name,
+        } => {
+            let colliding = catalog::load_table_columns(conn, *table_id)?
+                .into_iter()
+                .find(|c| {
+                    c.archived_at.is_none()
+                        && c.id != *column_id
+                        && c.api_name
+                            .as_str()
+                            .eq_ignore_ascii_case(new_api_name.as_str())
+                });
+            let Some(existing) = colliding else {
+                return Ok(None);
+            };
+            if *column_id < existing.id {
+                let sfx = short_suffix(existing.id.as_bytes());
+                let Some(new_api) = append_api_suffix(&existing.api_name, &sfx) else {
+                    return Ok(None);
+                };
+                let op = SchemaOp::RenameColumnApi {
+                    table_id: *table_id,
+                    column_id: existing.id,
+                    new_api_name: new_api,
+                };
+                if schema_ops::apply_schema_op_with_sync_flag(conn, paths, &op, false, None, false)
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                Ok(Some((schema_op.clone(), true)))
+            } else {
+                let sfx = short_suffix(column_id.as_bytes());
+                let Some(new_api) = append_api_suffix(new_api_name, &sfx) else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    SchemaOp::RenameColumnApi {
+                        table_id: *table_id,
+                        column_id: *column_id,
+                        new_api_name: new_api,
+                    },
+                    false,
+                )))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn resolve_column_name_collision(
+    conn: &mut Connection,
+    paths: &BundlePaths,
+    table_id: TableId,
+    incoming_col_id: ColumnId,
+    api_name: &ApiName,
+    display_name: &DisplayName,
+) -> Result<Option<(ApiName, DisplayName, bool)>, StorageError> {
+    let cols = catalog::load_table_columns(conn, table_id)?;
+    let api_coll = cols
+        .iter()
+        .find(|c| {
+            c.archived_at.is_none()
+                && c.id != incoming_col_id
+                && c.api_name.as_str().eq_ignore_ascii_case(api_name.as_str())
+        })
+        .cloned();
+    let disp_coll = cols
+        .iter()
+        .find(|c| {
+            c.archived_at.is_none()
+                && c.id != incoming_col_id
+                && c.display_name
+                    .as_str()
+                    .eq_ignore_ascii_case(display_name.as_str())
+        })
+        .cloned();
+    if api_coll.is_none() && disp_coll.is_none() {
+        return Ok(None);
+    }
+
+    let incoming_sfx = short_suffix(incoming_col_id.as_bytes());
+    let mut next_api = api_name.clone();
+    let mut next_disp = display_name.clone();
+    let mut existing_renamed = false;
+
+    if let Some(existing) = api_coll {
+        if incoming_col_id < existing.id {
+            let sfx = short_suffix(existing.id.as_bytes());
+            let Some(new_api) = append_api_suffix(&existing.api_name, &sfx) else {
+                return Ok(None);
+            };
+            let op = SchemaOp::RenameColumnApi {
+                table_id,
+                column_id: existing.id,
+                new_api_name: new_api,
+            };
+            if schema_ops::apply_schema_op_with_sync_flag(conn, paths, &op, false, None, false)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            existing_renamed = true;
+        } else {
+            let Some(suffixed) = append_api_suffix(api_name, &incoming_sfx) else {
+                return Ok(None);
+            };
+            next_api = suffixed;
+        }
+    }
+
+    if let Some(existing) = disp_coll {
+        if incoming_col_id < existing.id {
+            let sfx = short_suffix(existing.id.as_bytes());
+            let Some(new_disp) = append_display_suffix(&existing.display_name, &sfx) else {
+                return Ok(None);
+            };
+            let op = SchemaOp::RenameColumnDisplay {
+                table_id,
+                column_id: existing.id,
+                new_display_name: new_disp,
+            };
+            if schema_ops::apply_schema_op_with_sync_flag(conn, paths, &op, false, None, false)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            existing_renamed = true;
+        } else {
+            let Some(suffixed) = append_display_suffix(display_name, &incoming_sfx) else {
+                return Ok(None);
+            };
+            next_disp = suffixed;
+        }
+    }
+
+    Ok(Some((next_api, next_disp, existing_renamed)))
+}
+
 fn record_schema_hlc_if_applicable(
     conn: &Connection,
+    schema_op: &SchemaOp,
     lww_key: Option<(&'static str, [u8; 16], &'static str)>,
     sync_op: &SyncOp,
 ) -> Result<(), StorageError> {
+    if let SchemaOp::ChangeColumnType { column_id, .. } = schema_op {
+        for attr in ["field_type", "type_config", "constraints"] {
+            upsert_schema_hlc_monotonic(
+                conn,
+                "column",
+                column_id.as_bytes(),
+                attr,
+                &sync_op.hlc,
+                sync_op.op_id,
+            )?;
+        }
+        return Ok(());
+    }
     if let Some((ekind, eid, attr)) = lww_key {
-        upsert_schema_hlc(conn, ekind, &eid, attr, &sync_op.hlc, sync_op.op_id)?;
+        upsert_schema_hlc_monotonic(conn, ekind, &eid, attr, &sync_op.hlc, sync_op.op_id)?;
+    }
+    Ok(())
+}
+
+fn record_purge_tombstone_if_applicable(
+    conn: &Connection,
+    schema_op: &SchemaOp,
+) -> Result<(), StorageError> {
+    let ts = now_ms();
+    match schema_op {
+        SchemaOp::PurgeTable { table_id, .. } => {
+            mark_entity_purged(conn, "table", table_id.as_bytes(), ts)?;
+            purge_pending_ops_for_entity(conn, Some(*table_id), None, ts)?;
+        }
+        SchemaOp::PurgeColumn { column_id, .. } => {
+            mark_entity_purged(conn, "column", column_id.as_bytes(), ts)?;
+            purge_pending_ops_for_entity(conn, None, Some(*column_id), ts)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -216,135 +817,6 @@ fn append_display_suffix(name: &DisplayName, suffix: &str) -> Option<DisplayName
     let max_base = 120usize.saturating_sub(suffix.len() + 3);
     let prefix: String = base.chars().take(max_base).collect();
     DisplayName::new(format!("{prefix} ({suffix})")).ok()
-}
-
-#[allow(clippy::too_many_lines)]
-fn disambiguate_schema_op_name(op: &SchemaOp, sync_op: &SyncOp) -> Option<SchemaOp> {
-    let sfx = short_suffix(sync_op.op_id.as_bytes());
-    match op {
-        SchemaOp::CreateTable {
-            table_id,
-            api_name,
-            display_name,
-            description,
-            columns,
-        } => {
-            let tag = table_id
-                .as_ref()
-                .map_or_else(|| sfx.clone(), |t| short_suffix(t.as_bytes()));
-            Some(SchemaOp::CreateTable {
-                table_id: *table_id,
-                api_name: append_api_suffix(api_name, &tag)?,
-                display_name: append_display_suffix(display_name, &tag)?,
-                description: description.clone(),
-                columns: columns.clone(),
-            })
-        }
-        SchemaOp::AddColumn { table_id, column } => {
-            let tag = column
-                .column_id
-                .as_ref()
-                .map_or_else(|| sfx.clone(), |c| short_suffix(c.as_bytes()));
-            let mut next = column.as_ref().clone();
-            next.api_name = append_api_suffix(&next.api_name, &tag)?;
-            next.display_name = append_display_suffix(&next.display_name, &tag)?;
-            Some(SchemaOp::AddColumn {
-                table_id: *table_id,
-                column: Box::new(next),
-            })
-        }
-        SchemaOp::CreateRelation {
-            relation_id,
-            source_column_id,
-            source_table_id,
-            target_table_id,
-            api_name,
-            display_name,
-            kind,
-            on_delete,
-            reverse_api_name,
-            reverse_display_name,
-        } => {
-            let tag = relation_id
-                .as_ref()
-                .map_or_else(|| sfx.clone(), |r| short_suffix(r.as_bytes()));
-            Some(SchemaOp::CreateRelation {
-                relation_id: *relation_id,
-                source_column_id: *source_column_id,
-                source_table_id: *source_table_id,
-                target_table_id: *target_table_id,
-                api_name: append_api_suffix(api_name, &tag)?,
-                display_name: append_display_suffix(display_name, &tag)?,
-                kind: *kind,
-                on_delete: *on_delete,
-                reverse_api_name: reverse_api_name
-                    .as_ref()
-                    .and_then(|a| append_api_suffix(a, &tag)),
-                reverse_display_name: reverse_display_name
-                    .as_ref()
-                    .and_then(|d| append_display_suffix(d, &tag)),
-            })
-        }
-        SchemaOp::CreateScript {
-            script_id,
-            table_id,
-            api_name,
-            display_name,
-            kind,
-            trigger_event,
-            source,
-            trust_state,
-            enabled,
-        } => {
-            let tag = script_id
-                .as_ref()
-                .map_or_else(|| sfx.clone(), |s| short_suffix(s.as_bytes()));
-            Some(SchemaOp::CreateScript {
-                script_id: *script_id,
-                table_id: *table_id,
-                api_name: append_api_suffix(api_name, &tag)?,
-                display_name: append_display_suffix(display_name, &tag)?,
-                kind: *kind,
-                trigger_event: *trigger_event,
-                source: source.clone(),
-                trust_state: *trust_state,
-                enabled: *enabled,
-            })
-        }
-        SchemaOp::RenameTableDisplay {
-            table_id,
-            new_display_name,
-        } => Some(SchemaOp::RenameTableDisplay {
-            table_id: *table_id,
-            new_display_name: append_display_suffix(new_display_name, &sfx)?,
-        }),
-        SchemaOp::RenameTableApi {
-            table_id,
-            new_api_name,
-        } => Some(SchemaOp::RenameTableApi {
-            table_id: *table_id,
-            new_api_name: append_api_suffix(new_api_name, &sfx)?,
-        }),
-        SchemaOp::RenameColumnDisplay {
-            table_id,
-            column_id,
-            new_display_name,
-        } => Some(SchemaOp::RenameColumnDisplay {
-            table_id: *table_id,
-            column_id: *column_id,
-            new_display_name: append_display_suffix(new_display_name, &sfx)?,
-        }),
-        SchemaOp::RenameColumnApi {
-            table_id,
-            column_id,
-            new_api_name,
-        } => Some(SchemaOp::RenameColumnApi {
-            table_id: *table_id,
-            column_id: *column_id,
-            new_api_name: append_api_suffix(new_api_name, &sfx)?,
-        }),
-        _ => None,
-    }
 }
 
 fn log_schema_conflict(

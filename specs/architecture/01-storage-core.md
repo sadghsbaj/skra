@@ -1,6 +1,6 @@
 # Architecture Spec 01: Storage Core (`skra-model` & `skra-storage`)
 
-- **Status:** Proposed (bereit für Review vor M1-Umsetzung)
+- **Status:** Implemented (Engine v4)
 - **Datum:** 2026-12-29
 - **Bezug:** [ADR-0001](../adrs/0001-stack-monorepo-and-rendering.md), [ADR-0002](../adrs/0002-sqlite-data-model-and-migrations.md), [ADR-0003](../adrs/0003-sync-and-encryption.md), [ADR-0005](../adrs/0005-views-reports-i18n-and-parsing.md)
 
@@ -46,7 +46,7 @@ Dieses Dokument definiert das exakte On-Disk-Format, das SQLite-Katalog- und Tab
 | PRAGMA | Wert | Zweck |
 | :--- | :--- | :--- |
 | `application_id` | `0x534B5241` (`1397445185`, ASCII `"SKRA"`) | Eindeutige Formatkennung im SQLite-Header |
-| `user_version` | `1` (steigend pro Engine-Format) | Steuert automatische Engine-Migrationen |
+| `user_version` | `4` (aktuell Engine v4; steigend pro Engine-Format) | Steuert automatische Engine-Migrationen (v1 Basis-Katalog, v2 FTS5, v3 `_skra_scripts` + `formula_error`, v4 Sync/CRDT) |
 | `journal_mode` | `WAL` | Parallele Reader + schnelle, crash-sichere Writes |
 | `foreign_keys` | `ON` | Harte referentielle Integrität |
 | `synchronous` | `NORMAL` (bei DDL-/Engine-Migrationen `FULL`) | Optimaler Kompromiss aus Haltbarkeit & Flash-Schonung |
@@ -75,7 +75,7 @@ CREATE TABLE _skra_meta (
     key   TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL
 ) STRICT;
--- Pflichtschlüssel: db_id, schema_version, local_node_id, last_hlc_phys_ms, last_hlc_counter, default_locale, name
+-- Pflichtschlüssel: db_id, schema_version, local_node_id, last_hlc_phys_ms, last_hlc_counter, default_locale, name, created_at_ms
 
 CREATE TABLE _skra_tables (
     table_id      BLOB PRIMARY KEY NOT NULL CHECK(length(table_id) = 16),
@@ -311,13 +311,14 @@ Jede Spalte trägt eine strukturierte `ColumnConstraints`-Konfiguration. Jede Re
 - Relationen: `CreateRelation`, `UpdateRelationOnDelete`, `ArchiveRelation`
 
 ### 6.2 Dry-Run-Simulation (`preview_schema_op`)
-- Läuft komplett innerhalb eines `SAVEPOINT skra_dry_run` + abschließendem `ROLLBACK TO skra_dry_run; RELEASE skra_dry_run;`.
+- Läuft über `Database::preview_schema_op` auf einer Read-Only-Verbindung (`open_reader()`) als rein analytischer Durchlauf ohne SQLite-Mutation (kein `SAVEPOINT`/Write-Lock) und hinterlässt die Datenbank bit-/zustandsgenau unverändert.
 - Liefert einen strukturierten **`SchemaImpactReport`**:
   - `requires_table_rebuild: bool`
   - `total_rows: u64`, `convertible_rows: u64`, `quarantine_rows: u64`
   - `hard_constraint_violations: u64` (blockiert Ausführung, falls > 0)
   - `sample_issues: Vec<PreviewIssue>` (bis z. B. 25 konkrete Beispielzeilen für UI & KI)
   - `affected_relations: Vec<RelationId>`
+  - `affected_formulas: Vec<ColumnId>` / `affected_scripts: Vec<ScriptId>`
   - `will_create_backup: bool`
 
 ### 6.3 Atomarer 12-Schritte-Table-Rebuild
@@ -332,7 +333,7 @@ Ablauf bei Rebuild (streng nach SQLite-Spezifikation):
    - Zeilen per deterministischem Konverter kopieren; nicht-konvertierbare Zellen in `_skra_cell_issues` (`quarantine`) sichern.
    - Alte `"t_<hex32>"` droppen, `"t_<hex32>__rebuild"` → `"t_<hex32>"` umbenennen.
    - Alle Indizes (inkl. `Hard`-`UNIQUE`-Indizes und FK-Indizes) sowie lesbare SQLite-`VIEW`s neu erzeugen.
-   - Katalog (`_skra_tables`, `_skra_columns`, `_skra_relations`, `_skra_meta.schema_version`), `_skra_migrations`, `_skra_oplog` und `_skra_undo_log` aktualisieren.
+   - Katalog (`_skra_tables`, `_skra_columns`, `_skra_relations`, `_skra_meta.schema_version`), `_skra_migrations` und `_skra_oplog` aktualisieren sowie `_skra_undo_log` fencen (`DELETE FROM _skra_undo_log`).
    - **`PRAGMA foreign_key_check;`** ausführen — liefert es auch nur 1 Zeile zurück → sofortiger `ROLLBACK`!
    - `COMMIT`.
 5. Unmittelbar nach `COMMIT` (auch im Fehlerpfad per RAII-Guard!): `PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;`
@@ -363,6 +364,7 @@ Da reguläres Löschen ein Soft-Delete (`_deleted_at = now_ms`) ist, greift SQLi
 - Jede `Command`-Transaktion erzeugt einen Eintrag in `_skra_undo_log` (Vorwärts- und Inverse-Ops) und atomar die zugehörigen HLC-gestempelten `SyncOp`-Einträge in `_skra_oplog`.
 - Ein neuer Schreib-Command nach einem `Undo` verwirft den abgezweigten Redo-Zweig (`DELETE FROM _skra_undo_log WHERE undone = 1`).
 - Irreversible Operationen (`PurgeTable`, `PurgeColumn`) sind explizit als nicht-undo-fähig markiert und verlangen eine Bestätigungsflag + Pre-Backup.
+- **Undo-Log-Fencing:** Bei Table-Rebuilds (z. B. `ChangeColumnType`, `PurgeColumn`, rebuild-pflichtiges `UpdateColumnConfig`), irreversiblen `Purge`-Operationen sowie bei Remote-Sync-Merges (`apply_remote_ops` für entfernte Schema- oder Daten-Ops) wird `_skra_undo_log` explizit geleert (`DELETE FROM _skra_undo_log`), damit ein lokales `Undo` niemals inkonsistente Vorzustände über inkompatible Schema- oder CRDT-Sync-Grenzen zurückspielt.
 
 ---
 

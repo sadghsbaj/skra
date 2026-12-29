@@ -37,6 +37,21 @@ fn make_paired_db(
     Ok(Database::create(dir, &cfg)?)
 }
 
+fn advance_wall_ms() {
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        <= start
+    {
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn e2ee_envelopes_recovery_pairing_and_discovery_tags_enforce_all_invariants() -> TestResult {
     let db_id = DatabaseId::new_v7();
@@ -276,8 +291,8 @@ fn multi_device_folder_sync_conflicts_lazy_blobs_checkpoints_and_quarantine() ->
     })))?;
     let mut bad_amt = BTreeMap::new();
     bad_amt.insert(c_amount, CellValue::Text("not_a_number".to_owned()));
-    // Wait briefly so phone's HLC is strictly newer than desktop's previous CellSet on `amount`.
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    // Advance wall clock deterministically by 1 ms so phone's HLC is strictly newer.
+    advance_wall_ms();
     db_phone.execute(Command::UpdateRecord {
         table_id: tid,
         record_id: rid,
@@ -507,6 +522,8 @@ fn hybrid_post_quantum_lan_tcp_sync_and_mitm_rejection() -> TestResult {
     }
 
     // 2. Live loopback TCP bidirectional sync with Hybrid X25519 + ML-KEM-768!
+    // Drop `db_desktop` BEFORE opening it on the server thread to avoid double-open contention.
+    drop(db_desktop);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let desktop_dir = tmp.path().join("lan_desktop");

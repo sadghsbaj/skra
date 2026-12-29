@@ -27,10 +27,12 @@ pub(super) fn compile_rollup_cmp(
             Ok(format!("{expr} {} {p}", cmp_op_sql(op)))
         }
         RollupAgg::Sum | RollupAgg::Avg => {
-            let tc = vr.target_col.ok_or_else(|| QueryError::InvalidRollup {
-                detail: "missing target col".to_owned(),
-            })?;
-            match (tc.field_type, value) {
+            let target_ft = vr
+                .target_field_type
+                .ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target col".to_owned(),
+                })?;
+            match (target_ft, value) {
                 (FieldType::Float, FilterValue::Float(f)) if f.is_finite() => {
                     let p = st.bind(SqlValue::Real(*f))?;
                     Ok(format!("{expr} {} {p}", cmp_op_sql(op)))
@@ -44,25 +46,27 @@ pub(super) fn compile_rollup_cmp(
                     Ok(format!("{expr} {} {p}", cmp_op_sql(op)))
                 }
                 (FieldType::Decimal, FilterValue::Decimal(d)) => {
-                    compile_decimal_i128_blob_cmp(st, expr, tc.type_config.decimal_scale, op, *d)
+                    compile_decimal_i128_blob_cmp(st, expr, vr.target_decimal_scale, op, *d)
                 }
                 (FieldType::Decimal, FilterValue::Integer(n)) => {
                     let d = Decimal::new(i128::from(*n), 0)?;
-                    compile_decimal_i128_blob_cmp(st, expr, tc.type_config.decimal_scale, op, d)
+                    compile_decimal_i128_blob_cmp(st, expr, vr.target_decimal_scale, op, d)
                 }
                 _ => Err(QueryError::IncompatiblePredicate {
                     detail: format!(
                         "value {value:?} incompatible with rollup target {}",
-                        tc.field_type.as_tag()
+                        target_ft.as_tag()
                     ),
                 }),
             }
         }
         RollupAgg::Min | RollupAgg::Max | RollupAgg::LookupSingle => {
-            let tc = vr.target_col.ok_or_else(|| QueryError::InvalidRollup {
-                detail: "missing target col".to_owned(),
-            })?;
-            match (tc.field_type, value) {
+            let target_ft = vr
+                .target_field_type
+                .ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target col".to_owned(),
+                })?;
+            match (target_ft, value) {
                 (FieldType::Integer, FilterValue::Integer(n))
                 | (FieldType::DateTime, FilterValue::DateTime(n) | FilterValue::Integer(n))
                 | (FieldType::Duration, FilterValue::Duration(n) | FilterValue::Integer(n)) => {
@@ -70,7 +74,11 @@ pub(super) fn compile_rollup_cmp(
                     Ok(format!("{expr} {} {p}", cmp_op_sql(op)))
                 }
                 (FieldType::Decimal, FilterValue::Decimal(d)) => {
-                    compile_decimal_i64_cmp(st, expr, tc.type_config.decimal_scale, op, *d)
+                    compile_decimal_i64_cmp(st, expr, vr.target_decimal_scale, op, *d)
+                }
+                (FieldType::Decimal, FilterValue::Integer(n)) => {
+                    let d = Decimal::new(i128::from(*n), 0)?;
+                    compile_decimal_i64_cmp(st, expr, vr.target_decimal_scale, op, d)
                 }
                 (FieldType::Float, FilterValue::Float(f)) if f.is_finite() => {
                     let p = st.bind(SqlValue::Real(*f))?;
@@ -87,13 +95,281 @@ pub(super) fn compile_rollup_cmp(
                 _ => Err(QueryError::IncompatiblePredicate {
                     detail: format!(
                         "value {value:?} incompatible with rollup {}",
-                        tc.field_type.as_tag()
+                        target_ft.as_tag()
                     ),
                 }),
             }
         }
         RollupAgg::LookupList => Err(QueryError::IncompatiblePredicate {
             detail: "ordered Compare not supported on LookupList rollup".to_owned(),
+        }),
+    }
+}
+
+/// Compiles homogeneous scalar `IN` lists (`{expr} IN (?1, ..., ?k)`) while preserving exact
+/// decimal scale thresholds and exact `Float` vs large-`Integer` comparison semantics.
+#[allow(clippy::too_many_lines)]
+pub(super) fn compile_scalar_in_values(
+    st: &mut CompileState<'_>,
+    expr: &str,
+    eff_ft: FieldType,
+    eff_scale: u8,
+    values: &[FilterValue],
+) -> Result<String, QueryError> {
+    if values.is_empty() {
+        return Ok("0".to_owned());
+    }
+    match eff_ft {
+        FieldType::Integer | FieldType::DateTime | FieldType::Duration => {
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let n = match (eff_ft, v) {
+                    (FieldType::Integer, FilterValue::Integer(n))
+                    | (FieldType::DateTime, FilterValue::DateTime(n) | FilterValue::Integer(n))
+                    | (FieldType::Duration, FilterValue::Duration(n) | FilterValue::Integer(n)) => {
+                        *n
+                    }
+                    _ => {
+                        return Err(QueryError::IncompatiblePredicate {
+                            detail: format!(
+                                "value {v:?} incompatible with column type {}",
+                                eff_ft.as_tag()
+                            ),
+                        });
+                    }
+                };
+                ph.push(st.bind(SqlValue::Integer(n))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        FieldType::Float => {
+            let mut all_floats = true;
+            for v in values {
+                match v {
+                    FilterValue::Float(f) if f.is_finite() => {}
+                    FilterValue::Integer(_) => all_floats = false,
+                    _ => {
+                        return Err(QueryError::IncompatiblePredicate {
+                            detail: format!(
+                                "value {v:?} incompatible with column type {}",
+                                eff_ft.as_tag()
+                            ),
+                        });
+                    }
+                }
+            }
+            if all_floats {
+                let mut ph = Vec::with_capacity(values.len());
+                for v in values {
+                    if let FilterValue::Float(f) = v {
+                        ph.push(st.bind(SqlValue::Real(*f))?);
+                    }
+                }
+                Ok(format!("{expr} IN ({})", ph.join(", ")))
+            } else {
+                // Keep exact `=` comparisons when mixing integers above 2^53 against REAL columns.
+                let mut parts = Vec::with_capacity(values.len());
+                for v in values {
+                    let p = match v {
+                        FilterValue::Float(f) => st.bind(SqlValue::Real(*f))?,
+                        FilterValue::Integer(n) => st.bind(SqlValue::Integer(*n))?,
+                        _ => continue,
+                    };
+                    parts.push(format!("({expr} = {p})"));
+                }
+                Ok(parts.join(" OR "))
+            }
+        }
+        FieldType::Decimal => {
+            let mut bounds: Vec<i64> = Vec::with_capacity(values.len());
+            for v in values {
+                let d = match v {
+                    FilterValue::Decimal(d) => *d,
+                    FilterValue::Integer(n) => Decimal::new(i128::from(*n), 0)?,
+                    _ => {
+                        return Err(QueryError::IncompatiblePredicate {
+                            detail: format!(
+                                "value {v:?} incompatible with column type {}",
+                                eff_ft.as_tag()
+                            ),
+                        });
+                    }
+                };
+                if let DecimalThreshold::Compare(CmpOp::Eq, bound_i128) =
+                    exact_decimal_threshold(eff_scale, CmpOp::Eq, d)
+                    && let Ok(bound_i64) = i64::try_from(bound_i128)
+                {
+                    bounds.push(bound_i64);
+                }
+            }
+            if bounds.is_empty() {
+                return Ok("0".to_owned());
+            }
+            let mut ph = Vec::with_capacity(bounds.len());
+            for b in bounds {
+                ph.push(st.bind(SqlValue::Integer(b))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        FieldType::Date => {
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let FilterValue::Date(d) = v else {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: format!(
+                            "value {v:?} incompatible with column type {}",
+                            eff_ft.as_tag()
+                        ),
+                    });
+                };
+                ph.push(st.bind(SqlValue::Text(d.to_string()))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        FieldType::Text => {
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let FilterValue::Text(s) = v else {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: format!(
+                            "value {v:?} incompatible with column type {}",
+                            eff_ft.as_tag()
+                        ),
+                    });
+                };
+                ph.push(st.bind(SqlValue::Text(s.clone()))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        _ => Err(QueryError::IncompatiblePredicate {
+            detail: format!("InValues incompatible with column type {}", eff_ft.as_tag()),
+        }),
+    }
+}
+
+/// Compiles `Predicate::InValues` against a pre-aggregated Rollup expression.
+pub(super) fn compile_rollup_in_values(
+    st: &mut CompileState<'_>,
+    expr: &str,
+    vr: &ValidatedRollup<'_>,
+    values: &[FilterValue],
+) -> Result<String, QueryError> {
+    if values.is_empty() {
+        return Ok("0".to_owned());
+    }
+    match vr.config.agg {
+        RollupAgg::Count | RollupAgg::CountNonEmpty => {
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let FilterValue::Integer(n) = v else {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: "Count rollup comparison requires Integer".to_owned(),
+                    });
+                };
+                ph.push(st.bind(SqlValue::Integer(*n))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        RollupAgg::Sum | RollupAgg::Avg => {
+            let target_ft = vr
+                .target_field_type
+                .ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target col".to_owned(),
+                })?;
+            compile_rollup_sum_avg_in_values(st, expr, target_ft, vr.target_decimal_scale, values)
+        }
+        RollupAgg::Min | RollupAgg::Max | RollupAgg::LookupSingle => {
+            let target_ft = vr
+                .target_field_type
+                .ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target col".to_owned(),
+                })?;
+            compile_scalar_in_values(st, expr, target_ft, vr.target_decimal_scale, values)
+        }
+        RollupAgg::LookupList => Err(QueryError::IncompatiblePredicate {
+            detail: "ordered Compare not supported on LookupList rollup".to_owned(),
+        }),
+    }
+}
+
+fn compile_rollup_sum_avg_in_values(
+    st: &mut CompileState<'_>,
+    expr: &str,
+    target_ft: FieldType,
+    decimal_scale: u8,
+    values: &[FilterValue],
+) -> Result<String, QueryError> {
+    match target_ft {
+        FieldType::Float => {
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let FilterValue::Float(f) = v else {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: format!(
+                            "value {v:?} incompatible with rollup target {}",
+                            target_ft.as_tag()
+                        ),
+                    });
+                };
+                if !f.is_finite() {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: "non-finite float in rollup filter".to_owned(),
+                    });
+                }
+                ph.push(st.bind(SqlValue::Real(*f))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        FieldType::Integer | FieldType::Duration => {
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let (FilterValue::Integer(n) | FilterValue::Duration(n)) = v else {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: format!(
+                            "value {v:?} incompatible with rollup target {}",
+                            target_ft.as_tag()
+                        ),
+                    });
+                };
+                ph.push(st.bind(SqlValue::Blob(encode_order_preserving_i128(i128::from(*n))))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        FieldType::Decimal => {
+            let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(values.len());
+            for v in values {
+                let d = match v {
+                    FilterValue::Decimal(d) => *d,
+                    FilterValue::Integer(n) => Decimal::new(i128::from(*n), 0)?,
+                    _ => {
+                        return Err(QueryError::IncompatiblePredicate {
+                            detail: format!(
+                                "value {v:?} incompatible with rollup target {}",
+                                target_ft.as_tag()
+                            ),
+                        });
+                    }
+                };
+                if let DecimalThreshold::Compare(CmpOp::Eq, bound) =
+                    exact_decimal_threshold(decimal_scale, CmpOp::Eq, d)
+                {
+                    encoded.push(encode_order_preserving_i128(bound));
+                }
+            }
+            if encoded.is_empty() {
+                return Ok("0".to_owned());
+            }
+            let mut ph = Vec::with_capacity(encoded.len());
+            for b in encoded {
+                ph.push(st.bind(SqlValue::Blob(b))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        _ => Err(QueryError::IncompatiblePredicate {
+            detail: format!(
+                "InValues incompatible with rollup target {}",
+                target_ft.as_tag()
+            ),
         }),
     }
 }

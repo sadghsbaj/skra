@@ -364,7 +364,15 @@ fn cmp_oracle_rows(a: &OracleRow, b: &OracleRow, sorts: &[GenSort]) -> Ordering 
             return ord;
         }
     }
-    a.id.as_bytes().cmp(b.id.as_bytes())
+    let tie_dir = match sorts.first() {
+        Some(first) if sorts.iter().all(|s| s.dir == first.dir) => first.dir,
+        _ => SortDirection::Asc,
+    };
+    let id_ord = a.id.as_bytes().cmp(b.id.as_bytes());
+    match tie_dir {
+        SortDirection::Asc => id_ord,
+        SortDirection::Desc => id_ord.reverse(),
+    }
 }
 
 proptest! {

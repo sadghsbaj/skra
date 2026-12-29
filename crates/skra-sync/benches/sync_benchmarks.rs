@@ -95,7 +95,7 @@ fn bench_crdt_merge_200_remote_ops(c: &mut Criterion) {
     let Ok(db) = Database::create(tmp.path().join("bench_db"), &CreateConfig::new("Bench")) else {
         return;
     };
-    let _ = db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+    let create_res = db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
         table_id: Some(tid),
         api_name: api_t,
         display_name: disp_t,
@@ -110,20 +110,25 @@ fn bench_crdt_merge_200_remote_ops(c: &mut Criterion) {
             default_value: None,
         }],
     })));
+    assert!(create_res.is_ok(), "create table failed: {create_res:?}");
 
     let mut base_rids = Vec::with_capacity(200);
     for i in 0..200 {
         let mut vals = BTreeMap::new();
         vals.insert(cid, CellValue::Text(format!("init-{i}")));
-        if let Ok(out) = db.execute(Command::InsertRecord {
+        let insert_res = db.execute(Command::InsertRecord {
             table_id: tid,
             record_id: None,
             values: vals,
-        }) && let Some(rid) = out.record_id
+        });
+        assert!(insert_res.is_ok(), "insert record failed: {insert_res:?}");
+        if let Ok(out) = insert_res
+            && let Some(rid) = out.record_id
         {
             base_rids.push(rid);
         }
     }
+    assert_eq!(base_rids.len(), 200);
 
     let mut iter_tick: u64 = 2_000_000_000_000;
     c.bench_function("crdt_apply_200_remote_cell_ops", |b| {
@@ -132,21 +137,38 @@ fn bench_crdt_merge_200_remote_ops(c: &mut Criterion) {
             let ops: Vec<SyncOp> = base_rids
                 .iter()
                 .enumerate()
-                .map(|(idx, &rid)| SyncOp {
-                    op_id: OpId::new_v7(),
-                    hlc: HlcTimestamp {
-                        physical_ms: iter_tick,
-                        counter: u32::try_from(idx).unwrap_or(0),
-                        node_id: peer.clone(),
-                    },
-                    kind: SyncOpKind::CellSet,
-                    target_table: Some(tid),
-                    target_record: Some(rid),
-                    target_column: Some(cid),
-                    payload_json: format!("\"remote-{iter_tick}-{idx}\""),
+                .map(|(idx, &rid)| {
+                    let payload_res = serde_json::to_string(&CellValue::Text(format!(
+                        "remote-{iter_tick}-{idx}"
+                    )));
+                    assert!(
+                        payload_res.is_ok(),
+                        "serialize CellValue failed: {payload_res:?}"
+                    );
+                    SyncOp {
+                        op_id: OpId::new_v7(),
+                        hlc: HlcTimestamp {
+                            physical_ms: iter_tick,
+                            counter: u32::try_from(idx).unwrap_or(0),
+                            node_id: peer.clone(),
+                        },
+                        kind: SyncOpKind::CellSet,
+                        target_table: Some(tid),
+                        target_record: Some(rid),
+                        target_column: Some(cid),
+                        payload_json: payload_res.unwrap_or_default(),
+                    }
                 })
                 .collect();
-            let _ = db.apply_remote_ops(black_box(&ops));
+            let apply_res = db.apply_remote_ops(black_box(&ops));
+            assert!(
+                apply_res.is_ok(),
+                "apply_remote_ops failed in benchmark: {apply_res:?}"
+            );
+            if let Ok(out) = apply_res {
+                assert_eq!(out.applied_ops, 200);
+                let _ = black_box(out.applied_ops);
+            }
         });
     });
 }

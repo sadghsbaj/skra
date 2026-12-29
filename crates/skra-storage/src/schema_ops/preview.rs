@@ -27,12 +27,35 @@ use crate::ddl::quote_ident;
 use crate::error::StorageError;
 use crate::records::{SoftWarning, record_constraint_violation, validate_value_constraints};
 
+fn is_dependency_guard_err(err: &StorageError) -> bool {
+    matches!(
+        err,
+        StorageError::InvalidState {
+            code: "column_referenced_by_formula"
+                | "relation_referenced_by_formula"
+                | "table_referenced_by_formula"
+                | "formula_referenced_by_materialized_formula"
+                | "formula_referenced_by_relation_formula"
+                | "column_referenced_by_rollup"
+                | "relation_referenced_by_rollup"
+                | "table_referenced_by_rollup"
+        }
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn preview_schema_op(
     conn: &Connection,
     op: &SchemaOp,
 ) -> Result<SchemaImpactReport, StorageError> {
-    validate_schema_op_preconditions(conn, op)?;
+    let mut dependency_guard_hits = 0u64;
+    if let Err(err) = validate_schema_op_preconditions(conn, op) {
+        if is_dependency_guard_err(&err) {
+            dependency_guard_hits = dependency_guard_hits.saturating_add(1);
+        } else {
+            return Err(err);
+        }
+    }
     let mut report = SchemaImpactReport::default();
 
     match op {
@@ -66,7 +89,17 @@ pub(crate) fn preview_schema_op(
             }
             validate_type_config(*new_type, new_config)?;
             validate_rollup_type_config(conn, *table_id, *new_type, new_config)?;
-            ensure_rollups_compatible_with_type_change(conn, *table_id, *column_id, *new_type)?;
+            if let Err(err) =
+                ensure_rollups_compatible_with_type_change(conn, *table_id, *column_id, *new_type)
+            {
+                if is_dependency_guard_err(&err) {
+                    if dependency_guard_hits == 0 {
+                        dependency_guard_hits = 1;
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
 
             report.requires_table_rebuild = true;
             report.will_create_backup = true;
@@ -296,6 +329,9 @@ pub(crate) fn preview_schema_op(
         _ => {}
     }
 
+    report.hard_constraint_violations = report
+        .hard_constraint_violations
+        .saturating_add(dependency_guard_hits);
     populate_preview_formula_script_impact(conn, op, &mut report)?;
     Ok(report)
 }

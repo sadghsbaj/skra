@@ -41,7 +41,8 @@ pub fn decode_order_preserving_i128(bytes: &[u8]) -> Result<i128, QueryError> {
     ))
 }
 
-/// Unicode case-insensitive comparison with an allocation-free ASCII fast path.
+/// Unicode case-insensitive comparison with an allocation-free ASCII fast path
+/// and allocation-free Unicode fallback.
 #[must_use]
 pub fn cmp_unicode_nocase(a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
@@ -53,32 +54,61 @@ pub fn cmp_unicode_nocase(a: &str, b: &str) -> Ordering {
         }
         return a.len().cmp(&b.len());
     }
-    a.to_lowercase().cmp(&b.to_lowercase())
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
-/// Exact half-to-even (banker's) division of `sum / count` for `count > 0`.
+/// Exact half-to-even (banker's) division of `sum / count`.
+///
+/// Panic-free on all inputs: returns `0` when `count == 0`, saturates to `i128::MAX` on
+/// `(i128::MIN, -1)`, and handles negative divisors symmetrically.
 #[must_use]
 pub fn div_round_half_to_even(sum: i128, count: i128) -> i128 {
-    let q = sum / count;
-    let r = sum % count;
+    if count == 0 {
+        return 0;
+    }
+    let Some(q) = sum.checked_div(count) else {
+        return i128::MAX;
+    };
+    let r = sum.checked_rem(count).unwrap_or(0);
     if r == 0 {
         return q;
     }
     let abs_r = r.unsigned_abs();
     let abs_c = count.unsigned_abs();
     let doubled = abs_r.saturating_mul(2);
-    let step: i128 = if sum >= 0 { 1 } else { -1 };
+    let step: i128 = if (sum >= 0) == (count > 0) { 1 } else { -1 };
     match doubled.cmp(&abs_c) {
-        Ordering::Greater => q + step,
+        Ordering::Greater => q.saturating_add(step),
         Ordering::Less => q,
         Ordering::Equal => {
-            if q % 2 != 0 {
-                q + step
+            if q & 1 != 0 {
+                q.saturating_add(step)
             } else {
                 q
             }
         }
     }
+}
+
+fn get_optional_str<'a>(ctx: &'a Context<'_>, idx: usize) -> rusqlite::Result<Option<&'a str>> {
+    match ctx.get_raw(idx) {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes)
+                .map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+            Ok(Some(s))
+        }
+        other => Err(rusqlite::Error::InvalidParameterType(
+            idx,
+            other.data_type(),
+        )),
+    }
+}
+
+fn is_already_folded_ascii(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
 }
 
 /// Registers Skra's query-time collation and functions on a read-only SQLite connection.
@@ -92,17 +122,17 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
     let det = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
     conn.create_scalar_function("skra_contains", 3, det, |ctx| {
-        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+        let Some(haystack) = get_optional_str(ctx, 0)? else {
             return Ok(None::<i64>);
         };
-        let Some(needle) = ctx.get::<Option<String>>(1)? else {
+        let Some(needle) = get_optional_str(ctx, 1)? else {
             return Ok(None::<i64>);
         };
         let case_sensitive = ctx.get::<i64>(2)? != 0;
         let matched = if case_sensitive {
-            haystack.contains(&needle)
+            haystack.contains(needle)
         } else if haystack.is_ascii() && needle.is_ascii() {
-            contains_ascii_ci(&haystack, &needle)
+            contains_ascii_ci(haystack, needle)
         } else {
             haystack.to_lowercase().contains(&needle.to_lowercase())
         };
@@ -110,15 +140,15 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
     })?;
 
     conn.create_scalar_function("skra_starts_with", 3, det, |ctx| {
-        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+        let Some(haystack) = get_optional_str(ctx, 0)? else {
             return Ok(None::<i64>);
         };
-        let Some(prefix) = ctx.get::<Option<String>>(1)? else {
+        let Some(prefix) = get_optional_str(ctx, 1)? else {
             return Ok(None::<i64>);
         };
         let case_sensitive = ctx.get::<i64>(2)? != 0;
         let matched = if case_sensitive {
-            haystack.starts_with(&prefix)
+            haystack.starts_with(prefix)
         } else if haystack.is_ascii() && prefix.is_ascii() {
             haystack.len() >= prefix.len()
                 && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
@@ -129,15 +159,15 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
     })?;
 
     conn.create_scalar_function("skra_ends_with", 3, det, |ctx| {
-        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+        let Some(haystack) = get_optional_str(ctx, 0)? else {
             return Ok(None::<i64>);
         };
-        let Some(suffix) = ctx.get::<Option<String>>(1)? else {
+        let Some(suffix) = get_optional_str(ctx, 1)? else {
             return Ok(None::<i64>);
         };
         let case_sensitive = ctx.get::<i64>(2)? != 0;
         let matched = if case_sensitive {
-            haystack.ends_with(&suffix)
+            haystack.ends_with(suffix)
         } else if haystack.is_ascii() && suffix.is_ascii() {
             haystack.len() >= suffix.len()
                 && haystack.as_bytes()[haystack.len() - suffix.len()..]
@@ -149,13 +179,21 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
     })?;
 
     conn.create_scalar_function("skra_contains_folded", 2, det, |ctx| {
-        let Some(haystack) = ctx.get::<Option<String>>(0)? else {
+        let Some(haystack) = get_optional_str(ctx, 0)? else {
             return Ok(None::<i64>);
         };
-        let Some(needle) = ctx.get::<Option<String>>(1)? else {
+        let Some(needle) = get_optional_str(ctx, 1)? else {
             return Ok(None::<i64>);
         };
-        let matched = fold_diacritics_lower(&haystack).contains(&fold_diacritics_lower(&needle));
+        let matched = if is_already_folded_ascii(needle) {
+            if haystack.is_ascii() {
+                contains_ascii_ci(haystack, needle)
+            } else {
+                fold_diacritics_lower(haystack).contains(needle)
+            }
+        } else {
+            fold_diacritics_lower(haystack).contains(&fold_diacritics_lower(needle))
+        };
         Ok(Some(i64::from(matched)))
     })?;
 
@@ -164,11 +202,21 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
             return Ok(None::<String>);
         };
         let scale_i64 = ctx.get::<i64>(1)?;
-        let scale = u8::try_from(scale_i64).unwrap_or(0);
+        let Ok(scale) = u8::try_from(scale_i64) else {
+            return Ok(None::<String>);
+        };
         match Decimal::from_scaled_i64(scaled, scale) {
             Ok(d) => Ok(Some(d.to_string())),
             Err(_) => Ok(None::<String>),
         }
+    })?;
+
+    conn.create_scalar_function("skra_encode_i128", 1, det, |ctx| match ctx.get_raw(0) {
+        rusqlite::types::ValueRef::Null => Ok(None::<Vec<u8>>),
+        rusqlite::types::ValueRef::Integer(n) => {
+            Ok(Some(encode_order_preserving_i128(i128::from(n))))
+        }
+        other => Err(rusqlite::Error::InvalidParameterType(0, other.data_type())),
     })?;
 
     conn.create_scalar_function("skra_week_bucket", 4, det, |ctx| {
@@ -188,7 +236,7 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
             };
             d
         } else {
-            let Some(raw) = ctx.get::<Option<String>>(0)? else {
+            let Some(raw) = get_optional_str(ctx, 0)? else {
                 return Ok(None::<String>);
             };
             let Ok(d) = raw.parse::<IsoDate>() else {
@@ -417,18 +465,63 @@ mod tests {
     }
 
     #[test]
-    fn half_to_even_rounding_handles_positive_and_negative_ties() {
+    fn half_to_even_rounding_handles_positive_negative_zero_and_overflow() {
+        // Positive divisor ties
         assert_eq!(div_round_half_to_even(1, 2), 0);
         assert_eq!(div_round_half_to_even(3, 2), 2);
         assert_eq!(div_round_half_to_even(5, 2), 2);
         assert_eq!(div_round_half_to_even(-1, 2), 0);
         assert_eq!(div_round_half_to_even(-3, 2), -2);
         assert_eq!(div_round_half_to_even(-5, 2), -2);
+
+        // Zero divisor never panics
+        assert_eq!(div_round_half_to_even(0, 0), 0);
+        assert_eq!(div_round_half_to_even(42, 0), 0);
+        assert_eq!(div_round_half_to_even(i128::MIN, 0), 0);
+
+        // Overflow boundary (i128::MIN / -1) saturates cleanly
+        assert_eq!(div_round_half_to_even(i128::MIN, -1), i128::MAX);
+        assert_eq!(div_round_half_to_even(i128::MIN, i128::MIN), 1);
+        assert_eq!(div_round_half_to_even(i128::MAX, i128::MIN), -1);
+
+        // Negative divisor rounding & half-to-even ties
+        assert_eq!(div_round_half_to_even(1, -2), 0);
+        assert_eq!(div_round_half_to_even(3, -2), -2);
+        assert_eq!(div_round_half_to_even(5, -2), -2);
+        assert_eq!(div_round_half_to_even(-1, -2), 0);
+        assert_eq!(div_round_half_to_even(-3, -2), 2);
+        assert_eq!(div_round_half_to_even(-5, -2), 2);
+        assert_eq!(div_round_half_to_even(4, -3), -1);
+        assert_eq!(div_round_half_to_even(5, -3), -2);
+        assert_eq!(div_round_half_to_even(-4, -3), 1);
+        assert_eq!(div_round_half_to_even(-5, -3), 2);
+    }
+
+    #[test]
+    fn skra_dec_fmt_rejects_out_of_range_scale() -> Result<(), QueryError> {
+        let conn = Connection::open_in_memory()?;
+        register_query_extensions(&conn)?;
+
+        let ok_val: Option<String> =
+            conn.query_row("SELECT skra_dec_fmt(1234, 2)", [], |r| r.get(0))?;
+        assert_eq!(ok_val.as_deref(), Some("12.34"));
+
+        let neg_scale: Option<String> =
+            conn.query_row("SELECT skra_dec_fmt(1234, -1)", [], |r| r.get(0))?;
+        assert_eq!(neg_scale, None);
+
+        let huge_scale: Option<String> =
+            conn.query_row("SELECT skra_dec_fmt(1234, 256)", [], |r| r.get(0))?;
+        assert_eq!(huge_scale, None);
+
+        Ok(())
     }
 
     #[test]
     fn unicode_nocase_handles_german_umlauts() {
         assert_eq!(cmp_unicode_nocase("Äpfel", "äpfel"), Ordering::Equal);
         assert_eq!(cmp_unicode_nocase("Müller", "MÜLLER"), Ordering::Equal);
+        assert_eq!(cmp_unicode_nocase("alpha", "BETA"), Ordering::Less);
+        assert_eq!(cmp_unicode_nocase("Ärger", "Öl"), Ordering::Less);
     }
 }

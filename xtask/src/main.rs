@@ -2,8 +2,8 @@
 //!
 //! Usage:
 //!   `cargo tier1` — Fast local gate (file-size cap, fmt, clippy, unit tests)
-//!   `cargo tier2` — PR/pre-push gate (tier1 + doc-tests + optional cargo-deny / cargo-audit)
-//!   `cargo tier3` — Deep gate (mutation tests via cargo-mutants, fuzzing checks)
+//!   `cargo tier2` — PR/pre-push gate (tier1 + doc-tests + cargo-deny / cargo-audit; mandatory in CI)
+//!   `cargo tier3` — Deep gate (mutation tests via cargo-mutants + fuzz target build check)
 //!   `cargo xtask file-sizes` — Check production source file line limits
 
 use std::env;
@@ -19,19 +19,27 @@ const HARD_MAX_SRC_LINES: usize = 1_200;
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let task = args.next();
+    let extra: Vec<String> = args.collect();
 
-    let result = match task.as_deref() {
-        None | Some("help" | "-h" | "--help") => {
-            print_help();
-            Ok(())
+    let result = if extra.is_empty() {
+        match task.as_deref() {
+            None | Some("help" | "-h" | "--help") => {
+                print_help();
+                Ok(())
+            }
+            Some("tier1") => run_tier1(),
+            Some("tier2") => run_tier2(),
+            Some("tier3") => run_tier3(),
+            Some("file-sizes") => check_file_sizes(),
+            Some(other) => Err(format!(
+                "unknown xtask command `{other}` (run `cargo xtask --help`)"
+            )),
         }
-        Some("tier1") => run_tier1(),
-        Some("tier2") => run_tier2(),
-        Some("tier3") => run_tier3(),
-        Some("file-sizes") => check_file_sizes(),
-        Some(other) => Err(format!(
-            "unknown xtask command `{other}` (run `cargo xtask --help`)"
-        )),
+    } else {
+        Err(format!(
+            "unexpected trailing arguments `{}` (run `cargo xtask --help`)",
+            extra.join(" ")
+        ))
     };
 
     match result {
@@ -54,6 +62,8 @@ fn print_help() {
 }
 
 fn run_tier1() -> Result<(), String> {
+    let in_ci = env::var_os("CI").is_some();
+
     println!("==> [Tier 1] Checking production file sizes (max {HARD_MAX_SRC_LINES} lines)");
     check_file_sizes()?;
 
@@ -61,21 +71,48 @@ fn run_tier1() -> Result<(), String> {
     run_cargo(&["fmt", "--all", "--", "--check"])?;
 
     println!("==> [Tier 1] Running Clippy (-D warnings)");
-    run_cargo(&[
-        "clippy",
-        "--workspace",
-        "--all-targets",
-        "--",
-        "-D",
-        "warnings",
-    ])?;
+    if in_ci {
+        run_cargo(&[
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    } else {
+        run_cargo(&[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    }
 
     println!("==> [Tier 1] Running workspace tests");
     if has_cargo_subcommand("nextest") {
-        run_cargo(&["nextest", "run", "--workspace"])?;
+        if in_ci {
+            run_cargo(&["nextest", "run", "--locked", "--workspace"])?;
+        } else {
+            run_cargo(&["nextest", "run", "--workspace"])?;
+        }
     } else {
         println!("    (cargo-nextest not installed; falling back to `cargo test`)");
-        run_cargo(&["test", "--workspace", "--lib", "--bins", "--tests"])?;
+        if in_ci {
+            run_cargo(&[
+                "test",
+                "--locked",
+                "--workspace",
+                "--lib",
+                "--bins",
+                "--tests",
+            ])?;
+        } else {
+            run_cargo(&["test", "--workspace", "--lib", "--bins", "--tests"])?;
+        }
     }
 
     println!("==> [Tier 1] All checks passed.");
@@ -83,14 +120,24 @@ fn run_tier1() -> Result<(), String> {
 }
 
 fn run_tier2() -> Result<(), String> {
+    let in_ci = env::var_os("CI").is_some();
     run_tier1()?;
 
     println!("==> [Tier 2] Running doc-tests");
-    run_cargo(&["test", "--workspace", "--doc"])?;
+    if in_ci {
+        run_cargo(&["test", "--locked", "--workspace", "--doc"])?;
+    } else {
+        run_cargo(&["test", "--workspace", "--doc"])?;
+    }
 
     if has_cargo_subcommand("deny") {
         println!("==> [Tier 2] Running cargo-deny (licenses, advisories, bans)");
         run_cargo(&["deny", "check"])?;
+    } else if in_ci {
+        return Err(
+            "cargo-deny is required in CI (install via `cargo install --locked cargo-deny`)"
+                .to_owned(),
+        );
     } else {
         println!("==> [Tier 2] Skipping cargo-deny (not installed locally)");
     }
@@ -98,6 +145,11 @@ fn run_tier2() -> Result<(), String> {
     if has_cargo_subcommand("audit") {
         println!("==> [Tier 2] Running cargo-audit");
         run_cargo(&["audit"])?;
+    } else if in_ci {
+        return Err(
+            "cargo-audit is required in CI (install via `cargo install --locked cargo-audit`)"
+                .to_owned(),
+        );
     } else {
         println!("==> [Tier 2] Skipping cargo-audit (not installed locally)");
     }
@@ -118,6 +170,18 @@ fn run_tier3() -> Result<(), String> {
         );
     }
 
+    let fuzz_manifest = workspace_root().join("fuzz").join("Cargo.toml");
+    if fuzz_manifest.is_file() {
+        if has_cargo_subcommand("fuzz") {
+            println!("==> [Tier 3] Checking fuzz targets (`fuzz/Cargo.toml`)");
+            run_cargo(&["check", "--manifest-path", "fuzz/Cargo.toml"])?;
+        } else {
+            println!(
+                "==> [Tier 3] Skipping fuzz target check (cargo-fuzz not installed; run `cargo check --manifest-path fuzz/Cargo.toml` when fuzz toolchain/deps are available)"
+            );
+        }
+    }
+
     println!("==> [Tier 3] All checks passed.");
     Ok(())
 }
@@ -133,12 +197,14 @@ fn check_file_sizes() -> Result<(), String> {
     let root = workspace_root();
     let mut rs_files = Vec::new();
     let crates_dir = root.join("crates");
-    if let Ok(entries) = fs::read_dir(&crates_dir) {
-        for entry in entries.flatten() {
-            let src_dir = entry.path().join("src");
-            if src_dir.is_dir() {
-                collect_rs_files(&src_dir, &mut rs_files)?;
-            }
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|e| format!("failed to read dir {}: {e}", crates_dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("dir entry error in {}: {e}", crates_dir.display()))?;
+        let src_dir = entry.path().join("src");
+        if src_dir.is_dir() {
+            collect_rs_files(&src_dir, &mut rs_files)?;
         }
     }
     collect_rs_files(&root.join("xtask").join("src"), &mut rs_files)?;

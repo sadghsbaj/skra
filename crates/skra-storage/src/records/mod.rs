@@ -4,7 +4,11 @@ mod cascade;
 mod links;
 mod validation;
 
-pub(crate) use cascade::{restore_record, soft_delete_record, soft_delete_record_in_tx};
+#[allow(unused_imports)]
+pub(crate) use cascade::restore_record_in_tx;
+pub(crate) use cascade::{
+    restore_record, soft_delete_record, soft_delete_record_with_budget_in_tx,
+};
 pub(crate) use links::{
     apply_link_raw, apply_patch_raw, apply_restore_raw, apply_soft_delete_raw, apply_unlink_raw,
     link_records, list_linked_targets, unlink_records,
@@ -149,7 +153,7 @@ pub(crate) fn insert_record(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut forward = Vec::new();
     let mut inverse = Vec::new();
-    let (rid, soft_warnings) = insert_record_in_tx(
+    let (rid, soft_warnings) = insert_record_with_budget_in_tx(
         &tx,
         table_id,
         record_id,
@@ -157,6 +161,7 @@ pub(crate) fn insert_record(
         &mut forward,
         &mut inverse,
         0,
+        None,
     )?;
     inverse.reverse();
     let tx_id = record_undo_tx(&tx, "record.insert", &forward, &inverse)?;
@@ -173,9 +178,9 @@ pub(crate) fn insert_record(
 }
 
 /// Inserts a new record inside an active SQLite transaction, appending Undo actions and firing
-/// trusted `AfterInsert` triggers with re-entrancy depth tracking.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn insert_record_in_tx(
+/// trusted `AfterInsert` triggers with re-entrancy depth & shared budget tracking.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn insert_record_with_budget_in_tx(
     tx: &Connection,
     table_id: TableId,
     record_id: Option<RecordId>,
@@ -183,6 +188,7 @@ pub(crate) fn insert_record_in_tx(
     forward_out: &mut Vec<UndoAction>,
     inverse_out: &mut Vec<UndoAction>,
     trigger_depth: usize,
+    script_budget: Option<&skra_script::ScriptExecutionBudget>,
 ) -> Result<(RecordId, u64), StorageError> {
     let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
@@ -296,14 +302,16 @@ pub(crate) fn insert_record_in_tx(
         None,
         &serde_json::json!({ "created_at": ts }),
     )?;
-    for (col_id, val) in &effective {
-        if !val.is_null() {
+    for col in &cols {
+        let val = effective.get(&col.id).unwrap_or(&CellValue::Null);
+        let has_non_null_default = col.default_value.as_ref().is_some_and(|d| !d.is_null());
+        if !val.is_null() || has_non_null_default {
             catalog::record_sync_op(
                 tx,
                 SyncOpKind::CellSet,
                 Some(table_id),
                 Some(rid),
-                Some(*col_id),
+                Some(col.id),
                 &serde_json::to_value(val)?,
             )?;
         }
@@ -349,6 +357,7 @@ pub(crate) fn insert_record_in_tx(
         inverse_out,
         &mut soft_count,
         trigger_depth,
+        script_budget,
     )?;
 
     Ok((rid, soft_count))
@@ -364,20 +373,33 @@ pub(crate) fn update_record(
     patch: &BTreeMap<ColumnId, CellValue>,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = update_record_in_tx(&tx, table_id, record_id, patch)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Updates one or more cells on an active record inside an active SQLite transaction and records
+/// its Undo entry (used by both [`update_record`] and atomic conflict resolution).
+pub(crate) fn update_record_in_tx(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+    patch: &BTreeMap<ColumnId, CellValue>,
+) -> Result<CommandOutcome, StorageError> {
     let mut forward = Vec::new();
     let mut inverse = Vec::new();
-    let soft_warnings = update_record_in_tx(
-        &tx,
+    let soft_warnings = update_record_with_budget_in_tx(
+        tx,
         table_id,
         record_id,
         patch,
         &mut forward,
         &mut inverse,
         0,
+        None,
     )?;
     inverse.reverse();
-    let tx_id = record_undo_tx(&tx, "record.update", &forward, &inverse)?;
-    tx.commit()?;
+    let tx_id = record_undo_tx(tx, "record.update", &forward, &inverse)?;
     Ok(CommandOutcome {
         tx_id: Some(tx_id),
         table_id: Some(table_id),
@@ -389,9 +411,10 @@ pub(crate) fn update_record(
     })
 }
 
-/// Updates one or more cells on an active record inside an active SQLite transaction.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn update_record_in_tx(
+/// Updates one or more cells on an active record inside an active SQLite transaction,
+/// appending Undo actions to the caller's accumulators and propagating a shared script budget.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn update_record_with_budget_in_tx(
     tx: &Connection,
     table_id: TableId,
     record_id: RecordId,
@@ -399,6 +422,7 @@ pub(crate) fn update_record_in_tx(
     forward_actions: &mut Vec<UndoAction>,
     inverse_actions: &mut Vec<UndoAction>,
     trigger_depth: usize,
+    script_budget: Option<&skra_script::ScriptExecutionBudget>,
 ) -> Result<u64, StorageError> {
     let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
@@ -595,6 +619,7 @@ pub(crate) fn update_record_in_tx(
         inverse_actions,
         &mut soft_count,
         trigger_depth,
+        script_budget,
     )?;
 
     Ok(soft_count)

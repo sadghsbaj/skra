@@ -4,7 +4,7 @@
 use core::fmt::Write as _;
 
 use rusqlite::Connection;
-use skra_model::{ColumnDef, Enforcement, FieldType, RelationDef, RelationKind, TableDef};
+use skra_model::{ColumnDef, Enforcement, FieldType, RelationDef, TableDef};
 
 use crate::catalog;
 use crate::error::StorageError;
@@ -89,7 +89,7 @@ pub(crate) fn create_physical_table(
     Ok(())
 }
 
-/// Creates standard active-record, FK, and hard-`UNIQUE` indexes on `physical_name`.
+/// Creates standard active-record, `updated_at`, FK, and hard/soft `UNIQUE` indexes on `physical_name`.
 pub(crate) fn create_table_indexes(
     conn: &Connection,
     physical_name: &str,
@@ -97,8 +97,10 @@ pub(crate) fn create_table_indexes(
 ) -> Result<(), StorageError> {
     let table_q = quote_ident(physical_name);
     let active_idx = quote_ident(&format!("idx_{physical_name}_active_id"));
+    let updated_idx = quote_ident(&format!("idx_{physical_name}_active_updated"));
     conn.execute_batch(&format!(
-        "CREATE INDEX IF NOT EXISTS {active_idx} ON {table_q}(_id) WHERE _deleted_at IS NULL;"
+        "CREATE INDEX IF NOT EXISTS {active_idx} ON {table_q}(_id) WHERE _deleted_at IS NULL;
+         CREATE INDEX IF NOT EXISTS {updated_idx} ON {table_q}(_updated_at, _id) WHERE _deleted_at IS NULL;"
     ))?;
 
     for col in columns {
@@ -109,37 +111,64 @@ pub(crate) fn create_table_indexes(
         if col.field_type == FieldType::Relation1ToN {
             let fk_idx = quote_ident(&format!("idx_{physical_name}_{}_fk", col.physical_name));
             conn.execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS {fk_idx} ON {table_q}({col_q}) WHERE _deleted_at IS NULL;"
+                "CREATE INDEX IF NOT EXISTS {fk_idx} ON {table_q}({col_q}, _id) WHERE _deleted_at IS NULL;"
             ))?;
         }
-        if col.constraints.unique == Some(Enforcement::Hard) {
-            let uniq_idx = quote_ident(&format!("idx_{physical_name}_{}_uniq", col.physical_name));
-            conn.execute_batch(&format!(
-                "CREATE UNIQUE INDEX IF NOT EXISTS {uniq_idx} ON {table_q}({col_q}) WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL;"
-            ))?;
+        match col.constraints.unique {
+            Some(Enforcement::Hard) => {
+                let uniq_idx =
+                    quote_ident(&format!("idx_{physical_name}_{}_uniq", col.physical_name));
+                conn.execute_batch(&format!(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS {uniq_idx} ON {table_q}({col_q}) WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL;"
+                ))?;
+            }
+            Some(Enforcement::Soft) => {
+                let soft_idx = quote_ident(&format!(
+                    "idx_{physical_name}_{}_soft_uniq",
+                    col.physical_name
+                ));
+                conn.execute_batch(&format!(
+                    "CREATE INDEX IF NOT EXISTS {soft_idx} ON {table_q}({col_q}) WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL;"
+                ))?;
+            }
+            None => {}
         }
     }
 
     Ok(())
 }
 
-/// Synchronizes hard-`UNIQUE` partial index for a single column (create or drop).
+/// Synchronizes hard/soft `UNIQUE` partial indexes for a single column (create or drop).
 pub(crate) fn sync_column_unique_index(
     conn: &Connection,
     physical_table: &str,
     col: &ColumnDef,
 ) -> Result<(), StorageError> {
     let idx_name = quote_ident(&format!("idx_{physical_table}_{}_uniq", col.physical_name));
-    conn.execute_batch(&format!("DROP INDEX IF EXISTS {idx_name};"))?;
-    if col.archived_at.is_none()
-        && col.field_type.has_physical_column()
-        && col.constraints.unique == Some(Enforcement::Hard)
-    {
+    let soft_idx_name = quote_ident(&format!(
+        "idx_{physical_table}_{}_soft_uniq",
+        col.physical_name
+    ));
+    conn.execute_batch(&format!(
+        "DROP INDEX IF EXISTS {idx_name};
+         DROP INDEX IF EXISTS {soft_idx_name};"
+    ))?;
+    if col.archived_at.is_none() && col.field_type.has_physical_column() {
         let table_q = quote_ident(physical_table);
         let col_q = quote_ident(&col.physical_name);
-        conn.execute_batch(&format!(
-            "CREATE UNIQUE INDEX {idx_name} ON {table_q}({col_q}) WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL;"
-        ))?;
+        match col.constraints.unique {
+            Some(Enforcement::Hard) => {
+                conn.execute_batch(&format!(
+                    "CREATE UNIQUE INDEX {idx_name} ON {table_q}({col_q}) WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL;"
+                ))?;
+            }
+            Some(Enforcement::Soft) => {
+                conn.execute_batch(&format!(
+                    "CREATE INDEX {soft_idx_name} ON {table_q}({col_q}) WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL;"
+                ))?;
+            }
+            None => {}
+        }
     }
     Ok(())
 }
@@ -155,13 +184,13 @@ pub(crate) fn sync_column_fk_index(
         let col_q = quote_ident(&col.physical_name);
         let fk_idx = quote_ident(&format!("idx_{physical_table}_{}_fk", col.physical_name));
         conn.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS {fk_idx} ON {table_q}({col_q}) WHERE _deleted_at IS NULL;"
+            "CREATE INDEX IF NOT EXISTS {fk_idx} ON {table_q}({col_q}, _id) WHERE _deleted_at IS NULL;"
         ))?;
     }
     Ok(())
 }
 
-/// Creates a physical `STRICT` M:N join table `r_<hex32>` and its reverse lookup index.
+/// Creates a physical `STRICT` M:N join table `r_<hex32>` and its active lookup indexes.
 pub(crate) fn create_join_table(
     conn: &Connection,
     join_table_name: &str,
@@ -172,6 +201,7 @@ pub(crate) fn create_join_table(
     let src_q = quote_ident(source_physical);
     let dst_q = quote_ident(target_physical);
     let rev_idx = quote_ident(&format!("idx_{join_table_name}_target"));
+    let src_idx = quote_ident(&format!("idx_{join_table_name}_source_active"));
     conn.execute_batch(&format!(
         "CREATE TABLE {join_q} (
             _source_id  BLOB NOT NULL CHECK(length(_source_id) = 16) REFERENCES {src_q}(_id) ON DELETE CASCADE,
@@ -181,7 +211,8 @@ pub(crate) fn create_join_table(
             _deleted_at INTEGER NULL,
             PRIMARY KEY (_source_id, _target_id)
         ) STRICT;
-        CREATE INDEX {rev_idx} ON {join_q}(_target_id) WHERE _deleted_at IS NULL;"
+        CREATE INDEX {rev_idx} ON {join_q}(_target_id) WHERE _deleted_at IS NULL;
+        CREATE INDEX {src_idx} ON {join_q}(_source_id, _sort_order, _target_id) WHERE _deleted_at IS NULL;"
     ))?;
     Ok(())
 }
@@ -208,7 +239,6 @@ pub(crate) fn rebuild_readable_views(conn: &Connection) -> Result<(), StorageErr
 
     let tables = catalog::load_all_tables(conn)?;
     let all_cols = catalog::load_all_columns(conn)?;
-    let all_rels = catalog::load_all_relations(conn)?;
 
     for table in tables.iter().filter(|t| t.archived_at.is_none()) {
         let mut select_exprs = vec![
@@ -261,12 +291,6 @@ pub(crate) fn rebuild_readable_views(conn: &Connection) -> Result<(), StorageErr
         );
         conn.execute_batch(&sql)?;
     }
-
-    // Ensure M:N join tables for archived relations stay untouched; active ones remain queryable.
-    let _ = all_rels
-        .iter()
-        .filter(|r| r.kind == RelationKind::ManyToMany)
-        .count();
 
     Ok(())
 }

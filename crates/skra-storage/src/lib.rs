@@ -88,7 +88,10 @@ pub use bundle::{
 };
 pub use error::StorageError;
 pub use skra_model::Record;
-pub use sync_bridge::{ConflictResolution, RemoteApplyOutcome, SyncBlobEntry};
+pub use sync_bridge::{
+    CellIssueEntry, CheckpointRebootstrapInput, ConflictResolution, PurgedEntityEntry,
+    RemoteApplyOutcome, SchemaHlcWatermark, StaleCheckpointPeer, SyncBlobEntry,
+};
 pub use verify::{DatabaseStats, VerificationReport, VerifyIssue};
 
 use bundle::BundlePaths;
@@ -175,7 +178,7 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError::Sqlite`] if the read-only connection cannot be opened.
     pub fn open_reader(&self) -> Result<Connection, StorageError> {
-        bundle::open_readonly_connection(&self.paths.sqlite)
+        bundle::open_readonly_connection_strict(&self.paths.sqlite)
     }
 
     /// Executes `f` using a pooled read-only SQLite connection (reusing page & statement caches).
@@ -206,8 +209,7 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError`] if referenced tables/columns do not exist or SQLite fails.
     pub fn preview_schema_op(&self, op: &SchemaOp) -> Result<SchemaImpactReport, StorageError> {
-        let reader = self.open_reader()?;
-        schema_ops::preview_schema_op(&reader, op)
+        self.with_reader(|reader| schema_ops::preview_schema_op(reader, op))
     }
 
     /// Executes a typed mutation [`Command`] atomically inside SQLite.
@@ -277,8 +279,7 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError`] if catalog rows cannot be read or decoded.
     pub fn catalog(&self) -> Result<CatalogSnapshot, StorageError> {
-        let reader = self.open_reader()?;
-        catalog::load_catalog(&reader)
+        self.with_reader(catalog::load_catalog)
     }
 
     /// Reads a single record by ID (`include_deleted = false` returns only active records).
@@ -291,8 +292,7 @@ impl Database {
         record_id: RecordId,
         include_deleted: bool,
     ) -> Result<Option<Record>, StorageError> {
-        let reader = self.open_reader()?;
-        records::get_record(&reader, table_id, record_id, include_deleted)
+        self.with_reader(|reader| records::get_record(reader, table_id, record_id, include_deleted))
     }
 
     /// Lists all active records in `table_id` ordered by `_id ASC`.
@@ -300,8 +300,7 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError::TableNotFound`] or SQLite/decode errors.
     pub fn list_active_records(&self, table_id: TableId) -> Result<Vec<Record>, StorageError> {
-        let reader = self.open_reader()?;
-        records::list_active_records(&reader, table_id)
+        self.with_reader(|reader| records::list_active_records(reader, table_id))
     }
 
     /// Lists active target record IDs linked from `source_id` via an M:N relation.
@@ -313,8 +312,7 @@ impl Database {
         relation_id: RelationId,
         source_id: RecordId,
     ) -> Result<Vec<RecordId>, StorageError> {
-        let reader = self.open_reader()?;
-        records::list_linked_targets(&reader, relation_id, source_id)
+        self.with_reader(|reader| records::list_linked_targets(reader, relation_id, source_id))
     }
 
     /// Lists persisted validation warnings and type-conversion quarantine entries.
@@ -325,8 +323,7 @@ impl Database {
         &self,
         table_id: Option<TableId>,
     ) -> Result<Vec<CellIssue>, StorageError> {
-        let reader = self.open_reader()?;
-        catalog::list_cell_issues(&reader, table_id)
+        self.with_reader(|reader| catalog::list_cell_issues(reader, table_id))
     }
 
     /// Stores a content-addressed blob (`< 64 KiB` inline, `>= 64 KiB` crash-safe external).
@@ -340,10 +337,13 @@ impl Database {
         data: &[u8],
         thumbnail: Option<&[u8]>,
     ) -> Result<BlobMeta, StorageError> {
+        let (hash, tier) = blobs::stage_blob(&self.paths, data)?;
         let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
-        blobs::put_blob(
+        blobs::commit_blob(
             &mut conn,
             &self.paths,
+            hash,
+            tier,
             mime_type,
             original_name,
             data,
@@ -356,8 +356,7 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError::BlobNotFound`] or [`StorageError::BlobCorrupted`].
     pub fn get_blob(&self, hash: BlobHash) -> Result<(BlobMeta, Vec<u8>), StorageError> {
-        let reader = self.open_reader()?;
-        blobs::get_blob(&reader, &self.paths, hash)
+        self.with_reader(|reader| blobs::get_blob(reader, &self.paths, hash))
     }
 
     /// Runs mark-and-sweep garbage collection for unreferenced blobs older than `grace_period_ms`.
@@ -365,8 +364,22 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError`] on SQLite or filesystem failure.
     pub fn gc_blobs(&self, grace_period_ms: i64) -> Result<GcReport, StorageError> {
-        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
-        blobs::gc_blobs(&mut conn, &self.paths, grace_period_ms)
+        let (mut report, candidates, catalog_hashes) = {
+            let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+            blobs::gc_blobs_mark_and_sweep_db(&mut conn, grace_period_ms)?
+        };
+        blobs::gc_blobs_sweep_fs(
+            &self.paths,
+            grace_period_ms,
+            &mut report,
+            &candidates,
+            &catalog_hashes,
+            |hash, path| {
+                let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+                blobs::unlink_external_blob_if_unreferenced(&mut conn, hash, path)
+            },
+        )?;
+        Ok(report)
     }
 
     /// Creates a consistent SQLite backup at `dest_path` using the SQLite Online Backup API.
@@ -374,8 +387,8 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError`] on I/O, invalid target, or SQLite backup failure.
     pub fn create_backup(&self, dest_path: impl AsRef<Path>) -> Result<(), StorageError> {
-        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
-        bundle::create_online_backup(&conn, &self.paths.sqlite, dest_path.as_ref())
+        let dest = dest_path.as_ref();
+        self.with_reader(|reader| bundle::create_online_backup(reader, &self.paths.sqlite, dest))
     }
 
     /// Creates a consistent SQLite backup strictly read-only from `bundle_dir` without mutating
@@ -392,13 +405,18 @@ impl Database {
         bundle::create_online_backup(&conn, &paths.sqlite, dest_path.as_ref())
     }
 
-    /// Runs full verification (`integrity_check`, `foreign_key_check`, catalog parity, blob checksums).
+    /// Runs full verification (`integrity_check`, `foreign_key_check`, catalog parity,
+    /// blob checksums, manifest parity, and FTS5 `'integrity-check'`).
     ///
     /// # Errors
     /// Returns [`StorageError`] if SQLite cannot be queried.
     pub fn verify(&self) -> Result<VerificationReport, StorageError> {
-        let reader = self.open_reader()?;
-        verify::verify_database(&reader, &self.paths)
+        let mut report = self.with_reader(|reader| verify::verify_database(reader, &self.paths))?;
+        {
+            let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+            verify::check_fts5_integrity(&conn, &mut report)?;
+        }
+        Ok(report)
     }
 
     /// Runs full read-only verification on `bundle_dir` without mutating any files or directories.
@@ -428,8 +446,7 @@ impl Database {
     /// # Errors
     /// Returns [`StorageError`] if SQLite cannot be queried.
     pub fn stats(&self) -> Result<DatabaseStats, StorageError> {
-        let reader = self.open_reader()?;
-        verify::collect_stats(&reader)
+        self.with_reader(verify::collect_stats)
     }
 }
 

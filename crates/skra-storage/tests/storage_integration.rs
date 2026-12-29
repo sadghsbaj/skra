@@ -47,12 +47,24 @@ fn bundle_lifecycle_headers_manifest_regeneration_and_cloud_warning() -> TestRes
     ));
     drop(db);
 
-    // Plant an orphan temp file and corrupt manifest.json to verify recovery on open.
-    fs::write(db_dir.join("tmp").join("orphan.tmp"), b"stale")?;
+    // Plant a stale orphan temp file (> 60s old), a fresh in-flight temp file (< 60s old),
+    // and corrupt manifest.json to verify safe recovery on open (F-020).
+    let stale_tmp = db_dir.join("tmp").join("orphan.tmp");
+    fs::write(&stale_tmp, b"stale")?;
+    let stale_file = fs::OpenOptions::new().write(true).open(&stale_tmp)?;
+    stale_file.set_modified(
+        std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(120))
+            .ok_or("time underflow")?,
+    )?;
+    drop(stale_file);
+    let fresh_tmp = db_dir.join("tmp").join("in_flight.tmp");
+    fs::write(&fresh_tmp, b"in-flight")?;
     fs::write(db_dir.join("manifest.json"), b"{corrupt")?;
 
     let opened = Database::open(&db_dir, StoragePolicy::default())?;
-    assert!(!db_dir.join("tmp").join("orphan.tmp").exists());
+    assert!(!stale_tmp.exists());
+    assert!(fresh_tmp.exists());
     assert!(
         opened
             .warnings
@@ -2476,17 +2488,13 @@ fn wave2_redteam_rollup_filter_preview_utf8_and_fts_parity() -> TestResult {
         }),
     })))?;
 
-    // Both `preview_schema_op` AND `apply_schema_op` MUST reject archiving or changing type of `c_active`!
+    // `preview_schema_op` surfaces dependency guard violations (F-029), while `apply_schema_op` strictly blocks!
     let archive_active = SchemaOp::ArchiveColumn {
         table_id: t_child,
         column_id: c_active,
     };
-    assert!(matches!(
-        db.preview_schema_op(&archive_active),
-        Err(StorageError::InvalidState {
-            code: "column_referenced_by_rollup"
-        })
-    ));
+    let archive_preview = db.preview_schema_op(&archive_active)?;
+    assert!(archive_preview.hard_constraint_violations >= 1);
     assert!(matches!(
         db.execute(Command::Schema(Box::new(archive_active))),
         Err(StorageError::InvalidState {
@@ -2499,12 +2507,8 @@ fn wave2_redteam_rollup_filter_preview_utf8_and_fts_parity() -> TestResult {
         new_type: FieldType::Text,
         new_config: TypeConfig::default(),
     };
-    assert!(matches!(
-        db.preview_schema_op(&retype_active),
-        Err(StorageError::InvalidState {
-            code: "column_referenced_by_rollup"
-        })
-    ));
+    let retype_preview = db.preview_schema_op(&retype_active)?;
+    assert!(retype_preview.hard_constraint_violations >= 1);
     assert!(matches!(
         db.execute(Command::Schema(Box::new(retype_active))),
         Err(StorageError::InvalidState {
@@ -2786,12 +2790,22 @@ fn m2b_formulas_dag_cross_table_actions_triggers_and_v2_to_v3_migration() -> Tes
     );
     db.execute(Command::Undo)?;
 
-    // 4. Schema guards block archiving/renaming `netto` while referenced by `subtotal`!
+    // 4. Preview reports affected formulas & guard violation (F-029), while execute strictly blocks!
+    let archive_netto_preview = db.preview_schema_op(&SchemaOp::ArchiveColumn {
+        table_id: t_orders,
+        column_id: c_netto,
+    })?;
+    assert!(archive_netto_preview.hard_constraint_violations >= 1);
+    assert!(
+        archive_netto_preview
+            .affected_formulas
+            .contains(&c_subtotal)
+    );
     assert!(matches!(
-        db.preview_schema_op(&SchemaOp::ArchiveColumn {
+        db.execute(Command::Schema(Box::new(SchemaOp::ArchiveColumn {
             table_id: t_orders,
             column_id: c_netto,
-        }),
+        }))),
         Err(StorageError::InvalidState {
             code: "column_referenced_by_formula"
         })
@@ -3444,5 +3458,596 @@ fn m2b_redteam_storage_regressions() -> TestResult {
     })))?;
 
     assert!(db.verify()?.ok);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit001_f001_symlink_rejection_on_tmp_blobs_and_external_files() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new()?;
+    let decoy = tmp.path().join("decoy");
+    fs::create_dir_all(&decoy)?;
+
+    // 1. Symlinked `tmp/` is rejected on Database::open.
+    let db_tmp_sym = tmp.path().join("db_tmp_sym");
+    let db = Database::create(&db_tmp_sym, &CreateConfig::new("TmpSym"))?;
+    drop(db);
+    fs::remove_dir_all(db_tmp_sym.join("tmp"))?;
+    symlink(&decoy, db_tmp_sym.join("tmp"))?;
+    assert!(matches!(
+        Database::open(&db_tmp_sym, StoragePolicy::default()),
+        Err(StorageError::InvalidState {
+            code: "symlink_not_allowed"
+        })
+    ));
+
+    // 2. Symlinked `blobs/` is rejected on Database::open.
+    let db_blobs_sym = tmp.path().join("db_blobs_sym");
+    let db = Database::create(&db_blobs_sym, &CreateConfig::new("BlobsSym"))?;
+    drop(db);
+    fs::remove_dir_all(db_blobs_sym.join("blobs"))?;
+    symlink(&decoy, db_blobs_sym.join("blobs"))?;
+    assert!(matches!(
+        Database::open(&db_blobs_sym, StoragePolicy::default()),
+        Err(StorageError::InvalidState {
+            code: "symlink_not_allowed"
+        })
+    ));
+
+    // 3. Symlinked external blob file is rejected by `get_blob` and `verify`.
+    let db_ext_sym = tmp.path().join("db_ext_sym");
+    let db = Database::create(&db_ext_sym, &CreateConfig::new("ExtSym"))?;
+    let payload = vec![0x5Au8; INLINE_BLOB_THRESHOLD_BYTES + 128];
+    let meta = db.put_blob("application/octet-stream", Some("f.bin"), &payload, None)?;
+    let shard = meta.hash.shard_prefix();
+    let blob_path = db_ext_sym
+        .join("blobs")
+        .join(&shard)
+        .join(meta.hash.to_hex());
+    let outside_file = tmp.path().join("secret.txt");
+    fs::write(&outside_file, &payload)?;
+    fs::remove_file(&blob_path)?;
+    symlink(&outside_file, &blob_path)?;
+
+    assert!(matches!(
+        db.get_blob(meta.hash),
+        Err(StorageError::InvalidState {
+            code: "symlink_not_allowed"
+        })
+    ));
+    let vrep = db.verify()?;
+    assert!(!vrep.ok);
+    assert!(vrep.issues.iter().any(|i| i.category == "blob"));
+
+    // 4. Symlinked `blobs/<ab>` shard directory is rejected on `put_blob` & `get_blob`.
+    fs::remove_dir_all(db_ext_sym.join("blobs").join(&shard))?;
+    symlink(&decoy, db_ext_sym.join("blobs").join(&shard))?;
+    assert!(matches!(
+        db.get_blob(meta.hash),
+        Err(StorageError::InvalidState {
+            code: "symlink_not_allowed"
+        })
+    ));
+    assert!(matches!(
+        db.put_blob("application/octet-stream", Some("f.bin"), &payload, None),
+        Err(StorageError::InvalidState {
+            code: "symlink_not_allowed"
+        })
+    ));
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn audit001_f017_f018_f021_f029_f032_f033_regressions() -> TestResult {
+    use skra_model::{
+        FormulaConfig, FormulaResultType, RelationDirection, RollupAgg, RollupConfig, ScriptId,
+        ScriptKind, ScriptTrust,
+    };
+
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("audit001_core");
+    let db = Database::create(&db_dir, &CreateConfig::new("Audit001"))?;
+
+    // F-032: `create_backup` rejects `data.sqlite-wal` and `data.sqlite-shm` as well as `data.sqlite`.
+    assert!(matches!(
+        db.create_backup(db_dir.join("data.sqlite-wal")),
+        Err(StorageError::InvalidState {
+            code: "backup_target_is_live_database"
+        })
+    ));
+    assert!(matches!(
+        db.create_backup(db_dir.join("data.sqlite-shm")),
+        Err(StorageError::InvalidState {
+            code: "backup_target_is_live_database"
+        })
+    ));
+
+    // Create table for F-017, F-018, F-021, F-022, F-029.
+    let c_num = ColumnId::new_v7();
+    let c_status = ColumnId::new_v7();
+    let c_def = ColumnId::new_v7();
+    let t_items = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("items")?,
+            display_name: disp("Items")?,
+            description: String::new(),
+            columns: vec![
+                ColumnSpec {
+                    column_id: Some(c_num),
+                    api_name: api("num")?,
+                    display_name: disp("Num")?,
+                    field_type: FieldType::Integer,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_status),
+                    api_name: api("status")?,
+                    display_name: disp("Status")?,
+                    field_type: FieldType::SingleSelect,
+                    type_config: TypeConfig {
+                        select_options: vec![
+                            SelectOption {
+                                id: "open".to_owned(),
+                                label: "Open".to_owned(),
+                                color_token: None,
+                            },
+                            SelectOption {
+                                id: "legacy".to_owned(),
+                                label: "Legacy".to_owned(),
+                                color_token: None,
+                            },
+                        ],
+                        ..TypeConfig::default()
+                    },
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_def),
+                    api_name: api("tag")?,
+                    display_name: disp("Tag")?,
+                    field_type: FieldType::Text,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: Some(CellValue::Text("default_tag".to_owned())),
+                },
+            ],
+        })))?
+        .table_id
+        .ok_or("t_items")?;
+
+    // Add materialized formula `calc` (initially Decimal) + volatile formula `today_col`.
+    let c_calc = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_items,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_calc),
+            api_name: api("calc")?,
+            display_name: disp("Calc")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dec(row.num ?? 0).mul(2)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    let c_vol = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_items,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_vol),
+            api_name: api("today_col")?,
+            display_name: disp("Today Col")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "today()".to_owned(),
+                    result_type: FormulaResultType::Date,
+                    decimal_scale: 0,
+                    volatile: true,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    // F-022: Inserting explicit `Null` into a column with non-null default emits `CellSet(Null)` in OpLog.
+    let mut row_vals = BTreeMap::new();
+    row_vals.insert(c_num, CellValue::Integer(10));
+    row_vals.insert(c_status, CellValue::SingleSelect("legacy".to_owned()));
+    row_vals.insert(c_def, CellValue::Null);
+    let r_del = db
+        .execute(Command::InsertRecord {
+            table_id: t_items,
+            record_id: None,
+            values: row_vals,
+        })?
+        .record_id
+        .ok_or("r_del")?;
+
+    let null_op_logged: bool = db.with_reader(|conn| {
+        Ok(conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM _skra_oplog
+                WHERE op_kind = 'cell_set' AND target_record = ?1 AND target_column = ?2
+             )",
+            rusqlite::params![r_del.as_bytes().as_slice(), c_def.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert!(null_op_logged);
+
+    // Soft-delete `r_del` (holds Decimal formula value `20.00` AND SelectOption `"legacy"`).
+    db.execute(Command::SoftDeleteRecord {
+        table_id: t_items,
+        record_id: r_del,
+    })?;
+
+    // F-017: Change formula `calc` result_type from Decimal -> Text while `r_del` is soft-deleted!
+    db.execute(Command::Schema(Box::new(SchemaOp::UpdateColumnConfig {
+        table_id: t_items,
+        column_id: c_calc,
+        new_config: TypeConfig {
+            formula: Some(FormulaConfig {
+                source: "'v:' + String(row.num ?? 0)".to_owned(),
+                result_type: FormulaResultType::Text,
+                decimal_scale: 0,
+                volatile: false,
+                dependencies: vec![],
+            }),
+            ..TypeConfig::default()
+        },
+    })))?;
+    let trashed = db.get_record(t_items, r_del, true)?.ok_or("trashed")?;
+    assert_eq!(trashed.values[&c_calc], CellValue::Null);
+
+    // F-018: Remove SelectOption `"legacy"` while ONLY soft-deleted `r_del` references it!
+    db.execute(Command::Schema(Box::new(SchemaOp::UpdateColumnConfig {
+        table_id: t_items,
+        column_id: c_status,
+        new_config: TypeConfig {
+            select_options: vec![SelectOption {
+                id: "open".to_owned(),
+                label: "Open".to_owned(),
+                color_token: None,
+            }],
+            ..TypeConfig::default()
+        },
+    })))?;
+
+    // Restore `r_del`: MUST succeed cleanly! `calc` recomputes as Text `"v:10"` AND `"legacy"` is quarantined!
+    db.execute(Command::RestoreRecord {
+        table_id: t_items,
+        record_id: r_del,
+    })?;
+    let restored = db.get_record(t_items, r_del, false)?.ok_or("restored")?;
+    assert_eq!(restored.values[&c_calc], CellValue::Text("v:10".to_owned()));
+    assert_eq!(restored.values[&c_status], CellValue::Null);
+    assert!(
+        db.list_cell_issues(Some(t_items))?
+            .iter()
+            .any(|i| i.record_id == r_del
+                && i.column_id == c_status
+                && i.issue_kind == IssueKind::TypeConversion)
+    );
+
+    // F-021a: `RestoreColumn` on a Formula column preserves `FormulaError` and reports `soft_warnings > 0`!
+    let c_err_f = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_items,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_err_f),
+            api_name: api("boom")?,
+            display_name: disp("Boom")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dec(row.num).div(0)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveColumn {
+        table_id: t_items,
+        column_id: c_err_f,
+    })))?;
+    let restore_out = db.execute(Command::Schema(Box::new(SchemaOp::RestoreColumn {
+        table_id: t_items,
+        column_id: c_err_f,
+    })))?;
+    assert!(restore_out.soft_warnings >= 1);
+    assert!(
+        db.list_cell_issues(Some(t_items))?
+            .iter()
+            .any(|i| i.record_id == r_del
+                && i.column_id == c_err_f
+                && i.issue_kind == IssueKind::FormulaError)
+    );
+
+    // F-029a: `preview_schema_op` on `RenameColumnApi` reports `affected_formulas` AND `affected_scripts`!
+    let sid = ScriptId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(sid),
+        table_id: Some(t_items),
+        api_name: api("on_item")?,
+        display_name: disp("On Item")?,
+        kind: ScriptKind::Action,
+        trigger_event: None,
+        source: "return null;".to_owned(),
+        trust_state: ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+    let rename_preview = db.preview_schema_op(&SchemaOp::RenameColumnApi {
+        table_id: t_items,
+        column_id: c_num,
+        new_api_name: api("amount")?,
+    })?;
+    assert!(rename_preview.hard_constraint_violations >= 1);
+    assert!(rename_preview.affected_formulas.contains(&c_calc));
+    assert!(rename_preview.affected_scripts.contains(&sid));
+
+    // F-029b: Materialized formula allowed in Rollup target; volatile formula still rejected!
+    db.execute(Command::Schema(Box::new(SchemaOp::UpdateColumnConfig {
+        table_id: t_items,
+        column_id: c_calc,
+        new_config: TypeConfig {
+            formula: Some(FormulaConfig {
+                source: "dec(row.num ?? 0).mul(2)".to_owned(),
+                result_type: FormulaResultType::Decimal,
+                decimal_scale: 2,
+                volatile: false,
+                dependencies: vec![],
+            }),
+            ..TypeConfig::default()
+        },
+    })))?;
+
+    let t_groups = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("groups")?,
+            display_name: disp("Groups")?,
+            description: String::new(),
+            columns: vec![],
+        })))?
+        .table_id
+        .ok_or("t_groups")?;
+    let rel_id = RelationId::new_v7();
+    let rel_col = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: Some(rel_id),
+        source_column_id: Some(rel_col),
+        source_table_id: t_items,
+        target_table_id: t_groups,
+        api_name: api("group_ref")?,
+        display_name: disp("Group")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::SetNull,
+        reverse_api_name: Some(api("items")?),
+        reverse_display_name: Some(disp("Items")?),
+    })))?;
+
+    let c_rollup_ok = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_groups,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_rollup_ok),
+            api_name: api("sum_calc")?,
+            display_name: disp("Sum Calc")?,
+            field_type: FieldType::Rollup,
+            type_config: TypeConfig {
+                rollup: Some(RollupConfig {
+                    relation_id: rel_id,
+                    direction: RelationDirection::Reverse,
+                    agg: RollupAgg::Sum,
+                    target_column_id: Some(c_calc),
+                    filter: None,
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    assert!(matches!(
+        db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+            table_id: t_groups,
+            column: Box::new(ColumnSpec {
+                column_id: None,
+                api_name: api("max_vol")?,
+                display_name: disp("Max Vol")?,
+                field_type: FieldType::Rollup,
+                type_config: TypeConfig {
+                    rollup: Some(RollupConfig {
+                        relation_id: rel_id,
+                        direction: RelationDirection::Reverse,
+                        agg: RollupAgg::Max,
+                        target_column_id: Some(c_vol),
+                        filter: None,
+                    }),
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }),
+        }))),
+        Err(StorageError::InvalidState {
+            code: "invalid_rollup_target_type"
+        })
+    ));
+
+    // F-021b: `ArchiveColumn` on a relation-backing column fences `_skra_undo_log`!
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveColumn {
+        table_id: t_groups,
+        column_id: c_rollup_ok,
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveColumn {
+        table_id: t_items,
+        column_id: rel_col,
+    })))?;
+    assert!(matches!(
+        db.execute(Command::Undo),
+        Err(StorageError::EmptyHistory { direction: "undo" })
+    ));
+
+    // F-033: `Database::verify()` validates `manifest.json` parity too!
+    let orig_manifest = fs::read(db_dir.join("manifest.json"))?;
+    fs::write(db_dir.join("manifest.json"), b"{corrupt")?;
+    let bad_manifest_rep = db.verify()?;
+    assert!(!bad_manifest_rep.ok);
+    assert!(
+        bad_manifest_rep
+            .issues
+            .iter()
+            .any(|i| i.category == "manifest")
+    );
+    fs::write(db_dir.join("manifest.json"), orig_manifest)?;
+
+    assert!(db.verify()?.ok);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn loop2_f008_full_table_soft_delete_with_materialized_formula_clears_fts() -> TestResult {
+    use skra_model::{
+        FormulaConfig, FormulaResultType, HlcTimestamp, NodeId, OpId, SyncOp, SyncOpKind,
+    };
+
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("f008_fts_formula");
+    let db = Database::create(&db_dir, &CreateConfig::new("F008FtsFormula"))?;
+
+    let c_name = ColumnId::new_v7();
+    let tid = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("items")?,
+            display_name: disp("Items")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_name),
+                api_name: api("name")?,
+                display_name: disp("Name")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("tid")?;
+
+    let c_tag = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_tag),
+            api_name: api("tag")?,
+            display_name: disp("Tag")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "row.name + '!'".to_owned(),
+                    result_type: FormulaResultType::Text,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    let rid = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: BTreeMap::from([(c_name, CellValue::Text("alpha".to_owned()))]),
+        })?
+        .record_id
+        .ok_or("rid")?;
+    assert!(db.verify()?.ok);
+
+    // Apply a remote batch that simultaneously changes schema AND soft-deletes the last active
+    // row in the table: `refresh_formulas_and_fts_after_sync` takes the full-table backfill path
+    // where `backfill_table_formulas` sees `active_ids.is_empty()` and MUST still rebuild FTS5!
+    let peer = NodeId::new("peer-f008").ok_or("node")?;
+    let future_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )
+    .unwrap_or(0)
+    .saturating_add(5_000);
+    let remote_ops = vec![
+        SyncOp {
+            op_id: OpId::new_v7(),
+            hlc: HlcTimestamp {
+                physical_ms: future_ms,
+                counter: 0,
+                node_id: peer.clone(),
+            },
+            kind: SyncOpKind::SchemaOp,
+            target_table: Some(tid),
+            target_record: None,
+            target_column: None,
+            payload_json: serde_json::to_string(&SchemaOp::RenameTableDisplay {
+                table_id: tid,
+                new_display_name: disp("Items Renamed")?,
+            })?,
+        },
+        SyncOp {
+            op_id: OpId::new_v7(),
+            hlc: HlcTimestamp {
+                physical_ms: future_ms,
+                counter: 1,
+                node_id: peer,
+            },
+            kind: SyncOpKind::RecordTombstone,
+            target_table: Some(tid),
+            target_record: Some(rid),
+            target_column: None,
+            payload_json: format!(r#"{{"deleted_at":{future_ms}}}"#),
+        },
+    ];
+    db.apply_remote_ops(&remote_ops)?;
+
+    assert!(db.get_record(tid, rid, false)?.is_none());
+    let rep = db.verify()?;
+    assert!(
+        rep.ok,
+        "FTS5 drifted after full-table soft-delete with materialized formula: {:?}",
+        rep.issues
+    );
     Ok(())
 }

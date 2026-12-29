@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use rusqlite::Connection;
 use skra_model::{
-    ColumnDef, ColumnId, ColumnRef, FieldType, FilterExpr, Predicate, RelationDef,
-    RelationDirection, RelationId, RollupAgg, RollupConfig, TableId, TypeConfig,
+    ColumnDef, ColumnId, ColumnRef, FieldType, FilterExpr, FormulaResultType, Predicate,
+    RelationDef, RelationDirection, RelationId, RollupAgg, RollupConfig, TableId, TypeConfig,
 };
 
 use super::load_column;
@@ -13,6 +13,38 @@ use crate::catalog;
 use crate::error::StorageError;
 
 const MAX_ROLLUP_FILTER_DEPTH: usize = 16;
+
+/// Maps a [`FormulaResultType`] to its physical SQLite [`FieldType`] equivalent.
+pub(super) const fn formula_result_field_type(rt: FormulaResultType) -> FieldType {
+    match rt {
+        FormulaResultType::Text => FieldType::Text,
+        FormulaResultType::Integer => FieldType::Integer,
+        FormulaResultType::Decimal => FieldType::Decimal,
+        FormulaResultType::Float => FieldType::Float,
+        FormulaResultType::Boolean => FieldType::Boolean,
+        FormulaResultType::Date => FieldType::Date,
+        FormulaResultType::DateTime => FieldType::DateTime,
+        FormulaResultType::Duration => FieldType::Duration,
+        FormulaResultType::Json => FieldType::Json,
+    }
+}
+
+/// Resolves the effective SQLite [`FieldType`] for a column usable in a rollup target or filter,
+/// permitting materialized (`!volatile`) formulas while rejecting volatile formulas and rollups.
+pub(super) fn effective_sql_field_type(col: &ColumnDef) -> Option<FieldType> {
+    match col.field_type {
+        FieldType::Rollup | FieldType::RelationManyToMany => None,
+        FieldType::Formula => {
+            let fcfg = col.type_config.formula.as_ref()?;
+            if fcfg.volatile {
+                return None;
+            }
+            Some(formula_result_field_type(fcfg.result_type))
+        }
+        other if other.has_physical_column() => Some(other),
+        _ => None,
+    }
+}
 
 struct RollupFilterDeps {
     tables: HashSet<TableId>,
@@ -79,16 +111,14 @@ pub(super) fn validate_rollup_type_config(
                 code: "column_is_archived",
             });
         }
-        if !tc.field_type.has_physical_column()
-            || matches!(tc.field_type, FieldType::Rollup | FieldType::Formula)
-        {
+        let Some(eff_type) = effective_sql_field_type(&tc) else {
             return Err(StorageError::InvalidState {
                 code: "invalid_rollup_target_type",
             });
-        }
+        };
         if matches!(rc.agg, RollupAgg::Sum | RollupAgg::Avg)
             && !matches!(
-                tc.field_type,
+                eff_type,
                 FieldType::Integer | FieldType::Decimal | FieldType::Float | FieldType::Duration
             )
         {
@@ -96,8 +126,7 @@ pub(super) fn validate_rollup_type_config(
                 code: "invalid_rollup_numeric_target",
             });
         }
-        if matches!(rc.agg, RollupAgg::Min | RollupAgg::Max)
-            && tc.field_type == FieldType::Relation1ToN
+        if matches!(rc.agg, RollupAgg::Min | RollupAgg::Max) && eff_type == FieldType::Relation1ToN
         {
             return Err(StorageError::InvalidState {
                 code: "invalid_rollup_target_type",
@@ -141,8 +170,7 @@ fn validate_rollup_filter_pred(
 ) -> Result<(), StorageError> {
     let check_col = |cid: ColumnId| -> Result<ColumnDef, StorageError> {
         let c = load_column(conn, table_id, cid)?;
-        if c.archived_at.is_some() || matches!(c.field_type, FieldType::Rollup | FieldType::Formula)
-        {
+        if c.archived_at.is_some() || effective_sql_field_type(&c).is_none() {
             return Err(StorageError::InvalidState {
                 code: "invalid_rollup_filter",
             });

@@ -46,11 +46,11 @@ Skra benötigt ein lokales Speicher- und Datenmodell, das gleichzeitig:
 - `_skra_meta` — DB-UUID, Format-Version, `schema_version`, globale DB-Einstellungen
 - `_skra_tables` — `table_id` (UUIDv7), `physical_name` (`t_<short_id>`), `api_name` (stabiler Skript-/`.d.ts`-Bezeichner), `display_name`, `description`, `sort_order`, `archived_at`
 - `_skra_columns` — `column_id` (UUIDv7), `table_id`, `physical_name` (`c_<short_id>`), `api_name` (stabiler Skript-/`.d.ts`-Bezeichner), `display_name`, `field_type`, `type_config_json`, `constraints_json`, `sort_order`, `archived_at`
-- `_skra_relations` — `relation_id` (UUIDv7), `source_table_id`, `source_column_id`, `target_table_id`, `cardinality` (`one_to_many` | `many_to_many`), `join_table_name`, `on_delete` (`restrict` | `set_null` | `cascade`), `reverse_display_name`
+- `_skra_relations` — `relation_id` (UUIDv7), `source_table_id`, `source_column_id`, `target_table_id`, `kind` (`reference_1_to_n` | `composition_1_to_n` | `many_to_many`), `join_table_name`, `on_delete` (`restrict` | `set_null` | `cascade`), `reverse_api_name`, `reverse_display_name`
 - `_skra_views` / `_skra_dashboards` / `_skra_scripts` — Deklarative Ansichten, Dashboards, Formulare, Skripte/Trigger
 - `_skra_blobs` — Inhaltsadressierter Attachment-Katalog (`blake3_hash BLOB PRIMARY KEY`, `mime_type`, `size_bytes`, `storage_tier` (`inline` | `external`), `inline_data BLOB NULL`, `thumbnail_blob BLOB NULL`, `created_at`) — kleine Dateien/Thumbnails `< 64 KB` liegen direkt inline, größere Dateien unveränderlich in `blobs/<2-char>/<blake3>` (ermöglicht späteres Lazy-Sync auf Smartphones)
 - `_skra_oplog` & `_skra_conflicts` — Zellenbasiertes HLC-Operation-Log und konservierte unterlegene Konfliktwerte
-- `_skra_cell_issues` — Validierungs- und Typwechsel-Quarantäne pro Zelle (`table_id`, `record_id`, `column_id`, `raw_value`, `reason`, `severity`)
+- `_skra_cell_issues` — Validierungs- und Typwechsel-Quarantäne pro Zelle (`issue_id`, `table_id`, `record_id`, `column_id`, `raw_value_json`, `issue_kind`, `severity`, `details_json`, `created_at`)
 - `_skra_migrations` — Chronologisches Protokoll aller Engine- und Nutzer-Schema-Migrationen
 
 #### Schicht B — Physische Nutzertabellen + automatische SQLite-Views
@@ -82,7 +82,7 @@ Alle Feldtypen mappen auf eindeutige SQLite-Speicherrepräsentationen:
 | `MultiSelect` | `TEXT` (kanonisches JSON-Array aus Option-IDs) | Stabile Option-IDs |
 | `Relation (1:N)` | `BLOB` (FK auf `_id` der Zieltabelle) + Index | Echte SQLite `FOREIGN KEY`-Integrität |
 | `Relation (N:M)` | Dedizierte Join-Tabelle `r_<short_id>` | Zwei indexierte `FOREIGN KEY`s + `_deleted_at` für Sync |
-| `Formula` | Virtuell oder materialisierte Cache-Spalte | Abhängigkeitsgraph (DAG) in `skra-query`; materialisiert für schnelles Sortieren/Filtern |
+| `Formula` | Virtuell oder materialisierte Cache-Spalte | Abhängigkeitsgraph (DAG) in `skra-script`; materialisiert für schnelles Sortieren/Filtern |
 | `Rollup` / `Lookup` | Virtuell oder materialisiert über Relation | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` |
 | `Attachment` | `TEXT` (JSON-Array aus `blake3_hash`-Referenzen) | Zeigt auf `_skra_blobs` |
 | `Json` | `TEXT` (validiertes JSON) | Escape-Hatch für halbstrukturierte Daten |
@@ -102,12 +102,13 @@ Alle Feldtypen mappen auf eindeutige SQLite-Speicherrepräsentationen:
 
 #### Ebene 1 — Engine- & Katalog-Migrationen (Skra-Upgrades)
 - Gesteuert über `PRAGMA user_version` und `_skra_meta`.
-- Vor jeder Engine-Migration: automatisches Backup über die SQLite Online-Backup-API (`<name>.skra.bak-v<n>`), `PRAGMA integrity_check`, atomare Forward-Migration, erneuter `PRAGMA integrity_check`.
+- Vor jeder Engine-Migration: automatisches Backup über die SQLite Online-Backup-API (`backups/pre-engine-v<old>-<ts>.sqlite`), `PRAGMA integrity_check`, atomare Forward-Migration, erneuter `PRAGMA integrity_check`.
 
 #### Ebene 2 — Nutzer-Schema-Migrationen (`SchemaOp`-Commands)
 - Jede Schema-Änderung läuft als typisierter `SchemaOp`-Command über die Command-Schicht (protokolliert in `_skra_migrations` und `_skra_oplog` → Undo- und Sync-fähig).
-- **Dry-Run vor Ausführung:** Riskante Operationen (Typwechsel, neue `Unique`/`Required`-Constraints, Löschen von Relationen/Spalten) können per `SAVEPOINT` + `ROLLBACK` simuliert werden und liefern einen strukturierten **Impact-Report** (konvertierbare Zeilen, Konfliktzeilen, betroffene Formeln/Views/Dashboards) — für UI-Bestätigungen und KI-Agenten.
+- **Dry-Run vor Ausführung (`preview_schema_op`):** Riskante Operationen (Typwechsel, neue `Unique`/`Required`-Constraints, Löschen/Umbenennen von Relationen/Spalten) werden über einen rein analytischen Read-Only-Durchlauf (ohne Datenbank-Mutation) simuliert und liefern einen strukturierten **Impact-Report** (konvertierbare Zeilen, Konfliktzeilen, betroffene Formeln/Skripte/Relationen) — für UI-Bestätigungen und KI-Agenten.
 - **Atomarer SQLite-Table-Rebuild:** Für Änderungen, die SQLites `ALTER TABLE` nicht nativ erlaubt, führt `skra-storage` das offizielle SQLite-12-Schritte-Rebuild-Verfahren innerhalb von `BEGIN IMMEDIATE` aus, inklusive `PRAGMA foreign_key_check` vor `COMMIT` und Neu-Erstellung aller Indizes und lesbaren SQLite-`VIEW`s.
+- **Undo-Log-Fencing:** Nach Table-Rebuilds, irreversiblen `Purge`-Operationen sowie Remote-Sync-Merges wird `_skra_undo_log` explizit gefenced/geleert, sodass lokale Undos niemals inkonsistente Vorzustände über inkompatible Schema- oder CRDT-Grenzen zurückspielen.
 - **Soft-Delete vor `PURGE`:** Gelöschte Tabellen und Spalten werden zunächst nur archiviert (`archived_at`), sodass sofortiges Undo möglich ist. Physisches Entfernen + `VACUUM` erfolgt erst auf explizite Aktion oder nach Aufbewahrungsfrist.
 
 ---

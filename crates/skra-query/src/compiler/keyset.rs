@@ -267,10 +267,10 @@ fn encode_rollup_cursor_cell(
             }),
         },
         RollupAgg::Sum | RollupAgg::Avg => {
-            let tc = vr.target_col.ok_or(QueryError::InvalidCursor {
+            let target_ft = vr.target_field_type.ok_or(QueryError::InvalidCursor {
                 reason: "missing_rollup_target",
             })?;
-            match (tc.field_type, val) {
+            match (target_ft, val) {
                 (FieldType::Float, CellValue::Float(f)) if f.is_finite() => Ok(SqlValue::Real(*f)),
                 (
                     FieldType::Integer | FieldType::Duration,
@@ -282,7 +282,7 @@ fn encode_rollup_cursor_cell(
                     Ok(SqlValue::Blob(encode_order_preserving_i128(d.mantissa())))
                 }
                 (FieldType::Decimal, CellValue::Decimal(d)) => {
-                    let rescaled = d.rescale_exact(tc.type_config.decimal_scale).map_err(|_| {
+                    let rescaled = d.rescale_exact(vr.target_decimal_scale).map_err(|_| {
                         QueryError::InvalidCursor {
                             reason: "invalid_rollup_decimal_cursor",
                         }
@@ -300,10 +300,13 @@ fn encode_rollup_cursor_cell(
             let tc = vr.target_col.ok_or(QueryError::InvalidCursor {
                 reason: "missing_rollup_target",
             })?;
-            encode_cell_value(val, tc.field_type, &tc.type_config).map_err(|_| {
-                QueryError::InvalidCursor {
-                    reason: "invalid_rollup_scalar_cursor",
-                }
+            let target_ft = vr.target_field_type.ok_or(QueryError::InvalidCursor {
+                reason: "missing_rollup_target",
+            })?;
+            let mut cfg = tc.type_config.clone();
+            cfg.decimal_scale = vr.target_decimal_scale;
+            encode_cell_value(val, target_ft, &cfg).map_err(|_| QueryError::InvalidCursor {
+                reason: "invalid_rollup_scalar_cursor",
             })
         }
         RollupAgg::LookupList => Err(QueryError::InvalidCursor {

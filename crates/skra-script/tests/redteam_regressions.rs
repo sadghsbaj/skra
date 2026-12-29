@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use skra_model::{
     ApiName, CatalogSnapshot, CellValue, ColumnConstraints, ColumnDef, ColumnId, Decimal,
@@ -12,8 +13,9 @@ use skra_model::{
     ScriptId, ScriptKind, ScriptTrust, TableDef, TableId, TypeConfig,
 };
 use skra_script::{
-    FormulaDag, FormulaError, FormulaRowInput, QuickJsRuntime, ScriptDbHost, ScriptError,
-    ScriptLimits, ScriptRuntime, analyze_formula, generate_typescript_defs, run_action_script,
+    FormulaDag, FormulaError, FormulaRowInput, QuickJsRuntime, ScriptCancelToken, ScriptDbHost,
+    ScriptError, ScriptExecutionBudget, ScriptLimits, ScriptRuntime, analyze_formula,
+    generate_typescript_defs, run_action_script, run_action_script_with_budget,
 };
 
 fn test_ctx() -> Result<QueryContext, Box<dyn std::error::Error>> {
@@ -788,5 +790,716 @@ fn redteam_action_runner_stops_on_fatal_error_and_rejects_disabled_scripts()
     ));
     assert_eq!(host.inserts.load(Ordering::SeqCst), 1);
     assert!(host.rows.is_empty());
+    Ok(())
+}
+
+#[test]
+fn redteam_blocks_regex_desync_breakout_and_default_param_bypasses()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rt = QuickJsRuntime::new();
+    let ctx = test_ctx()?;
+    let tid = TableId::new_v7();
+    let catalog = CatalogSnapshot {
+        schema_version: SchemaVersion(1),
+        tables: vec![make_table(tid, "orders")?],
+        columns: vec![make_col(
+            tid,
+            ColumnId::new_v7(),
+            "netto",
+            FieldType::Decimal,
+            TypeConfig::default(),
+        )?],
+        relations: vec![],
+        scripts: vec![],
+    };
+
+    // F-011: `if (1) /"/` parses as regex without quote desync; breakouts fail with zero exec!
+    assert_eq!(
+        rt.eval_formula(
+            "(() => { if (1) /\"/; return 1; })()",
+            &FormulaRowInput::default(),
+            FormulaResultType::Integer,
+            0,
+            &ctx,
+            ScriptLimits::formula_default(),
+            None,
+        )?,
+        CellValue::Integer(1)
+    );
+    for payload in [
+        "(() => { if (1) /\"/; return 1; })()); while(true){} (\"",
+        "(() => { if (1) /\"/; })()); let leak = 0; return () => ++leak; (\"",
+        "(() => { if (0) 1; else /\"/; })()); while(true){} (\"",
+        "(() => { do /\"/; while (0); })()); while(true){} (\"",
+        "(() => { if (1) {} /\"/; })()); while(true){} (\"",
+    ] {
+        assert!(rt.validate_formula_syntax(payload).is_err(), "{payload}");
+        assert!(
+            analyze_formula(&catalog, tid, payload, FormulaResultType::Text, 0).is_err(),
+            "{payload}"
+        );
+    }
+    for div_bypass in [
+        "(() => { let r; ({ a: 1 } / (r = Object.keys(row).length, 1) / 1); return r; })()",
+        "(() => { let r; const f = function() {} / (r = Object.keys(row).length, 1) / 1; return r; })()",
+    ] {
+        assert!(matches!(
+            analyze_formula(&catalog, tid, div_bypass, FormulaResultType::Integer, 0),
+            Err(FormulaError::DynamicAccessNotAllowed { .. })
+        ));
+    }
+
+    // F-012: Default parameter & destructuring initializers must be scanned soundly!
+    for vol_expr in [
+        "((x = today()) => x)()",
+        "(function(x = Math.random()) { return x; })()",
+        "(() => { const { netto = today() } = row; return netto; })()",
+        "(() => { const { netto = Math.random() } = row; return netto; })()",
+    ] {
+        let an = analyze_formula(&catalog, tid, vol_expr, FormulaResultType::Text, 0)?;
+        assert!(an.config.volatile, "expected volatile for `{vol_expr}`");
+    }
+    for dyn_expr in [
+        "((x = row[k]) => x)()",
+        "(function(x = row[k]) { return x; })()",
+        "(() => { const { netto = row[k] } = row; return netto; })()",
+    ] {
+        assert!(matches!(
+            analyze_formula(&catalog, tid, dyn_expr, FormulaResultType::Text, 0),
+            Err(FormulaError::DynamicAccessNotAllowed { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn redteam_round2_asi_regex_class_lookback_and_numeric_destructuring()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tid = TableId::new_v7();
+    let catalog = CatalogSnapshot {
+        schema_version: SchemaVersion(1),
+        tables: vec![make_table(tid, "orders")?],
+        columns: vec![make_col(
+            tid,
+            ColumnId::new_v7(),
+            "netto",
+            FieldType::Decimal,
+            TypeConfig::default(),
+        )?],
+        relations: vec![],
+        scripts: vec![],
+    };
+
+    // F-011: ASI keywords (`debugger`, `break`, `continue`) and newline-separated function
+    // declarations prevent `/regex/` desync; `class` declarations/expressions are rejected!
+    for desync_vol in [
+        "(() => { debugger\n/\"/; const v = today(); //\"\nreturn v; })()",
+        "(() => { while (0) { break\n/\"/; const v = today(); //\"\nreturn v; } })()",
+        "(() => { while (0) { continue\n/\"/; const v = today(); //\"\nreturn v; } })()",
+        "(() => { let x = 1\nfunction f() {} /\"/; const v = today(); //\"\nreturn v; })()",
+    ] {
+        let an = analyze_formula(&catalog, tid, desync_vol, FormulaResultType::Text, 0)?;
+        assert!(an.config.volatile, "expected volatile for `{desync_vol}`");
+    }
+    for desync_dyn in [
+        "(() => { debugger\n/\"/; const v = Object.keys(row).length; //\"\nreturn v; })()",
+        "(() => { let x = 1\nfunction f() {} /\"/; const v = Object.keys(row).length; //\"\nreturn v; })()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, desync_dyn, FormulaResultType::Integer, 0),
+                Err(FormulaError::DynamicAccessNotAllowed { .. })
+            ),
+            "expected DynamicAccessNotAllowed for `{desync_dyn}`"
+        );
+    }
+    for class_rejected in [
+        "(() => { let x = 1\nclass A {} /\"/; const v = today(); //\"\nreturn v; })()",
+        "(() => { class A extends (0 ? Object : Object ? Object : Object) {} /\"/; const v = today(); //\"\nreturn v; })()",
+        "(() => { let r; const C = class A extends (0 ? Object : Object ? Object : Object) {} / (r = Object.keys(row).length, 1) / 1; return r; })()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, class_rejected, FormulaResultType::Text, 0),
+                Err(FormulaError::SyntaxError(_))
+            ),
+            "expected SyntaxError rejecting class in `{class_rejected}`"
+        );
+    }
+
+    // F-012: Numeric property keys in `const { 0: x = ... } = row` are never dropped!
+    for dyn_expr in [
+        "(() => { const { 0: x = Object.keys(row).join(\",\") } = row; return x; })()",
+        "(() => { const { 0: x = arguments.length } = row; return x; })()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, dyn_expr, FormulaResultType::Text, 0),
+                Err(FormulaError::DynamicAccessNotAllowed { .. })
+            ),
+            "expected DynamicAccessNotAllowed for `{dyn_expr}`"
+        );
+    }
+    for numeric_key_vol in [
+        "(() => { const { 0: x = today() } = row; return x; })()",
+        "(() => { const { 0: x = Math.random() } = row; return x; })()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, numeric_key_vol, FormulaResultType::Text, 0),
+                Err(FormulaError::UnknownReference { .. })
+            ),
+            "expected UnknownReference for `{numeric_key_vol}`"
+        );
+    }
+    let nested_num = analyze_formula(
+        &catalog,
+        tid,
+        "(() => { const { netto: { 0: x = today() } = {} } = row; return x; })()",
+        FormulaResultType::Text,
+        0,
+    )?;
+    assert!(nested_num.config.volatile);
+    Ok(())
+}
+
+#[test]
+fn redteam_freezes_iterator_protos_and_caps_batch_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rt = QuickJsRuntime::new();
+    let ctx = test_ctx()?;
+    let limits = ScriptLimits::formula_default();
+
+    // F-031a: Hidden iterator & generator prototypes cannot leak state across batch rows.
+    let iter_src = r#"(() => {
+        const protos = [];
+        try { protos.push(Object.getPrototypeOf("".matchAll(/a/g))); } catch (_) {}
+        try { protos.push(Object.getPrototypeOf([].values().map(x => x))); } catch (_) {}
+        try { protos.push(Object.getPrototypeOf(Iterator.from({ next() { return { done: true }; } }))); } catch (_) {}
+        try { protos.push(Object.getPrototypeOf((function*(){}).prototype)); } catch (_) {}
+        for (const p of protos) { try { p.leaked = row.s; } catch (_) {} }
+        return protos.length > 0 && protos.every(p => p.leaked === undefined) ? "clean" : "leaked";
+    })()"#;
+    let rows = [
+        FormulaRowInput {
+            fields: vec![("s".to_owned(), CellValue::Text("r0".to_owned()))],
+            relations: vec![],
+        },
+        FormulaRowInput {
+            fields: vec![("s".to_owned(), CellValue::Text("r1".to_owned()))],
+            relations: vec![],
+        },
+    ];
+    let iter_out = rt.eval_formula_batch(
+        iter_src,
+        &rows,
+        FormulaResultType::Text,
+        0,
+        &ctx,
+        limits,
+        None,
+    )?;
+    assert_eq!(iter_out[0], Ok(CellValue::Text("clean".to_owned())));
+    assert_eq!(iter_out[1], Ok(CellValue::Text("clean".to_owned())));
+    // Synchronous formulas also reject `async function*` up front before QuickJS execution.
+    assert!(
+        rt.eval_formula_batch(
+            "(async function*(){})()",
+            &rows,
+            FormulaResultType::Text,
+            0,
+            &ctx,
+            limits,
+            None,
+        )
+        .is_err()
+    );
+
+    // F-031b: `eval_formula_batch_with_deadline` enforces cumulative batch deadline.
+    let spin_rows = vec![FormulaRowInput::default(); 6];
+    let dl_out = rt.eval_formula_batch_with_deadline(
+        "(() => { let s = 0; for (let i = 0; i < 2000000; i++) s += i; return s; })()",
+        &spin_rows,
+        FormulaResultType::Integer,
+        0,
+        &ctx,
+        ScriptLimits {
+            timeout_ms: 500,
+            ..limits
+        },
+        None,
+        Some(Instant::now() + Duration::from_millis(30)),
+    )?;
+    assert_eq!(dl_out.len(), spin_rows.len());
+    assert!(
+        dl_out
+            .iter()
+            .any(|r| matches!(r, Err(ScriptError::Timeout { .. })))
+    );
+    let expired = rt.eval_formula_batch_with_deadline(
+        "1 + 1",
+        &spin_rows[..2],
+        FormulaResultType::Integer,
+        0,
+        &ctx,
+        limits,
+        None,
+        Instant::now().checked_sub(Duration::from_millis(1)),
+    )?;
+    assert!(
+        expired
+            .iter()
+            .all(|r| matches!(r, Err(ScriptError::Timeout { .. })))
+    );
+    Ok(())
+}
+
+#[test]
+fn redteam_self_ref_table_multiple_rel_formulas_no_false_cycle()
+-> Result<(), Box<dyn std::error::Error>> {
+    // F-027: Self-referencing table with 2 `rel.children` formulas must NOT report CycleDetected!
+    let (t_node, c_parent, rel_tree) =
+        (TableId::new_v7(), ColumnId::new_v7(), RelationId::new_v7());
+    let mut catalog = CatalogSnapshot {
+        schema_version: SchemaVersion(1),
+        tables: vec![make_table(t_node, "nodes")?],
+        columns: vec![make_col(
+            t_node,
+            c_parent,
+            "parent",
+            FieldType::Relation1ToN,
+            TypeConfig {
+                target_table_id: Some(t_node),
+                relation_id: Some(rel_tree),
+                ..TypeConfig::default()
+            },
+        )?],
+        relations: vec![RelationDef {
+            id: rel_tree,
+            source_table_id: t_node,
+            source_column_id: c_parent,
+            target_table_id: t_node,
+            kind: RelationKind::Reference1ToN,
+            join_table_name: None,
+            on_delete: OnDeletePolicy::SetNull,
+            reverse_api_name: Some(ApiName::new("children")?),
+            reverse_display_name: Some(DisplayName::new("Children")?),
+            created_at: 0,
+            archived_at: None,
+        }],
+        scripts: vec![],
+    };
+    let f1 = analyze_formula(
+        &catalog,
+        t_node,
+        "rel.children.length",
+        FormulaResultType::Integer,
+        0,
+    )?;
+    let f2 = analyze_formula(
+        &catalog,
+        t_node,
+        "rel.children.length > 0",
+        FormulaResultType::Boolean,
+        0,
+    )?;
+    catalog.columns.push(make_col(
+        t_node,
+        ColumnId::new_v7(),
+        "c1",
+        FieldType::Formula,
+        TypeConfig {
+            formula: Some(f1.config),
+            ..TypeConfig::default()
+        },
+    )?);
+    catalog.columns.push(make_col(
+        t_node,
+        ColumnId::new_v7(),
+        "c2",
+        FieldType::Formula,
+        TypeConfig {
+            formula: Some(f2.config),
+            ..TypeConfig::default()
+        },
+    )?);
+    assert_eq!(
+        FormulaDag::from_catalog(&catalog)?
+            .all_materialized_formulas_topo(t_node)
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+struct LeafHost;
+impl ScriptDbHost for LeafHost {
+    fn get_record(
+        &mut self,
+        _t: &str,
+        _id: RecordId,
+    ) -> Result<Option<serde_json::Value>, ScriptError> {
+        Ok(None)
+    }
+    fn insert_record(
+        &mut self,
+        _t: &str,
+        _v: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<RecordId, ScriptError> {
+        Ok(RecordId::new_v7())
+    }
+    fn update_record(
+        &mut self,
+        _t: &str,
+        _id: RecordId,
+        _p: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+    fn soft_delete_record(&mut self, _t: &str, _id: RecordId) -> Result<(), ScriptError> {
+        Ok(())
+    }
+}
+
+struct NestedHost {
+    budget: ScriptExecutionBudget,
+    child: ScriptDef,
+    qctx: QueryContext,
+}
+impl ScriptDbHost for NestedHost {
+    fn get_record(
+        &mut self,
+        _t: &str,
+        _id: RecordId,
+    ) -> Result<Option<serde_json::Value>, ScriptError> {
+        Ok(None)
+    }
+    fn insert_record(
+        &mut self,
+        _t: &str,
+        _v: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<RecordId, ScriptError> {
+        self.budget.try_enter_trigger()?;
+        let _ = run_action_script_with_budget(
+            &self.child,
+            &serde_json::Value::Null,
+            &self.qctx,
+            ScriptLimits::action_default(),
+            &self.budget,
+            &mut LeafHost,
+        )?;
+        Ok(RecordId::new_v7())
+    }
+    fn update_record(
+        &mut self,
+        _t: &str,
+        _id: RecordId,
+        _p: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), ScriptError> {
+        Ok(())
+    }
+    fn soft_delete_record(&mut self, _t: &str, _id: RecordId) -> Result<(), ScriptError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn redteam_execution_budget_caps_cumulative_ops_triggers_and_cancel()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ctx = test_ctx()?;
+    let make_script = |name: &str, src: &str| -> Result<ScriptDef, Box<dyn std::error::Error>> {
+        Ok(ScriptDef {
+            id: ScriptId::new_v7(),
+            table_id: None,
+            api_name: ApiName::new(name)?,
+            display_name: DisplayName::new(name)?,
+            kind: ScriptKind::Action,
+            trigger_event: None,
+            source: src.to_owned(),
+            trust_state: ScriptTrust::Trusted,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            archived_at: None,
+        })
+    };
+    let parent = make_script(
+        "parent_act",
+        "for (let i = 0; i < 4; i++) db.insert('items', { i });",
+    )?;
+    let child = make_script(
+        "child_trig",
+        "db.insert('audit', { ok: 1 }); db.insert('audit', { ok: 2 });",
+    )?;
+    let act_lim = ScriptLimits::action_default();
+
+    let op_budget = ScriptExecutionBudget::new(act_lim, 5, 10, None);
+    let mut op_host = NestedHost {
+        budget: op_budget.clone(),
+        child: child.clone(),
+        qctx: ctx,
+    };
+    assert!(matches!(
+        run_action_script_with_budget(
+            &parent,
+            &serde_json::Value::Null,
+            &ctx,
+            act_lim,
+            &op_budget,
+            &mut op_host
+        ),
+        Err(ScriptError::OperationLimitExceeded { max_ops: 5 })
+    ));
+
+    let trig_budget = ScriptExecutionBudget::new(act_lim, 50, 2, None);
+    let mut trig_host = NestedHost {
+        budget: trig_budget.clone(),
+        child,
+        qctx: ctx,
+    };
+    assert!(matches!(
+        run_action_script_with_budget(
+            &parent,
+            &serde_json::Value::Null,
+            &ctx,
+            act_lim,
+            &trig_budget,
+            &mut trig_host
+        ),
+        Err(ScriptError::TriggerReentrancyExceeded { max_depth: 2 })
+    ));
+
+    let token = ScriptCancelToken::new();
+    token.cancel();
+    let cancel_budget = ScriptExecutionBudget::new(act_lim, 50, 10, Some(token));
+    assert!(matches!(
+        run_action_script_with_budget(
+            &parent,
+            &serde_json::Value::Null,
+            &ctx,
+            act_lim,
+            &cancel_budget,
+            &mut LeafHost
+        ),
+        Err(ScriptError::Cancelled)
+    ));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn redteam_round3_f011_labeled_break_ternary_colon_and_nested_extends_heritage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tid = TableId::new_v7();
+    let catalog = CatalogSnapshot {
+        schema_version: SchemaVersion(1),
+        tables: vec![make_table(tid, "orders")?],
+        columns: vec![make_col(
+            tid,
+            ColumnId::new_v7(),
+            "netto",
+            FieldType::Decimal,
+            TypeConfig::default(),
+        )?],
+        relations: vec![],
+        scripts: vec![],
+    };
+
+    // 1. Labeled `break lbl\n/"/` & `continue lbl\n/"/`
+    for labeled_vol in [
+        "(() => { lbl: { break lbl\n/\"/; const v = today(); //\"\nreturn v; } return 0; })()",
+        "(() => { lbl: while (0) { continue lbl\n/\"/; const v = today(); //\"\nreturn v; } return 0; })()",
+    ] {
+        let an = analyze_formula(&catalog, tid, labeled_vol, FormulaResultType::Text, 0)?;
+        assert!(an.config.volatile, "expected volatile for `{labeled_vol}`");
+    }
+
+    // 2. Dynamic access hiding behind labeled break/continue or ternary `:`
+    for dyn_payload in [
+        "(() => { lbl: { break lbl\n/\"/; const v = Object.keys(row).length; //\"\nreturn v; } return 0; })()",
+        "(() => { let r; 0 ? 0 : function() {} / (r = Object.keys(row).length, 1) / 1; return r; })()",
+        "(() => { let r; 0 ? 1 ? 2 : 3 : function() {} / (r = Object.keys(row).length, 1) / 1; return r; })()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, dyn_payload, FormulaResultType::Integer, 0),
+                Err(FormulaError::DynamicAccessNotAllowed { .. })
+            ),
+            "expected DynamicAccessNotAllowed for `{dyn_payload}`"
+        );
+    }
+
+    // 3. Switch `case` / `default:` and labels still recognize statement blocks properly.
+    let switch_vol = "(() => { switch (0) { case 0 ? 1 : 0: function f() {} /\"/; const v = today(); //\"\nreturn v; } return 0; })()";
+    assert!(
+        analyze_formula(&catalog, tid, switch_vol, FormulaResultType::Text, 0)?
+            .config
+            .volatile
+    );
+
+    // 4. Contextual `of` & `await` outside `for (...)` / `async` and valid `for..of` loops!
+    let valid_of = analyze_formula(
+        &catalog,
+        tid,
+        "(() => { const of = 10; return of / 2; })()",
+        FormulaResultType::Integer,
+        0,
+    )?;
+    assert!(!valid_of.config.volatile);
+    let valid_await = analyze_formula(
+        &catalog,
+        tid,
+        "(() => { const await = 10; return await / 2; })()",
+        FormulaResultType::Integer,
+        0,
+    )?;
+    assert!(!valid_await.config.volatile);
+
+    for loop4_vol in [
+        "(() => { const of = 1; let t; of / (t = today(), 1) / 1; return t; })()",
+        "(() => { const await = 1; let t; await / (t = today(), 1) / 1; return t; })()",
+        "(() => { const of = 1; of\nfunction f() {} /\"/; const v = today(); //\"\nreturn v; })()",
+        "(() => { const await = 1; await\nfunction f() {} /\"/; const v = today(); //\"\nreturn v; })()",
+        "(() => { for (const x of /\"/) { const v = today(); //\"\nreturn v; } return 0; })()",
+        "(() => { for (let of of /\"/) { const v = today(); //\"\nreturn v; } return 0; })()",
+        "(() => { for (const [a = 1] of /\"/) { const v = today(); //\"\nreturn v; } return 0; })()",
+        "(() => { for (const await of /\"/) { const v = today(); //\"\nreturn v; } return 0; })()",
+        "(() => { for (const async of /\"/) { const v = today(); //\"\nreturn v; } return 0; })()",
+    ] {
+        let an = analyze_formula(&catalog, tid, loop4_vol, FormulaResultType::Text, 0)?;
+        assert!(an.config.volatile, "expected volatile for `{loop4_vol}`");
+    }
+
+    for loop4_dyn in [
+        "(() => { const of = 1; let r; of / (r = Object.keys(row).length, 1) / 1; return r; })()",
+        "(() => { const await = 1; let r; await / (r = Object.keys(row).length, 1) / 1; return r; })()",
+        "(() => { const of = 1; let r; for (; of / (r = Object.keys(row).length, 1) / 1; ) break; return r; })()",
+        "(() => { let await; if (0) for (await of /\"/) {} return Object.keys(row).length; //\")\n})()",
+        "(() => { if (0) for (const await of /\"/) {} return Object.keys(row).length; //\")\n})()",
+        "(() => { if (0) for (const async of /\"/) {} return Object.keys(row).length; //\")\n})()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, loop4_dyn, FormulaResultType::Integer, 0),
+                Err(FormulaError::DynamicAccessNotAllowed { .. })
+            ),
+            "expected DynamicAccessNotAllowed for `{loop4_dyn}`"
+        );
+    }
+
+    // 5. Valid C-style `for` with `of`, `{ class: 1 }.class`, and `async` variable expressions succeed!
+    for valid_sync in [
+        "(() => { const of = 10; let s = 0; for (let i = 0; i < of / 2; i++) s += i; return s; })()",
+        "(() => { const async = 10; return async / 2; })()",
+        "(() => { const async = 2; const m = () => 3; return { a: async * m() }.a; })()",
+        "(() => { const async = [() => 42]; return { a: async[0]() }.a; })()",
+        "(() => { const async = [() => 42]; return { f: () => async[0]() }.f(); })()",
+        "(() => { const async = [() => \"k\"]; return { [async[0]()]: 1 }.k; })()",
+        "({ class: 42 }).class",
+        "({ get class() { return 42; } }).class",
+        "({ *class() { yield 42; } }).class().next().value",
+    ] {
+        let an = analyze_formula(&catalog, tid, valid_sync, FormulaResultType::Integer, 0)?;
+        assert!(
+            !an.config.volatile,
+            "unexpected volatile for `{valid_sync}`"
+        );
+    }
+
+    // 6. All `async` functions/arrows/methods AND all `class` declarations/expressions are rejected!
+    for rejected in [
+        "(async () => { await /\"/; const v = today(); //\"\nreturn v; })",
+        "(async () => `${1}${await /\"/}${Object.keys(row).length}\"}`)",
+        "(async x => await /\"/)",
+        "(async function f() { await /\"/; })",
+        "(() => { const o = { async m() { await /\"/; } }; return 0; })()",
+        "(() => { const o = { async \"m\"() { await /\"/; } }; return 0; })()",
+        "(() => { const o = { async .5() { await /\"/; } }; return 0; })()",
+        "(() => { const o = { async 1e+5() { await /\"/; } }; return 0; })()",
+        "(() => { const o = { async 1e-5() { await /\"/; } }; return 0; })()",
+        "(() => { for await (const x of []) {} })()",
+        "(() => { class A {} return 0; })()",
+        "(() => { const C = class {}; return 0; })()",
+        "(() => { class A { static { if (1) /\"/; } } return 0; })()",
+        "(() => { class A { class\nextends() { if (1) /\"/; return Object.keys(row).length; //\"\n} } return new A().extends(); })()",
+        "(() => { class A { x = {}\nnew\nasync m() { await /\"/; const v = Object.keys(row).length; //\"\nreturn v; } } return 1; })()",
+        "(() => { for (class of { static async m() { await /\"/; } }; false; ) {} return 0; })()",
+        "(() => { let r; for (; class {} / (r = Object.keys(row).length, 1) / 1; ) break; return r; })()",
+        "({ a: 1 * class { static async m() { await /\"/; const v = Object.keys(row).length; //\"\n} } })",
+        "(() => { let r; ({ a: 1 * class { static { if (1) /\"/; r = Object.keys(row).length; //\"\n} } }); return r; })()",
+        "({ a: 2 ** class {} })",
+        "hoisted(({ a: 1 * class { static async m() { await /\"/; } } }))); function hoisted() { return Object.keys(row).length; } (0 // \"} } }))",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, rejected, FormulaResultType::Text, 0),
+                Err(FormulaError::SyntaxError(_))
+            ),
+            "expected SyntaxError rejecting `{rejected}`"
+        );
+    }
+
+    // 7. Annex B HTML comments (`<!--`, line-start `-->`), `for (; expr; )` division,
+    //    parenthesized `for ((x) of /"/)`, and object method named `class`!
+    for loop5_dyn in [
+        "1 <!-- \"\n+ Object.keys(row).length //\"",
+        "1\n--> \"\n+ Object.keys(row).length //\"",
+        "(() => { let r; for (; function() {} / (r = Object.keys(row).length, 1) / 1; ) break; return r; })()",
+        "(() => { let r; for (; { a: 1 } / (r = Object.keys(row).length, 1) / 1; ) break; return r; })()",
+        "(() => { let x; if (0) for ((x) of /\"/) {} return Object.keys(row).length; //\")\n})()",
+        "({ class() { if (1) /\"/; return Object.keys(row).length; //\"\n} }).class()",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, loop5_dyn, FormulaResultType::Integer, 0),
+                Err(FormulaError::DynamicAccessNotAllowed { .. })
+            ),
+            "expected DynamicAccessNotAllowed for `{loop5_dyn}`"
+        );
+    }
+    assert!(
+        analyze_formula(
+            &catalog,
+            tid,
+            "({ class() { if (1) /\"/; return today(); //\"\n} }).class()",
+            FormulaResultType::Text,
+            0
+        )?
+        .config
+        .volatile
+    );
+
+    // 8. Round-6..9: U+FEFF BOM whitespace, U+200C ZWNJ identifiers, BigInt `0n.e+...`, wrapper breakouts!
+    for loop6_dyn in [
+        "1\n\u{FEFF}--> \"\n+ Object.keys(row).length //\"",
+        "(() => { const a\u{200C} = 1; let r; a\u{200C} / (r = Object.keys(row).length, 1) / 1; return r; })()",
+        "(() => { const k = \"netto\"; return (0n.e+row[k]).slice(9); })()",
+        "0n.e+arguments[0].netto",
+    ] {
+        assert!(
+            matches!(
+                analyze_formula(&catalog, tid, loop6_dyn, FormulaResultType::Text, 0),
+                Err(FormulaError::DynamicAccessNotAllowed { .. })
+            ),
+            "expected DynamicAccessNotAllowed for `{loop6_dyn}`"
+        );
+    }
+    assert!(
+        analyze_formula(&catalog, tid, "0n.e+today()", FormulaResultType::Text, 0)?
+            .config
+            .volatile
+    );
+    for breakout_err in [
+        "hoisted() <!-- \"\n); function hoisted() { return Object.keys(row).length; } ({ a: \"//\" }",
+        "1\u{FEFF} / 1); while(true){} (1 / 1",
+        "(0n.e+async function(){ await /\"/; })); while(true){} (0 //\"})",
+        "hoisted() + ({ class() { if (1) /\"/; } })); function hoisted() { return Object.keys(row).length; } (\"} })\" // \"",
+        "hoisted() || (() => { if (0) for (const async of /\"/) {} })()); function hoisted() { return Object.keys(row).length; } (\") })()\" // \"",
+    ] {
+        assert!(
+            analyze_formula(&catalog, tid, breakout_err, FormulaResultType::Text, 0).is_err(),
+            "expected Err rejecting `{breakout_err}`"
+        );
+    }
     Ok(())
 }

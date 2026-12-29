@@ -6,6 +6,17 @@ use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(unix)]
+struct RestoreDirMode<'a>(&'a std::path::Path);
+
+#[cfg(unix)]
+impl Drop for RestoreDirMode<'_> {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
 #[test]
 fn cli_init_inspect_verify_and_backup_roundtrip() -> TestResult {
     let bin = env!("CARGO_BIN_EXE_skra");
@@ -341,10 +352,15 @@ fn cli_sync_keygen_status_conflicts_and_folder() -> TestResult {
         .output()?;
     assert!(init.status.success());
 
-    // Put a sentinel file in tmp_trash to verify read-only sync commands do not mutate bundle.
-    let sentinel = db_dir.join("tmp_trash").join("sentinel.tmp");
-    std::fs::create_dir_all(db_dir.join("tmp_trash"))?;
+    // Put a sentinel file in `tmp/` (which read-write Database::open sweeps) and verify
+    // read-only sync commands neither sweep `tmp/` nor create WAL sidecar files even on a
+    // read-only bundle directory.
+    let sentinel = db_dir.join("tmp").join("sentinel.tmp");
     std::fs::write(&sentinel, b"keep-me")?;
+    assert!(
+        !db_dir.join("data.sqlite-wal").exists(),
+        "data.sqlite-wal should be absent before read-only sync commands"
+    );
 
     let keygen = Command::new(bin).args(["sync", "keygen"]).output()?;
     assert!(keygen.status.success());
@@ -352,25 +368,50 @@ fn cli_sync_keygen_status_conflicts_and_folder() -> TestResult {
     let key_file = tmp.path().join("sync.key");
     std::fs::write(&key_file, &key_b64)?;
 
-    let sync_status = Command::new(bin)
-        .args(["sync", "status", &db_dir.to_string_lossy(), "--json"])
-        .output()?;
-    assert!(sync_status.status.success());
-    let status_json: serde_json::Value = serde_json::from_slice(&sync_status.stdout)?;
-    assert_eq!(status_json["open_conflicts"], 0);
-    assert!(
-        sentinel.exists(),
-        "skra sync status must stay strictly read-only"
-    );
+    {
+        #[cfg(unix)]
+        let _ro_guard = {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&db_dir, std::fs::Permissions::from_mode(0o555))?;
+            RestoreDirMode(&db_dir)
+        };
 
-    let sync_conflicts = Command::new(bin)
-        .args(["sync", "conflicts", &db_dir.to_string_lossy(), "--json"])
-        .output()?;
-    assert!(sync_conflicts.status.success());
-    assert!(
-        sentinel.exists(),
-        "skra sync conflicts must stay strictly read-only"
-    );
+        let sync_status = Command::new(bin)
+            .args(["sync", "status", &db_dir.to_string_lossy(), "--json"])
+            .output()?;
+        assert!(
+            sync_status.status.success(),
+            "sync status failed: {}",
+            String::from_utf8_lossy(&sync_status.stderr)
+        );
+        let status_json: serde_json::Value = serde_json::from_slice(&sync_status.stdout)?;
+        assert_eq!(status_json["open_conflicts"], 0);
+        assert!(
+            sentinel.exists(),
+            "skra sync status must stay strictly read-only"
+        );
+        assert!(
+            !db_dir.join("data.sqlite-wal").exists(),
+            "skra sync status must not create data.sqlite-wal"
+        );
+
+        let sync_conflicts = Command::new(bin)
+            .args(["sync", "conflicts", &db_dir.to_string_lossy(), "--json"])
+            .output()?;
+        assert!(
+            sync_conflicts.status.success(),
+            "sync conflicts failed: {}",
+            String::from_utf8_lossy(&sync_conflicts.stderr)
+        );
+        assert!(
+            sentinel.exists(),
+            "skra sync conflicts must stay strictly read-only"
+        );
+        assert!(
+            !db_dir.join("data.sqlite-wal").exists(),
+            "skra sync conflicts must not create data.sqlite-wal"
+        );
+    }
 
     // Add a table via storage so there is at least 1 op to push.
     {
@@ -406,6 +447,206 @@ fn cli_sync_keygen_status_conflicts_and_folder() -> TestResult {
     );
     let sync_json: serde_json::Value = serde_json::from_slice(&sync_run.stdout)?;
     assert!(sync_json["batches_pushed"].as_u64().unwrap_or(0) >= 1);
+
+    Ok(())
+}
+
+#[test]
+fn cli_sync_keygen_out_enforces_exclusive_create_and_unix_mode_0600() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let key_file = tmp.path().join("generated.key");
+
+    let first = Command::new(bin)
+        .args(["sync", "keygen", "--out", &key_file.to_string_lossy()])
+        .output()?;
+    assert!(
+        first.status.success(),
+        "sync keygen --out failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let original_bytes = std::fs::read(&key_file)?;
+    let (parsed_key, insecure) = skra_sync::SyncKey::read_from_file(&key_file)?;
+    assert_eq!(parsed_key.to_base64().len(), 43);
+    assert!(!insecure);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&key_file)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "generated key file must have mode 0600");
+        assert!(
+            String::from_utf8_lossy(&first.stdout).contains("(mode 0600)"),
+            "Unix keygen output should report mode 0600"
+        );
+    }
+
+    // Re-running with the same --out path must fail via O_EXCL and preserve original key.
+    let second = Command::new(bin)
+        .args(["sync", "keygen", "--out", &key_file.to_string_lossy()])
+        .output()?;
+    assert!(
+        !second.status.success(),
+        "sync keygen --out must fail if target file already exists"
+    );
+    assert_eq!(
+        std::fs::read(&key_file)?,
+        original_bytes,
+        "existing key file must not be overwritten"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cli_sync_folder_rejects_overlapping_sync_dir_and_key_inside_sync_dir() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let db_dir = tmp.path().join("live_db");
+    let key_file = tmp.path().join("outside.key");
+
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy(), "--name", "OverlapGuard"])
+        .output()?;
+    assert!(init.status.success());
+
+    let keygen = Command::new(bin)
+        .args(["sync", "keygen", "--out", &key_file.to_string_lossy()])
+        .output()?;
+    assert!(keygen.status.success());
+
+    // 1. Non-existent --sync-dir nested inside live DB must be rejected WITHOUT creating dirs!
+    let nested_sync_dir = db_dir.join("nested_sync").join("store");
+    let nested_res = Command::new(bin)
+        .args([
+            "sync",
+            "folder",
+            &db_dir.to_string_lossy(),
+            "--sync-dir",
+            &nested_sync_dir.to_string_lossy(),
+            "--key-file",
+            &key_file.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !nested_res.status.success(),
+        "nested --sync-dir inside live DB must be rejected"
+    );
+    assert!(
+        !db_dir.join("nested_sync").exists(),
+        "rejected --sync-dir must not create directories inside live DB"
+    );
+
+    // 2. --sync-dir equal to live DB or an ancestor of live DB must also be rejected.
+    let parent_res = Command::new(bin)
+        .args([
+            "sync",
+            "folder",
+            &db_dir.to_string_lossy(),
+            "--sync-dir",
+            &tmp.path().to_string_lossy(),
+            "--key-file",
+            &key_file.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !parent_res.status.success(),
+        "ancestor --sync-dir containing live DB must be rejected"
+    );
+
+    // 3. --key-file stored inside --sync-dir must be rejected.
+    let separate_sync = tmp.path().join("sync_store");
+    std::fs::create_dir_all(&separate_sync)?;
+    let key_inside_sync = separate_sync.join("leaked.key");
+    let keygen_inside = Command::new(bin)
+        .args([
+            "sync",
+            "keygen",
+            "--out",
+            &key_inside_sync.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(keygen_inside.status.success());
+
+    let leaked_key_res = Command::new(bin)
+        .args([
+            "sync",
+            "folder",
+            &db_dir.to_string_lossy(),
+            "--sync-dir",
+            &separate_sync.to_string_lossy(),
+            "--key-file",
+            &key_inside_sync.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !leaked_key_res.status.success(),
+        "--key-file inside --sync-dir must be rejected"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn cli_schema_types_out_rejects_bundle_files_and_symlinks() -> TestResult {
+    let tmp = TempDir::new()?;
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let db_dir = tmp.path().join("schema_guard_db");
+
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy(), "--name", "SchemaGuard"])
+        .output()?;
+    assert!(init.status.success());
+
+    let orig_manifest = std::fs::read(db_dir.join("manifest.json"))?;
+    let orig_sqlite = std::fs::read(db_dir.join("data.sqlite"))?;
+
+    for protected in [
+        "data.sqlite",
+        "data.sqlite-wal",
+        "data.sqlite-shm",
+        "manifest.json",
+    ] {
+        let target = db_dir.join(protected);
+        let res = Command::new(bin)
+            .args([
+                "schema",
+                "types",
+                &db_dir.to_string_lossy(),
+                "--out",
+                &target.to_string_lossy(),
+            ])
+            .output()?;
+        assert!(
+            !res.status.success(),
+            "schema types --out must refuse protected file `{protected}`"
+        );
+    }
+    assert_eq!(std::fs::read(db_dir.join("manifest.json"))?, orig_manifest);
+    assert_eq!(std::fs::read(db_dir.join("data.sqlite"))?, orig_sqlite);
+
+    #[cfg(unix)]
+    {
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched")?;
+        let link = tmp.path().join("out_link.d.ts");
+        std::os::unix::fs::symlink(&victim, &link)?;
+
+        let link_res = Command::new(bin)
+            .args([
+                "schema",
+                "types",
+                &db_dir.to_string_lossy(),
+                "--out",
+                &link.to_string_lossy(),
+            ])
+            .output()?;
+        assert!(
+            !link_res.status.success(),
+            "schema types --out must refuse symlink destinations"
+        );
+        assert_eq!(std::fs::read(&victim)?, b"untouched");
+    }
 
     Ok(())
 }

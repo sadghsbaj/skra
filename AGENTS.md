@@ -21,8 +21,8 @@ Guidelines for agents and contributors working in this repository.
 crates/
   skra-model/     Innermost domain types (no UI, FFI, or DB driver deps)
   skra-storage/   SQLite engine, migrations, integrity checks, export
-  skra-query/     Keyset-paginated queries, filters, sorting, formula DAG
-  skra-script/    Sandboxed JavaScript runtime trait and engine bindings
+  skra-query/     Keyset-paginated queries, filters, sorting, rollups, aggregates
+  skra-script/    Sandboxed JS runtime, formula DAG & static analyzer, .d.ts codegen
   skra-sync/      Operation log, HLC ordering, cell-level CRDT merging
   skra-ffi/       Coarse-grained UniFFI facade for Android
   skra-cli/       CLI entrypoint

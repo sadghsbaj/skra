@@ -211,25 +211,8 @@ pub(super) fn validate_and_encode_row(
             }
         }
         if let CellValue::Attachments(hashes) = val {
-            let has_sync_blobs: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_sync_blobs')",
-                [],
-                |r| r.get(0),
-            )?;
             for hash in hashes {
-                let mut exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM _skra_blobs WHERE blake3_hash = ?1)",
-                    params![hash.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )?;
-                if !exists && has_sync_blobs {
-                    exists = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM _skra_sync_blobs WHERE blake3_hash = ?1 AND remote_present = 1)",
-                        params![hash.as_bytes().as_slice()],
-                        |r| r.get(0),
-                    )?;
-                }
-                if !exists {
+                if !crate::blobs::blob_exists_local_or_remote(tx, *hash)? {
                     hard_errors.push(ValidationIssue {
                         table_id: table.id,
                         record_id: Some(record_id),

@@ -74,6 +74,7 @@ pub(super) fn apply_rebuild_schema_op(
     op: &SchemaOp,
     mut preview: SchemaImpactReport,
     backup_path: Option<&std::path::Path>,
+    undo_flag_update: Option<(i64, i64)>,
     record_sync: bool,
 ) -> Result<CommandOutcome, StorageError> {
     let ts = now_ms();
@@ -225,8 +226,17 @@ pub(super) fn apply_rebuild_schema_op(
 
     rebuild_readable_views(&tx)?;
 
-    // Fence Undo/Redo across rebuild/irreversible operations so prior typed actions never wedge.
-    tx.execute("DELETE FROM _skra_undo_log", [])?;
+    if let Some((tx_seq, new_undone_flag)) = undo_flag_update {
+        // When replaying a reversible UpdateColumnConfig during Undo/Redo (e.g. Select option
+        // quarantine/recovery on soft-deleted rows), preserve history and toggle `undone`.
+        tx.execute(
+            "UPDATE _skra_undo_log SET undone = ?1 WHERE tx_seq = ?2",
+            params![new_undone_flag, tx_seq],
+        )?;
+    } else {
+        // Fence Undo/Redo across forward rebuild/irreversible operations so prior typed actions never wedge.
+        tx.execute("DELETE FROM _skra_undo_log", [])?;
+    }
 
     // Mandatory SQLite Step 10: verify zero foreign-key violations before COMMIT.
     let violations = count_fk_violations(&tx)?;

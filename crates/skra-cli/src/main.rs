@@ -2,7 +2,7 @@
 
 mod sync_cmd;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -342,7 +342,7 @@ fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
 
     let locale = match locale_override {
         Some(l) => l,
-        None => read_manifest(std::path::Path::new(dir))
+        None => read_manifest(Path::new(dir))
             .ok()
             .and_then(|m| parse_locale(&m.default_locale).ok())
             .unwrap_or(Locale::En),
@@ -676,6 +676,9 @@ fn cmd_schema_types(args: &[String]) -> Result<ExitCode, String> {
                     return Ok(ExitCode::SUCCESS);
                 }
                 "--out" => {
+                    if out_path.is_some() {
+                        return Err("duplicate flag: --out".to_owned());
+                    }
                     let val = args.get(i + 1).ok_or("--out requires a file path")?;
                     out_path = Some(PathBuf::from(val));
                     i += 2;
@@ -693,18 +696,111 @@ fn cmd_schema_types(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let dir_str = dir.ok_or("usage: skra schema types <dir> [--out <file>]")?;
-    let (conn, _ver) =
-        skra_storage::codec::open_readonly_validated(&dir_str).map_err(|e| e.to_string())?;
-    let catalog = skra_storage::codec::load_catalog(&conn).map_err(|e| e.to_string())?;
+    let engine = QueryEngine::open_readonly(&dir_str).map_err(|e| e.to_string())?;
+    let catalog = engine.catalog_snapshot().map_err(|e| e.to_string())?;
     let dts = generate_typescript_defs(&catalog);
 
     if let Some(path) = out_path {
-        std::fs::write(&path, dts)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        validate_schema_types_out_path(Path::new(&dir_str), &path)?;
+        write_file_atomic_no_symlink(&path, dts.as_bytes())?;
     } else {
         print!("{dts}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn validate_schema_types_out_path(bundle_dir: &Path, out_path: &Path) -> Result<(), String> {
+    const PROTECTED_FILES: [&str; 4] = [
+        "data.sqlite",
+        "data.sqlite-wal",
+        "data.sqlite-shm",
+        "manifest.json",
+    ];
+    let canon_dir = sync_cmd::resolve_canonical_path(bundle_dir)?;
+    let canon_out = sync_cmd::resolve_canonical_path(out_path)?;
+    for protected in PROTECTED_FILES {
+        if canon_out == canon_dir.join(protected) {
+            return Err(format!(
+                "refusing to overwrite protected database bundle file {}",
+                out_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_file_atomic_no_symlink(path: &Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file {}",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("failed inspecting {}: {e}", path.display()));
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let nonce = skra_model::RecordId::new_v7();
+    let tmp_path = parent.join(format!(".skra-schema-types-{nonce}.tmp"));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
+        file.write_all(contents)
+            .map_err(|e| format!("failed writing temp file {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed syncing temp file {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "destination {} became a symlink or non-regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed inspecting {}: {e}", path.display()));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {e}", path.display()));
+    }
+    if let Ok(dir_f) = std::fs::File::open(parent) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
 }
 
 fn print_usage() {

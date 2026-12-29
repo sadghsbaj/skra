@@ -123,6 +123,19 @@ pub enum SyncError {
     /// One of the mandatory ADR-0003 sync safety shields paused the operation.
     #[error("sync paused by safety shield: {0:?}")]
     ShieldTriggered(SyncShieldAlert),
+    /// Checkpoint lags behind already-synced remote peer watermarks on a non-empty database.
+    #[error(
+        "stale checkpoint behind local watermark for peer `{peer_node_id}` \
+         (local={local_watermark}, checkpoint={checkpoint_watermark})"
+    )]
+    StaleCheckpoint {
+        /// Remote peer node ID whose local watermark exceeds the checkpoint.
+        peer_node_id: String,
+        /// Local replica's watermark (`last_batch_seq` or `last_lan_op_seq`).
+        local_watermark: u64,
+        /// Checkpoint's watermark for that peer.
+        checkpoint_watermark: u64,
+    },
     /// Hybrid Post-Quantum LAN-P2P handshake or framing protocol failure.
     #[error("LAN sync protocol error: {0}")]
     LanProtocol(String),

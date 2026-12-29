@@ -1,9 +1,9 @@
 //! Conflict preservation (`_skra_conflicts`), symmetric Update-vs.-Delete detection,
 //! fixed-point transitive soft-delete FK reconciliation, and atomic 1-click conflict resolution.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use skra_model::{
     CellValue, ColumnId, ConflictId, ConflictKind, HlcTimestamp, NodeId, OnDeletePolicy, OpId,
     RecordId, RelationKind, TableId,
@@ -11,7 +11,8 @@ use skra_model::{
 
 use super::RemoteApplyOutcome;
 use super::schema_v4::{
-    load_cell_hlc, load_record_hlc, upsert_cell_hlc, upsert_link_hlc, upsert_record_hlc,
+    load_cell_hlc, load_link_hlc, load_record_hlc, upsert_cell_hlc, upsert_link_hlc,
+    upsert_record_hlc,
 };
 use crate::catalog::{self, now_ms};
 use crate::convert::decode_sql_value;
@@ -77,7 +78,7 @@ pub(super) fn insert_conflict(
 
 /// Detects concurrent `UpdateVsDelete` conflicts symmetrically when a remote `RecordTombstone`
 /// arrives on a record whose cells were edited concurrently by another node (either `cell_hlc >
-/// del_op.hlc` OR the cell edit is a local unpushed op that `del_op`'s node could not have seen).
+/// del_op.hlc` OR the cell edit is a local op that `del_op.hlc.node_id` has not yet observed).
 pub(super) fn record_update_vs_delete_if_concurrent_cells(
     tx: &Connection,
     table_id: TableId,
@@ -86,12 +87,24 @@ pub(super) fn record_update_vs_delete_if_concurrent_cells(
     ts: i64,
     outcome: &mut RemoteApplyOutcome,
 ) -> Result<(), StorageError> {
+    let peer_observed_local_op_seq: i64 = tx
+        .query_row(
+            "SELECT last_sent_lan_op_seq
+             FROM _skra_sync_peers
+             WHERE node_id = ?1",
+            params![del_op.hlc.node_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+
     let mut stmt = tx.prepare(
         "SELECT c.column_id, c.hlc_phys_ms, c.hlc_counter, c.hlc_node_id, c.op_id,
-                EXISTS(
-                    SELECT 1 FROM _skra_oplog o
+                (
+                    SELECT o.op_seq FROM _skra_oplog o
                     WHERE o.op_id = c.op_id AND o.synced_batch IS NULL
-                ) AS is_local_unpushed
+                    LIMIT 1
+                ) AS unpushed_local_op_seq
          FROM _skra_cell_hlc c
          WHERE c.table_id = ?1 AND c.record_id = ?2 AND c.hlc_node_id != ?3",
     )?;
@@ -107,14 +120,16 @@ pub(super) fn record_update_vs_delete_if_concurrent_cells(
         let cnt: i64 = r.get(2)?;
         let node_s: String = r.get(3)?;
         let op_b: Vec<u8> = r.get(4)?;
-        let is_local_unpushed: bool = r.get(5)?;
+        let unpushed_local_op_seq: Option<i64> = r.get(5)?;
         if let Some(node_id) = NodeId::new(node_s) {
             let cell_hlc = HlcTimestamp {
                 physical_ms: u64::try_from(phys).unwrap_or(0),
                 counter: u32::try_from(cnt).unwrap_or(0),
                 node_id,
             };
-            if cell_hlc > del_op.hlc || is_local_unpushed {
+            let unobserved_local = unpushed_local_op_seq
+                .is_some_and(|cell_op_seq| cell_op_seq > peer_observed_local_op_seq);
+            if cell_hlc > del_op.hlc || unobserved_local {
                 cell_entries.push((
                     ColumnId::from_slice(&col_b)?,
                     cell_hlc,
@@ -160,14 +175,15 @@ pub(super) fn record_update_vs_delete_if_concurrent_cells(
 /// Fixed-point transitive reconciliation ensuring NO active child row points at a soft-deleted
 /// parent after a concurrent multi-device merge.
 ///
-/// Updates `touched_tables` with every mutated child table (preserving FTS5 and formula parity),
-/// updates `_skra_record_hlc` / `_skra_cell_hlc` / `_skra_link_hlc` deterministically from the
-/// parent tombstone's HLC, unlinks M:N links of cascaded children, and logs deduplicated
-/// `UpdateVsDelete` conflicts using real parent/child `OpId`s.
+/// Updates `touched_tables` and `touched_records` with every mutated child row (preserving FTS5
+/// and formula parity), advances `_skra_record_hlc` / `_skra_cell_hlc` / `_skra_link_hlc`
+/// monotonically (`max(existing, parent)` so child HLCs never regress!), unlinks M:N links of
+/// cascaded children, and logs deduplicated `UpdateVsDelete` conflicts using real `OpId`s.
 #[allow(clippy::too_many_lines)]
 pub(super) fn reconcile_soft_deleted_fk_targets(
     tx: &Connection,
     touched_tables: &mut HashSet<TableId>,
+    touched_records: &mut HashMap<TableId, HashSet<RecordId>>,
     ts: i64,
     outcome: &mut RemoteApplyOutcome,
 ) -> Result<(), StorageError> {
@@ -251,9 +267,11 @@ pub(super) fn reconcile_soft_deleted_fk_targets(
                             OpId::from_bytes(*parent_rid.as_bytes()),
                         ),
                     };
-                let child_cell_op =
-                    load_cell_hlc(tx, rel.source_table_id, child_rid, rel.source_column_id)?
-                        .map_or_else(|| OpId::from_bytes(*child_rid.as_bytes()), |(_, o)| o);
+                let existing_child_cell =
+                    load_cell_hlc(tx, rel.source_table_id, child_rid, rel.source_column_id)?;
+                let child_cell_op = existing_child_cell
+                    .as_ref()
+                    .map_or_else(|| OpId::from_bytes(*child_rid.as_bytes()), |(_, o)| *o);
 
                 match rel.on_delete {
                     OnDeletePolicy::Cascade => {
@@ -263,13 +281,20 @@ pub(super) fn reconcile_soft_deleted_fk_targets(
                             ),
                             params![ts, child_rid.as_bytes().as_slice()],
                         )?;
+                        let (eff_hlc, eff_op) =
+                            match load_record_hlc(tx, rel.source_table_id, child_rid)? {
+                                Some((_, eh, eop)) if (&eh, eop) > (&parent_hlc, parent_op_id) => {
+                                    (eh, eop)
+                                }
+                                _ => (parent_hlc.clone(), parent_op_id),
+                            };
                         upsert_record_hlc(
                             tx,
                             rel.source_table_id,
                             child_rid,
                             "deleted",
-                            &parent_hlc,
-                            parent_op_id,
+                            &eff_hlc,
+                            eff_op,
                         )?;
                         // Soft-unlink any active M:N links attached to the cascaded child row.
                         unlink_mton_links_for_record(
@@ -278,9 +303,10 @@ pub(super) fn reconcile_soft_deleted_fk_targets(
                             rel.source_table_id,
                             child_rid,
                             ts,
-                            &parent_hlc,
-                            parent_op_id,
+                            &eff_hlc,
+                            eff_op,
                             touched_tables,
+                            touched_records,
                         )?;
                     }
                     OnDeletePolicy::SetNull | OnDeletePolicy::Restrict => {
@@ -290,18 +316,28 @@ pub(super) fn reconcile_soft_deleted_fk_targets(
                             ),
                             params![ts, child_rid.as_bytes().as_slice()],
                         )?;
+                        let (eff_hlc, eff_op) = match existing_child_cell {
+                            Some((eh, eop)) if (&eh, eop) > (&parent_hlc, parent_op_id) => {
+                                (eh, eop)
+                            }
+                            _ => (parent_hlc.clone(), parent_op_id),
+                        };
                         upsert_cell_hlc(
                             tx,
                             rel.source_table_id,
                             child_rid,
                             rel.source_column_id,
-                            &parent_hlc,
-                            parent_op_id,
+                            &eff_hlc,
+                            eff_op,
                         )?;
                     }
                 }
 
                 touched_tables.insert(rel.source_table_id);
+                touched_records
+                    .entry(rel.source_table_id)
+                    .or_default()
+                    .insert(child_rid);
                 mutated = true;
 
                 insert_conflict(
@@ -323,6 +359,91 @@ pub(super) fn reconcile_soft_deleted_fk_targets(
             break;
         }
     }
+
+    // Clean up any active M:N links whose source or target record remains soft-deleted after
+    // Phase 2 (e.g., after remote RestoreTable/RestoreColumn or concurrent RecordTombstone +
+    // RelationLink), without emitting spurious local `_skra_oplog` entries.
+    for rel in &many_to_many_rels {
+        if !touched_tables.contains(&rel.source_table_id)
+            && !touched_tables.contains(&rel.target_table_id)
+        {
+            continue;
+        }
+        let Some(ref jname) = rel.join_table_name else {
+            continue;
+        };
+        let Ok(src_tbl) = catalog::load_table(tx, rel.source_table_id) else {
+            continue;
+        };
+        let Ok(dst_tbl) = catalog::load_table(tx, rel.target_table_id) else {
+            continue;
+        };
+        if src_tbl.archived_at.is_some() || dst_tbl.archived_at.is_some() {
+            continue;
+        }
+        let jq = quote_ident(jname);
+        let sq = quote_ident(&src_tbl.physical_name);
+        let dq = quote_ident(&dst_tbl.physical_name);
+        let mut stmt = tx.prepare(&format!(
+            "SELECT j._source_id, j._target_id FROM {jq} AS j
+             WHERE j._deleted_at IS NULL
+               AND (
+                   NOT EXISTS (SELECT 1 FROM {sq} WHERE _id = j._source_id AND _deleted_at IS NULL)
+                   OR NOT EXISTS (SELECT 1 FROM {dq} WHERE _id = j._target_id AND _deleted_at IS NULL)
+               )"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut stale = Vec::new();
+        while let Some(r) = rows.next()? {
+            let sb: Vec<u8> = r.get(0)?;
+            let tb: Vec<u8> = r.get(1)?;
+            stale.push((RecordId::from_slice(&sb)?, RecordId::from_slice(&tb)?));
+        }
+        drop(rows);
+        drop(stmt);
+
+        for (src, dst) in stale {
+            tx.execute(
+                &format!(
+                    "UPDATE {jq} SET _deleted_at = ?1 WHERE _source_id = ?2 AND _target_id = ?3"
+                ),
+                params![ts, src.as_bytes().as_slice(), dst.as_bytes().as_slice()],
+            )?;
+            let src_del = load_record_hlc(tx, rel.source_table_id, src)?
+                .filter(|(st, _, _)| st == "deleted")
+                .map(|(_, h, oid)| (h, oid));
+            let dst_del = load_record_hlc(tx, rel.target_table_id, dst)?
+                .filter(|(st, _, _)| st == "deleted")
+                .map(|(_, h, oid)| (h, oid));
+            let (del_hlc, del_op) = match (src_del, dst_del) {
+                (Some((sh, so)), Some((dh, doid))) => {
+                    if (&sh, so) >= (&dh, doid) {
+                        (sh, so)
+                    } else {
+                        (dh, doid)
+                    }
+                }
+                (Some(s), None) => s,
+                (None, Some(d)) => d,
+                (None, None) => (fallback_hlc.clone(), OpId::from_bytes(*src.as_bytes())),
+            };
+            let (eff_hlc, eff_op) = match load_link_hlc(tx, rel.id, src, dst)? {
+                Some((_, _, eh, eop)) if (&eh, eop) > (&del_hlc, del_op) => (eh, eop),
+                _ => (del_hlc, del_op),
+            };
+            upsert_link_hlc(tx, rel.id, src, dst, false, 0, &eff_hlc, eff_op)?;
+            touched_tables.insert(rel.source_table_id);
+            touched_tables.insert(rel.target_table_id);
+            touched_records
+                .entry(rel.source_table_id)
+                .or_default()
+                .insert(src);
+            touched_records
+                .entry(rel.target_table_id)
+                .or_default()
+                .insert(dst);
+        }
+    }
     Ok(())
 }
 
@@ -336,6 +457,7 @@ fn unlink_mton_links_for_record(
     hlc: &HlcTimestamp,
     op_id: OpId,
     touched_tables: &mut HashSet<TableId>,
+    touched_records: &mut HashMap<TableId, HashSet<RecordId>>,
 ) -> Result<(), StorageError> {
     for rel in mton_rels {
         let Some(ref jname) = rel.join_table_name else {
@@ -366,24 +488,57 @@ fn unlink_mton_links_for_record(
                 ),
                 params![ts, src.as_bytes().as_slice(), dst.as_bytes().as_slice()],
             )?;
-            upsert_link_hlc(tx, rel.id, src, dst, false, 0, hlc, op_id)?;
+            let (eff_hlc, eff_op) = match load_link_hlc(tx, rel.id, src, dst)? {
+                Some((_, _, eh, eop)) if (&eh, eop) > (hlc, op_id) => (eh, eop),
+                _ => (hlc.clone(), op_id),
+            };
+            upsert_link_hlc(tx, rel.id, src, dst, false, 0, &eff_hlc, eff_op)?;
             touched_tables.insert(rel.source_table_id);
             touched_tables.insert(rel.target_table_id);
+            touched_records
+                .entry(rel.source_table_id)
+                .or_default()
+                .insert(src);
+            touched_records
+                .entry(rel.target_table_id)
+                .or_default()
+                .insert(dst);
         }
     }
     Ok(())
 }
 
-/// Resolves an open conflict by keeping the current winner or restoring the preserved loser.
-///
-/// Validates preconditions BEFORE mutating state so failed restores never leave half-applied
-/// record restorations or open conflicts behind.
+/// Clears only quarantine cell issues (`type_conversion`, `unique`), preserving any active
+/// soft validation warnings on the cell.
+fn clear_quarantine_cell_issues(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+    column_id: ColumnId,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM _skra_cell_issues
+         WHERE table_id = ?1 AND record_id = ?2 AND column_id = ?3
+           AND severity = 'quarantine'
+           AND issue_kind IN ('type_conversion', 'unique')",
+        params![
+            table_id.as_bytes().as_slice(),
+            record_id.as_bytes().as_slice(),
+            column_id.as_bytes().as_slice(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Resolves an open conflict atomically inside a single `BEGIN IMMEDIATE` transaction by
+/// keeping the current winner or restoring the preserved loser.
 #[allow(clippy::type_complexity)]
 pub(super) fn resolve_conflict_inner(
     conn: &mut Connection,
     conflict_id: ConflictId,
     restore_loser: bool,
 ) -> Result<(), StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let row: Option<(
         Vec<u8>,
         Vec<u8>,
@@ -391,7 +546,7 @@ pub(super) fn resolve_conflict_inner(
         String,
         String,
         Option<i64>,
-    )> = conn
+    )> = tx
         .query_row(
             "SELECT table_id, record_id, column_id, conflict_kind, loser_value_json, resolved_at
              FROM _skra_conflicts
@@ -424,12 +579,12 @@ pub(super) fn resolve_conflict_inner(
     let table_id = TableId::from_slice(&tbl_b)?;
     let record_id = RecordId::from_slice(&rec_b)?;
     let col_id = col_b.as_deref().map(ColumnId::from_slice).transpose()?;
-    let kind = ConflictKind::from_tag(&kind_s).unwrap_or(ConflictKind::CellLww);
+    let kind = ConflictKind::from_tag(&kind_s).ok_or_else(|| {
+        StorageError::CorruptedCatalog(format!("unknown conflict_kind `{kind_s}`"))
+    })?;
 
     if kind == ConflictKind::Schema {
         if restore_loser {
-            // Incompatible quarantined schema-conflict values cannot be written directly into a
-            // column of the new type without user editing or reverting the column type.
             let Some(cid) = col_id else {
                 return Err(StorageError::InvalidState {
                     code: "schema_conflict_not_restorable",
@@ -441,22 +596,20 @@ pub(super) fn resolve_conflict_inner(
                 })?;
             let mut patch = BTreeMap::new();
             patch.insert(cid, loser_val);
-            let _ = crate::records::update_record(conn, table_id, record_id, &patch)?;
-            catalog::clear_cell_issues(conn, table_id, record_id, cid)?;
+            let _ = crate::records::update_record_in_tx(&tx, table_id, record_id, &patch)?;
+            clear_quarantine_cell_issues(&tx, table_id, record_id, cid)?;
         } else if let Some(cid) = col_id {
-            // KeepWinner on a quarantined schema conflict dismisses the quarantine issue.
-            catalog::clear_cell_issues(conn, table_id, record_id, cid)?;
+            clear_quarantine_cell_issues(&tx, table_id, record_id, cid)?;
         }
-        conn.execute(
+        tx.execute(
             "UPDATE _skra_conflicts SET resolved_at = ?1 WHERE conflict_id = ?2",
             params![now_ms(), conflict_id.as_bytes().as_slice()],
         )?;
+        tx.commit()?;
         return Ok(());
     }
 
     if restore_loser {
-        // Parse loser value upfront BEFORE executing any mutation so malformed JSON never leaves
-        // a partially restored record!
         let loser_patch: Option<BTreeMap<ColumnId, CellValue>> = if let Some(cid) = col_id {
             let loser_val: CellValue = serde_json::from_str(&loser_json)?;
             let mut patch = BTreeMap::new();
@@ -466,14 +619,12 @@ pub(super) fn resolve_conflict_inner(
             None
         };
 
-        let is_deleted = crate::records::get_record(conn, table_id, record_id, true)?
+        let is_deleted = crate::records::get_record(&tx, table_id, record_id, true)?
             .is_some_and(|r| r.deleted_at.is_some());
 
         if is_deleted {
             if kind == ConflictKind::UpdateVsDelete {
-                // Validate restore cleanly; if a parent FK is still soft-deleted, fail atomically
-                // BEFORE marking resolved!
-                let _ = crate::records::restore_record(conn, table_id, record_id)?;
+                let _ = crate::records::restore_record_in_tx(&tx, table_id, record_id)?;
             } else {
                 return Err(StorageError::InvalidState {
                     code: "record_is_soft_deleted",
@@ -482,22 +633,17 @@ pub(super) fn resolve_conflict_inner(
         }
 
         if let Some(ref patch) = loser_patch {
-            if let Err(err) = crate::records::update_record(conn, table_id, record_id, patch) {
-                // Roll back the just-restored record if the subsequent cell patch fails!
-                if is_deleted {
-                    let _ = crate::records::soft_delete_record(conn, table_id, record_id);
-                }
-                return Err(err);
-            }
+            let _ = crate::records::update_record_in_tx(&tx, table_id, record_id, patch)?;
             if let Some(cid) = col_id {
-                catalog::clear_cell_issues(conn, table_id, record_id, cid)?;
+                clear_quarantine_cell_issues(&tx, table_id, record_id, cid)?;
             }
         }
     }
 
-    conn.execute(
+    tx.execute(
         "UPDATE _skra_conflicts SET resolved_at = ?1 WHERE conflict_id = ?2",
         params![now_ms(), conflict_id.as_bytes().as_slice()],
     )?;
+    tx.commit()?;
     Ok(())
 }

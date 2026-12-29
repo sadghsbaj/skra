@@ -31,11 +31,12 @@ pub(crate) fn compute_sort_fingerprint(sort: &[SortClause]) -> Result<[u8; 8], Q
     Ok(fp)
 }
 
-/// Encodes a cursor payload into a signed, URL-safe Base64 [`OpaqueCursor`].
-pub(crate) fn encode_cursor(
+/// Encodes a cursor payload using a precomputed `sort_fingerprint` (avoiding repeated
+/// sort-clause serialization & hashing per row).
+pub(crate) fn encode_cursor_with_fingerprint(
     table_id: TableId,
     schema_version: SchemaVersion,
-    sort: &[SortClause],
+    sort_fingerprint: [u8; 8],
     sort_values: Vec<CellValue>,
     record_id: RecordId,
 ) -> Result<OpaqueCursor, QueryError> {
@@ -43,7 +44,7 @@ pub(crate) fn encode_cursor(
         v: CURSOR_FORMAT_VERSION,
         table_id,
         schema_version: schema_version.0,
-        sort_fingerprint: compute_sort_fingerprint(sort)?,
+        sort_fingerprint,
         sort_values,
         record_id,
     };
@@ -53,6 +54,25 @@ pub(crate) fn encode_cursor(
     raw.extend_from_slice(&json);
     raw.extend_from_slice(&tag);
     Ok(OpaqueCursor(base64url_encode(&raw)))
+}
+
+/// Encodes a cursor payload into a signed, URL-safe Base64 [`OpaqueCursor`].
+#[cfg(test)]
+pub(crate) fn encode_cursor(
+    table_id: TableId,
+    schema_version: SchemaVersion,
+    sort: &[SortClause],
+    sort_values: Vec<CellValue>,
+    record_id: RecordId,
+) -> Result<OpaqueCursor, QueryError> {
+    let sort_fingerprint = compute_sort_fingerprint(sort)?;
+    encode_cursor_with_fingerprint(
+        table_id,
+        schema_version,
+        sort_fingerprint,
+        sort_values,
+        record_id,
+    )
 }
 
 /// Decodes and validates an [`OpaqueCursor`] against table, schema version, and sort order.

@@ -267,7 +267,7 @@ fn query_engine_benchmarks(c: &mut Criterion) {
         .expect("seed page");
     let cursor = first_page.next_cursor;
 
-    c.bench_function("keyset_page_100_on_10k_rows", |b| {
+    c.bench_function("keyset_page_100_on_2k_rows", |b| {
         b.iter(|| {
             let spec = QuerySpec {
                 table_id: fix.t_invoices,
@@ -289,7 +289,7 @@ fn query_engine_benchmarks(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("fts5_global_search_10k_rows", |b| {
+    c.bench_function("fts5_global_search_2k_rows", |b| {
         b.iter(|| {
             black_box(
                 engine
@@ -314,7 +314,7 @@ fn query_engine_benchmarks(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("aggregate_group_by_decimal_sum_10k_rows", |b| {
+    c.bench_function("aggregate_group_by_decimal_sum_2k_rows", |b| {
         b.iter(|| {
             let spec = AggregateSpec {
                 table_id: fix.t_invoices,

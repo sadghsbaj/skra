@@ -10,7 +10,10 @@ pub mod error;
 mod lexer;
 pub mod sandbox;
 
-pub use action::{ScriptDbHost, run_action_script};
+pub use action::{
+    DEFAULT_MAX_TRIGGERS_PER_TX, ScriptDbHost, ScriptExecutionBudget, run_action_script,
+    run_action_script_with_budget,
+};
 pub use analyzer::{AnalyzedFormula, analyze_formula};
 pub use codegen::generate_typescript_defs;
 pub use dag::{CrossTableFormulaTarget, FormulaDag};
@@ -88,12 +91,12 @@ mod tests {
         );
         assert!(matches!(timeout_res, Err(ScriptError::Timeout { .. })));
 
-        // 3. Memory exhaustion hits MemoryLimitExceeded.
+        // 3. Memory exhaustion hits MemoryLimitExceeded deterministically.
         let oom_res = rt.eval_expression("'x'.repeat(32 * 1024 * 1024)", limits);
-        assert!(matches!(
-            oom_res,
-            Err(ScriptError::MemoryLimitExceeded { .. } | ScriptError::Evaluation(_))
-        ));
+        assert!(
+            matches!(oom_res, Err(ScriptError::MemoryLimitExceeded { .. })),
+            "expected MemoryLimitExceeded, got {oom_res:?}"
+        );
 
         // 4. Stack overflow caught without crashing Rust stack.
         let stack_res = rt.eval_expression(

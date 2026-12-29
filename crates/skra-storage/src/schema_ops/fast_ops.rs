@@ -208,7 +208,7 @@ pub(super) fn apply_fast_schema_op(
             }
 
             // Re-validate active outgoing 1:N FKs and prune stale M:N links pointing to deleted rows.
-            validate_table_relations_on_restore(&tx, &tbl, ts)?;
+            let pruned_mn = validate_table_relations_on_restore(&tx, &tbl, record_sync)?;
 
             tx.execute(
                 "UPDATE _skra_tables SET archived_at = NULL, updated_at = ?1 WHERE table_id = ?2",
@@ -257,15 +257,19 @@ pub(super) fn apply_fast_schema_op(
             fts::rebuild_table_fts(&tx, *table_id)?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
-            undo_pair = Some((
-                "schema.restore_table".to_owned(),
-                vec![UndoAction::Schema(SchemaOp::RestoreTable {
-                    table_id: *table_id,
-                })],
-                vec![UndoAction::Schema(SchemaOp::ArchiveTable {
-                    table_id: *table_id,
-                })],
-            ));
+            if pruned_mn > 0 {
+                tx.execute("DELETE FROM _skra_undo_log", [])?;
+            } else {
+                undo_pair = Some((
+                    "schema.restore_table".to_owned(),
+                    vec![UndoAction::Schema(SchemaOp::RestoreTable {
+                        table_id: *table_id,
+                    })],
+                    vec![UndoAction::Schema(SchemaOp::ArchiveTable {
+                        table_id: *table_id,
+                    })],
+                ));
+            }
         }
         SchemaOp::AddColumn { table_id, column } => {
             let tbl = catalog::load_table(&tx, *table_id)?;
@@ -489,10 +493,10 @@ pub(super) fn apply_fast_schema_op(
                 ],
             )?;
             if old.field_type == FieldType::Formula {
+                let tbl = catalog::load_table(&tx, *table_id)?;
+                let tbl_q = quote_ident(&tbl.physical_name);
+                let col_q = quote_ident(&old.physical_name);
                 if effective_cfg.formula.as_ref().is_some_and(|f| f.volatile) {
-                    let tbl = catalog::load_table(&tx, *table_id)?;
-                    let tbl_q = quote_ident(&tbl.physical_name);
-                    let col_q = quote_ident(&old.physical_name);
                     tx.execute(&format!("UPDATE {tbl_q} SET {col_q} = NULL"), [])?;
                     tx.execute(
                         "DELETE FROM _skra_cell_issues
@@ -504,6 +508,10 @@ pub(super) fn apply_fast_schema_op(
                     )?;
                     fts::rebuild_table_fts(&tx, *table_id)?;
                 } else {
+                    // Null out stale values on BOTH active and soft-deleted rows before backfill
+                    // so changing `result_type` never fails decoding old values in `get_record`
+                    // or during subsequent `RestoreRecord`.
+                    tx.execute(&format!("UPDATE {tbl_q} SET {col_q} = NULL"), [])?;
                     let fw =
                         crate::formulas::backfill_table_formulas(&tx, *table_id, &[*column_id])?;
                     let cfw = crate::formulas::backfill_dependent_formulas_for_column(
@@ -547,23 +555,26 @@ pub(super) fn apply_fast_schema_op(
             validate_constraints(old.field_type, new_constraints)?;
 
             // Validate all active rows BEFORE persisting constraints or creating UNIQUE index.
-            if old.field_type.has_physical_column() {
+            if old.field_type.has_physical_column() && old.field_type != FieldType::Formula {
                 let (_, hard_errors, soft_warnings) =
                     evaluate_column_constraints(&tx, &tbl, &old, new_constraints)?;
                 if !hard_errors.is_empty() {
                     return Err(StorageError::ValidationFailed(hard_errors));
                 }
 
-                // Refresh soft constraint warnings (leaving type_conversion quarantine intact).
+                // Refresh soft constraint warnings (leaving type_conversion & formula_error intact).
                 tx.execute(
                     "DELETE FROM _skra_cell_issues
-                     WHERE table_id = ?1 AND column_id = ?2 AND issue_kind != 'type_conversion'",
+                     WHERE table_id = ?1 AND column_id = ?2
+                       AND issue_kind NOT IN ('type_conversion', 'formula_error')",
                     params![
                         table_id.as_bytes().as_slice(),
                         column_id.as_bytes().as_slice(),
                     ],
                 )?;
-                outcome.soft_warnings = u64::try_from(soft_warnings.len()).unwrap_or(0);
+                outcome.soft_warnings = outcome
+                    .soft_warnings
+                    .saturating_add(u64::try_from(soft_warnings.len()).unwrap_or(0));
                 for (rid, w) in soft_warnings {
                     catalog::upsert_cell_issue(
                         &tx,
@@ -682,7 +693,7 @@ pub(super) fn apply_fast_schema_op(
                 ],
             )?;
             // Keep owning relation in sync if this column backs a relation.
-            tx.execute(
+            let rel_archived = tx.execute(
                 "UPDATE _skra_relations SET archived_at = ?1
                  WHERE source_column_id = ?2 AND archived_at IS NULL",
                 params![ts, column_id.as_bytes().as_slice()],
@@ -693,14 +704,19 @@ pub(super) fn apply_fast_schema_op(
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
-            undo_pair = Some((
-                "schema.archive_column".to_owned(),
-                vec![UndoAction::Schema(op.clone())],
-                vec![UndoAction::Schema(SchemaOp::RestoreColumn {
-                    table_id: *table_id,
-                    column_id: *column_id,
-                })],
-            ));
+            if is_relation_field(col.field_type) || rel_archived > 0 {
+                // Fence Undo/Redo just like ArchiveRelation so relation links/columns never replay inconsistently.
+                tx.execute("DELETE FROM _skra_undo_log", [])?;
+            } else {
+                undo_pair = Some((
+                    "schema.archive_column".to_owned(),
+                    vec![UndoAction::Schema(op.clone())],
+                    vec![UndoAction::Schema(SchemaOp::RestoreColumn {
+                        table_id: *table_id,
+                        column_id: *column_id,
+                    })],
+                ));
+            }
         }
         SchemaOp::RestoreColumn {
             table_id,
@@ -715,7 +731,7 @@ pub(super) fn apply_fast_schema_op(
             }
 
             // If this column backs a relation, verify target table is active and references are live!
-            validate_column_relation_on_restore(&tx, &tbl, &col, ts)?;
+            let pruned_mn = validate_column_relation_on_restore(&tx, &tbl, &col, record_sync)?;
             if col.field_type == FieldType::Rollup {
                 validate_rollup_type_config(&tx, *table_id, col.field_type, &col.type_config)?;
             }
@@ -771,7 +787,9 @@ pub(super) fn apply_fast_schema_op(
                 params![column_id.as_bytes().as_slice()],
             )?;
             let restored_col = load_column(&tx, *table_id, *column_id)?;
-            if restored_col.field_type.has_physical_column() {
+            if restored_col.field_type.has_physical_column()
+                && restored_col.field_type != FieldType::Formula
+            {
                 let (_, hard_errors, soft_warnings) = evaluate_column_constraints(
                     &tx,
                     &tbl,
@@ -783,13 +801,16 @@ pub(super) fn apply_fast_schema_op(
                 }
                 tx.execute(
                     "DELETE FROM _skra_cell_issues
-                     WHERE table_id = ?1 AND column_id = ?2 AND issue_kind != 'type_conversion'",
+                     WHERE table_id = ?1 AND column_id = ?2
+                       AND issue_kind NOT IN ('type_conversion', 'formula_error')",
                     params![
                         table_id.as_bytes().as_slice(),
                         column_id.as_bytes().as_slice(),
                     ],
                 )?;
-                outcome.soft_warnings = u64::try_from(soft_warnings.len()).unwrap_or(0);
+                outcome.soft_warnings = outcome
+                    .soft_warnings
+                    .saturating_add(u64::try_from(soft_warnings.len()).unwrap_or(0));
                 for (rid, w) in soft_warnings {
                     catalog::upsert_cell_issue(
                         &tx,
@@ -809,14 +830,18 @@ pub(super) fn apply_fast_schema_op(
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
-            undo_pair = Some((
-                "schema.restore_column".to_owned(),
-                vec![UndoAction::Schema(op.clone())],
-                vec![UndoAction::Schema(SchemaOp::ArchiveColumn {
-                    table_id: *table_id,
-                    column_id: *column_id,
-                })],
-            ));
+            if pruned_mn > 0 {
+                tx.execute("DELETE FROM _skra_undo_log", [])?;
+            } else {
+                undo_pair = Some((
+                    "schema.restore_column".to_owned(),
+                    vec![UndoAction::Schema(op.clone())],
+                    vec![UndoAction::Schema(SchemaOp::ArchiveColumn {
+                        table_id: *table_id,
+                        column_id: *column_id,
+                    })],
+                ));
+            }
         }
         SchemaOp::CreateRelation {
             relation_id,

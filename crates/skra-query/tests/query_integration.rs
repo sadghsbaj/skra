@@ -3211,3 +3211,1119 @@ fn m2b_redteam_query_regressions_chained_volatile_date_filter_and_issues() -> Te
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn empty_table_page_aggregate_and_global_search() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("empty_tbl"), &CreateConfig::new("Empty"))?;
+
+    let tid = TableId::new_v7();
+    let c_title = ColumnId::new_v7();
+    let c_amount = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("empty_items")?,
+        display_name: DisplayName::new("EmptyItems")?,
+        description: String::new(),
+        columns: vec![
+            col_spec(
+                c_title,
+                "title",
+                "Title",
+                FieldType::Text,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_amount,
+                "amount",
+                "Amount",
+                FieldType::Decimal,
+                TypeConfig {
+                    decimal_scale: 2,
+                    ..TypeConfig::default()
+                },
+            )?,
+        ],
+    })))?;
+
+    let engine = QueryEngine::new(&db);
+    let ctx = ctx_en()?;
+    let opts = QueryOptions::default();
+
+    let page = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            count_mode: CountMode::Exact,
+            ..QuerySpec::new(tid)
+        },
+        &ctx,
+        &opts,
+    )?;
+    assert_eq!(page.rows.len(), 0);
+    assert!(!page.has_next);
+    assert!(!page.has_prev);
+    assert!(page.next_cursor.is_none());
+    assert!(page.prev_cursor.is_none());
+    assert_eq!(
+        page.total_count.map(|c| (c.count, c.capped)),
+        Some((0, false))
+    );
+
+    let agg = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: tid,
+            filter: None,
+            group_by: vec![],
+            aggregates: vec![
+                AggregateClause {
+                    alias: "cnt".to_owned(),
+                    func: AggregateFunc::CountRows,
+                },
+                AggregateClause {
+                    alias: "sum".to_owned(),
+                    func: AggregateFunc::Sum(ColumnRef::User(c_amount)),
+                },
+                AggregateClause {
+                    alias: "avg".to_owned(),
+                    func: AggregateFunc::Avg(ColumnRef::User(c_amount)),
+                },
+                AggregateClause {
+                    alias: "min".to_owned(),
+                    func: AggregateFunc::Min(ColumnRef::User(c_amount)),
+                },
+                AggregateClause {
+                    alias: "max".to_owned(),
+                    func: AggregateFunc::Max(ColumnRef::User(c_amount)),
+                },
+                AggregateClause {
+                    alias: "fill".to_owned(),
+                    func: AggregateFunc::FilledPercent(ColumnRef::User(c_title)),
+                },
+            ],
+            sort: vec![],
+            include_deleted: false,
+            limit: None,
+        },
+        &ctx,
+        &opts,
+    )?;
+    assert_eq!(agg.groups.len(), 1);
+    let g = &agg.groups[0];
+    assert_eq!(g.values.get("cnt"), Some(&AggregateValue::Count(0)));
+    assert_eq!(g.values.get("sum"), Some(&AggregateValue::Null));
+    assert_eq!(g.values.get("avg"), Some(&AggregateValue::Null));
+    assert_eq!(g.values.get("min"), Some(&AggregateValue::Null));
+    assert_eq!(g.values.get("max"), Some(&AggregateValue::Null));
+    assert_eq!(
+        g.values.get("fill"),
+        Some(&AggregateValue::Decimal("0.00".parse()?))
+    );
+
+    let grouped = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: tid,
+            filter: None,
+            group_by: vec![GroupByClause {
+                column: ColumnRef::User(c_title),
+                date_bucket: None,
+            }],
+            aggregates: vec![AggregateClause {
+                alias: "cnt".to_owned(),
+                func: AggregateFunc::CountRows,
+            }],
+            sort: vec![],
+            include_deleted: false,
+            limit: None,
+        },
+        &ctx,
+        &opts,
+    )?;
+    assert_eq!(grouped.groups.len(), 0);
+
+    let hits = engine.search_global("anything", 20, &opts)?;
+    assert_eq!(hits.len(), 0);
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn i64_min_max_integer_and_decimal_sort_filter_paginate_and_aggregate() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("i64_bounds"), &CreateConfig::new("Bounds"))?;
+
+    let tid = TableId::new_v7();
+    let c_int = ColumnId::new_v7();
+    let c_dec = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("extremes")?,
+        display_name: DisplayName::new("Extremes")?,
+        description: String::new(),
+        columns: vec![
+            col_spec(
+                c_int,
+                "ival",
+                "IVal",
+                FieldType::Integer,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_dec,
+                "dval",
+                "DVal",
+                FieldType::Decimal,
+                TypeConfig {
+                    decimal_scale: 2,
+                    ..TypeConfig::default()
+                },
+            )?,
+        ],
+    })))?;
+
+    let dec_min = skra_model::Decimal::from_scaled_i64(i64::MIN, 2)?;
+    let dec_max = skra_model::Decimal::from_scaled_i64(i64::MAX, 2)?;
+    let dec_zero = skra_model::Decimal::from_scaled_i64(0, 2)?;
+
+    let samples: [(i64, skra_model::Decimal); 4] = [
+        (i64::MAX, dec_max),
+        (i64::MIN, dec_min),
+        (0, dec_zero),
+        (i64::MAX, dec_max),
+    ];
+    let mut rids = Vec::with_capacity(samples.len());
+    for (iv, dv) in samples {
+        let rid = RecordId::new_v7();
+        rids.push(rid);
+        let mut v = BTreeMap::new();
+        v.insert(c_int, CellValue::Integer(iv));
+        v.insert(c_dec, CellValue::Decimal(dv));
+        db.execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: Some(rid),
+            values: v,
+        })?;
+    }
+
+    let engine = QueryEngine::new(&db);
+    let ctx = ctx_en()?;
+    let opts = QueryOptions::default();
+
+    // Verify ASC & DESC pagination (page size 2) on both Integer and Decimal extremes.
+    for (col_id, dir) in [
+        (c_int, SortDirection::Asc),
+        (c_int, SortDirection::Desc),
+        (c_dec, SortDirection::Asc),
+        (c_dec, SortDirection::Desc),
+    ] {
+        let sort = vec![SortClause {
+            column: ColumnRef::User(col_id),
+            direction: dir,
+            nulls: NullsOrder::First,
+            case_insensitive: false,
+        }];
+        let p1 = engine.query_page(
+            &QuerySpec {
+                table_id: tid,
+                sort: sort.clone(),
+                pagination: PaginationSpec {
+                    limit: 2,
+                    cursor: None,
+                    direction: PageDirection::Forward,
+                },
+                ..QuerySpec::new(tid)
+            },
+            &ctx,
+            &opts,
+        )?;
+        assert_eq!(p1.rows.len(), 2);
+        assert!(!p1.has_prev);
+        assert!(p1.has_next);
+
+        let p2 = engine.query_page(
+            &QuerySpec {
+                table_id: tid,
+                sort: sort.clone(),
+                pagination: PaginationSpec {
+                    limit: 2,
+                    cursor: p1.next_cursor.clone(),
+                    direction: PageDirection::Forward,
+                },
+                ..QuerySpec::new(tid)
+            },
+            &ctx,
+            &opts,
+        )?;
+        assert_eq!(p2.rows.len(), 2);
+        assert!(p2.has_prev);
+        assert!(!p2.has_next);
+
+        // Backward from page 2 recovers page 1 identically!
+        let back = engine.query_page(
+            &QuerySpec {
+                table_id: tid,
+                sort: sort.clone(),
+                pagination: PaginationSpec {
+                    limit: 2,
+                    cursor: p2.prev_cursor.clone(),
+                    direction: PageDirection::Backward,
+                },
+                ..QuerySpec::new(tid)
+            },
+            &ctx,
+            &opts,
+        )?;
+        assert_eq!(
+            back.rows.iter().map(|r| r.record.id).collect::<Vec<_>>(),
+            p1.rows.iter().map(|r| r.record.id).collect::<Vec<_>>()
+        );
+        assert!(!back.has_prev);
+        assert!(back.has_next);
+
+        let all_vals: Vec<&CellValue> = p1
+            .rows
+            .iter()
+            .chain(p2.rows.iter())
+            .map(|r| &r.record.values[&col_id])
+            .collect();
+        if col_id == c_int {
+            let expected = match dir {
+                SortDirection::Asc => vec![
+                    CellValue::Integer(i64::MIN),
+                    CellValue::Integer(0),
+                    CellValue::Integer(i64::MAX),
+                    CellValue::Integer(i64::MAX),
+                ],
+                SortDirection::Desc => vec![
+                    CellValue::Integer(i64::MAX),
+                    CellValue::Integer(i64::MAX),
+                    CellValue::Integer(0),
+                    CellValue::Integer(i64::MIN),
+                ],
+            };
+            let got: Vec<CellValue> = all_vals.into_iter().cloned().collect();
+            assert_eq!(got, expected);
+        } else {
+            let expected = match dir {
+                SortDirection::Asc => vec![
+                    CellValue::Decimal(dec_min),
+                    CellValue::Decimal(dec_zero),
+                    CellValue::Decimal(dec_max),
+                    CellValue::Decimal(dec_max),
+                ],
+                SortDirection::Desc => vec![
+                    CellValue::Decimal(dec_max),
+                    CellValue::Decimal(dec_max),
+                    CellValue::Decimal(dec_zero),
+                    CellValue::Decimal(dec_min),
+                ],
+            };
+            let got: Vec<CellValue> = all_vals.into_iter().cloned().collect();
+            assert_eq!(got, expected);
+        }
+    }
+
+    // Filter via `InValues` on i64::MIN and i64::MAX (and impossible high-scale decimal).
+    let in_int = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            filter: Some(FilterExpr::Predicate(Predicate::InValues {
+                column: ColumnRef::User(c_int),
+                values: vec![
+                    FilterValue::Integer(i64::MIN),
+                    FilterValue::Integer(i64::MAX),
+                ],
+            })),
+            ..QuerySpec::new(tid)
+        },
+        &ctx,
+        &opts,
+    )?;
+    assert_eq!(in_int.rows.len(), 3);
+
+    let in_dec = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            filter: Some(FilterExpr::Predicate(Predicate::InValues {
+                column: ColumnRef::User(c_dec),
+                values: vec![
+                    FilterValue::Decimal(dec_min),
+                    FilterValue::Decimal("0.005".parse()?),
+                ],
+            })),
+            ..QuerySpec::new(tid)
+        },
+        &ctx,
+        &opts,
+    )?;
+    assert_eq!(in_dec.rows.len(), 1);
+    assert_eq!(in_dec.rows[0].record.id, rids[1]);
+
+    // Aggregate Sum/Avg/Min/Max across i64::MIN + 0 + i64::MAX + i64::MAX == i64::MAX - 1 in i128!
+    let expected_sum: i128 = i128::from(i64::MIN) + i128::from(i64::MAX) + i128::from(i64::MAX);
+    let expected_avg = skra_query::div_round_half_to_even(expected_sum, 4);
+    let agg = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: tid,
+            filter: None,
+            group_by: vec![],
+            aggregates: vec![
+                AggregateClause {
+                    alias: "isum".to_owned(),
+                    func: AggregateFunc::Sum(ColumnRef::User(c_int)),
+                },
+                AggregateClause {
+                    alias: "iavg".to_owned(),
+                    func: AggregateFunc::Avg(ColumnRef::User(c_int)),
+                },
+                AggregateClause {
+                    alias: "imin".to_owned(),
+                    func: AggregateFunc::Min(ColumnRef::User(c_int)),
+                },
+                AggregateClause {
+                    alias: "imax".to_owned(),
+                    func: AggregateFunc::Max(ColumnRef::User(c_int)),
+                },
+                AggregateClause {
+                    alias: "dsum".to_owned(),
+                    func: AggregateFunc::Sum(ColumnRef::User(c_dec)),
+                },
+                AggregateClause {
+                    alias: "davg".to_owned(),
+                    func: AggregateFunc::Avg(ColumnRef::User(c_dec)),
+                },
+                AggregateClause {
+                    alias: "dmin".to_owned(),
+                    func: AggregateFunc::Min(ColumnRef::User(c_dec)),
+                },
+                AggregateClause {
+                    alias: "dmax".to_owned(),
+                    func: AggregateFunc::Max(ColumnRef::User(c_dec)),
+                },
+            ],
+            sort: vec![],
+            include_deleted: false,
+            limit: None,
+        },
+        &ctx,
+        &opts,
+    )?;
+    let vals = &agg.groups[0].values;
+    assert_eq!(
+        vals.get("isum"),
+        Some(&AggregateValue::Integer(expected_sum))
+    );
+    assert_eq!(
+        vals.get("iavg"),
+        Some(&AggregateValue::Integer(expected_avg))
+    );
+    assert_eq!(
+        vals.get("imin"),
+        Some(&AggregateValue::Integer(i128::from(i64::MIN)))
+    );
+    assert_eq!(
+        vals.get("imax"),
+        Some(&AggregateValue::Integer(i128::from(i64::MAX)))
+    );
+    assert_eq!(
+        vals.get("dsum"),
+        Some(&AggregateValue::Decimal(skra_model::Decimal::new(
+            expected_sum,
+            2
+        )?))
+    );
+    assert_eq!(
+        vals.get("davg"),
+        Some(&AggregateValue::Decimal(skra_model::Decimal::new(
+            expected_avg,
+            2
+        )?))
+    );
+    assert_eq!(vals.get("dmin"), Some(&AggregateValue::Decimal(dec_min)));
+    assert_eq!(vals.get("dmax"), Some(&AggregateValue::Decimal(dec_max)));
+
+    Ok(())
+}
+
+#[test]
+fn duplicate_and_empty_aggregate_alias_rejected() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("dup_alias"), &CreateConfig::new("DupAlias"))?;
+
+    let tid = TableId::new_v7();
+    let c_num = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("nums")?,
+        display_name: DisplayName::new("Nums")?,
+        description: String::new(),
+        columns: vec![col_spec(
+            c_num,
+            "val",
+            "Val",
+            FieldType::Integer,
+            TypeConfig::default(),
+        )?],
+    })))?;
+
+    let engine = QueryEngine::new(&db);
+    let ctx = ctx_en()?;
+    let opts = QueryOptions::default();
+
+    let dup = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: tid,
+            filter: None,
+            group_by: vec![],
+            aggregates: vec![
+                AggregateClause {
+                    alias: "total".to_owned(),
+                    func: AggregateFunc::CountRows,
+                },
+                AggregateClause {
+                    alias: "total".to_owned(),
+                    func: AggregateFunc::Sum(ColumnRef::User(c_num)),
+                },
+            ],
+            sort: vec![],
+            include_deleted: false,
+            limit: None,
+        },
+        &ctx,
+        &opts,
+    );
+    assert!(matches!(dup, Err(QueryError::IncompatiblePredicate { .. })));
+
+    let empty = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: tid,
+            filter: None,
+            group_by: vec![],
+            aggregates: vec![AggregateClause {
+                alias: "   ".to_owned(),
+                func: AggregateFunc::CountRows,
+            }],
+            sort: vec![],
+            include_deleted: false,
+            limit: None,
+        },
+        &ctx,
+        &opts,
+    );
+    assert!(matches!(
+        empty,
+        Err(QueryError::IncompatiblePredicate { .. })
+    ));
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn materialized_formula_in_rollup_and_forward_1n_direct_join() -> TestResult {
+    use skra_model::{
+        CatalogSnapshot, ColumnDef, FormulaConfig, FormulaResultType, RelationDef, SchemaVersion,
+        TableDef,
+    };
+
+    // Part A: Materialized Formula column allowed as Rollup target (Mode A + Mode B) and
+    // volatile Formula rejected with `QueryError::InvalidRollup`.
+    let t_orders = TableId::new_v7();
+    let t_lines = TableId::new_v7();
+    let c_ord_label = ColumnId::new_v7();
+    let c_ord_weight = ColumnId::new_v7();
+    let c_line_fk = ColumnId::new_v7();
+    let c_line_total = ColumnId::new_v7();
+    let c_line_volatile = ColumnId::new_v7();
+    let c_ord_sum_formula = ColumnId::new_v7();
+    let c_ord_vol_rollup = ColumnId::new_v7();
+    let rel_id = RelationId::new_v7();
+
+    let t_ord_phys = format!("t_{}", t_orders.to_string().replace('-', ""));
+    let t_line_phys = format!("t_{}", t_lines.to_string().replace('-', ""));
+    let c_fk_phys = format!("c_{}", c_line_fk.to_string().replace('-', ""));
+    let c_tot_phys = format!("c_{}", c_line_total.to_string().replace('-', ""));
+    let c_lbl_phys = format!("c_{}", c_ord_label.to_string().replace('-', ""));
+
+    let synth_catalog = CatalogSnapshot {
+        schema_version: SchemaVersion(1),
+        tables: vec![
+            TableDef {
+                id: t_orders,
+                api_name: ApiName::new("orders")?,
+                display_name: DisplayName::new("Orders")?,
+                physical_name: t_ord_phys.clone(),
+                description: String::new(),
+                sort_order: 0,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+            TableDef {
+                id: t_lines,
+                api_name: ApiName::new("lines")?,
+                display_name: DisplayName::new("Lines")?,
+                physical_name: t_line_phys.clone(),
+                description: String::new(),
+                sort_order: 1,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+        ],
+        columns: vec![
+            ColumnDef {
+                id: c_ord_label,
+                table_id: t_orders,
+                api_name: ApiName::new("label")?,
+                display_name: DisplayName::new("Label")?,
+                physical_name: c_lbl_phys.clone(),
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 0,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+            ColumnDef {
+                id: c_line_fk,
+                table_id: t_lines,
+                api_name: ApiName::new("order_ref")?,
+                display_name: DisplayName::new("Order")?,
+                physical_name: c_fk_phys.clone(),
+                field_type: FieldType::Relation1ToN,
+                type_config: TypeConfig {
+                    relation_id: Some(rel_id),
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 0,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+            ColumnDef {
+                id: c_line_total,
+                table_id: t_lines,
+                api_name: ApiName::new("line_total")?,
+                display_name: DisplayName::new("LineTotal")?,
+                physical_name: c_tot_phys.clone(),
+                field_type: FieldType::Formula,
+                type_config: TypeConfig {
+                    formula: Some(FormulaConfig {
+                        source: "dec(row.price).mul(row.qty).round(2)".to_owned(),
+                        result_type: FormulaResultType::Decimal,
+                        decimal_scale: 2,
+                        dependencies: Vec::new(),
+                        volatile: false,
+                    }),
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 1,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+            ColumnDef {
+                id: c_line_volatile,
+                table_id: t_lines,
+                api_name: ApiName::new("today_check")?,
+                display_name: DisplayName::new("TodayCheck")?,
+                physical_name: format!("c_{}", c_line_volatile.to_string().replace('-', "")),
+                field_type: FieldType::Formula,
+                type_config: TypeConfig {
+                    formula: Some(FormulaConfig {
+                        source: "today() ? 1 : 0".to_owned(),
+                        result_type: FormulaResultType::Integer,
+                        decimal_scale: 0,
+                        dependencies: Vec::new(),
+                        volatile: true,
+                    }),
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 2,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+            ColumnDef {
+                id: c_ord_sum_formula,
+                table_id: t_orders,
+                api_name: ApiName::new("formula_sum")?,
+                display_name: DisplayName::new("FormulaSum")?,
+                physical_name: format!("c_{}", c_ord_sum_formula.to_string().replace('-', "")),
+                field_type: FieldType::Rollup,
+                type_config: TypeConfig {
+                    rollup: Some(RollupConfig {
+                        relation_id: rel_id,
+                        direction: RelationDirection::Reverse,
+                        target_column_id: Some(c_line_total),
+                        agg: RollupAgg::Sum,
+                        filter: Some(Box::new(FilterExpr::Predicate(Predicate::Compare {
+                            column: ColumnRef::User(c_line_total),
+                            op: CmpOp::Gt,
+                            value: FilterValue::Decimal("0.00".parse()?),
+                        }))),
+                    }),
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 1,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+            ColumnDef {
+                id: c_ord_vol_rollup,
+                table_id: t_orders,
+                api_name: ApiName::new("vol_sum")?,
+                display_name: DisplayName::new("VolSum")?,
+                physical_name: format!("c_{}", c_ord_vol_rollup.to_string().replace('-', "")),
+                field_type: FieldType::Rollup,
+                type_config: TypeConfig {
+                    rollup: Some(RollupConfig {
+                        relation_id: rel_id,
+                        direction: RelationDirection::Reverse,
+                        target_column_id: Some(c_line_volatile),
+                        agg: RollupAgg::Sum,
+                        filter: None,
+                    }),
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 2,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            },
+        ],
+        relations: vec![RelationDef {
+            id: rel_id,
+            source_table_id: t_lines,
+            source_column_id: c_line_fk,
+            target_table_id: t_orders,
+            kind: RelationKind::Reference1ToN,
+            on_delete: OnDeletePolicy::Restrict,
+            join_table_name: None,
+            reverse_api_name: None,
+            reverse_display_name: None,
+            created_at: 0,
+            archived_at: None,
+        }],
+        scripts: Vec::new(),
+    };
+
+    let ctx = ctx_en()?;
+    // Mode B compilation (filter + sort on materialized Formula rollup) succeeds and executes!
+    let compiled_formula_rollup = skra_query::compile_page_query(
+        &synth_catalog,
+        &QuerySpec {
+            table_id: t_orders,
+            columns: Some(vec![c_ord_label, c_ord_sum_formula]),
+            filter: Some(FilterExpr::Predicate(Predicate::Compare {
+                column: ColumnRef::User(c_ord_sum_formula),
+                op: CmpOp::Gte,
+                value: FilterValue::Decimal("30.00".parse()?),
+            })),
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_ord_sum_formula),
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(t_orders)
+        },
+        &ctx,
+    )?;
+    assert!(compiled_formula_rollup.sql.contains("skra_dec_sum"));
+
+    let mem = Connection::open_in_memory()?;
+    skra_query::register_query_extensions(&mem)?;
+    mem.execute_batch(&format!(
+        "CREATE TABLE \"{t_ord_phys}\" (_id BLOB PRIMARY KEY, _created_at INTEGER, _updated_at INTEGER, _deleted_at INTEGER, \"{c_lbl_phys}\" TEXT);
+         CREATE TABLE \"{t_line_phys}\" (_id BLOB PRIMARY KEY, _created_at INTEGER, _updated_at INTEGER, _deleted_at INTEGER, \"{c_fk_phys}\" BLOB, \"{c_tot_phys}\" INTEGER);"
+    ))?;
+    let o1 = RecordId::new_v7();
+    mem.execute(
+        &format!(
+            "INSERT INTO \"{t_ord_phys}\" (_id, _created_at, _updated_at, _deleted_at, \"{c_lbl_phys}\") VALUES (?1, 0, 0, NULL, 'Ord-A')"
+        ),
+        params![o1.as_bytes().as_slice()],
+    )?;
+    for scaled in [2100_i64, 1500_i64] {
+        let lid = RecordId::new_v7();
+        mem.execute(
+            &format!(
+                "INSERT INTO \"{t_line_phys}\" (_id, _created_at, _updated_at, _deleted_at, \"{c_fk_phys}\", \"{c_tot_phys}\") VALUES (?1, 0, 0, NULL, ?2, ?3)"
+            ),
+            params![lid.as_bytes().as_slice(), o1.as_bytes().as_slice(), scaled],
+        )?;
+    }
+    let mut stmt = mem.prepare(&compiled_formula_rollup.sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(
+        compiled_formula_rollup.params.iter(),
+    ))?;
+    assert!(rows.next()?.is_some());
+    assert!(rows.next()?.is_none());
+
+    // Volatile formula rollup target is rejected with `InvalidRollup`.
+    let vol_err = skra_query::compile_page_query(
+        &synth_catalog,
+        &QuerySpec {
+            table_id: t_orders,
+            columns: Some(vec![c_ord_vol_rollup]),
+            ..QuerySpec::new(t_orders)
+        },
+        &ctx,
+    );
+    assert!(matches!(vol_err, Err(QueryError::InvalidRollup { .. })));
+
+    // Part B: End-to-end Forward 1:N Mode B direct LEFT JOIN via `Database` + `QueryEngine`.
+    let tmp = TempDir::new()?;
+    let db = Database::create(
+        tmp.path().join("fwd_1n_rollup"),
+        &CreateConfig::new("Fwd1N"),
+    )?;
+    let c_line_qty = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(t_orders),
+        api_name: ApiName::new("orders")?,
+        display_name: DisplayName::new("Orders")?,
+        description: String::new(),
+        columns: vec![
+            col_spec(
+                c_ord_label,
+                "label",
+                "Label",
+                FieldType::Text,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_ord_weight,
+                "weight",
+                "Weight",
+                FieldType::Decimal,
+                TypeConfig {
+                    decimal_scale: 2,
+                    ..TypeConfig::default()
+                },
+            )?,
+        ],
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(t_lines),
+        api_name: ApiName::new("lines")?,
+        display_name: DisplayName::new("Lines")?,
+        description: String::new(),
+        columns: vec![col_spec(
+            c_line_qty,
+            "qty",
+            "Qty",
+            FieldType::Integer,
+            TypeConfig::default(),
+        )?],
+    })))?;
+    let db_rel_id = RelationId::new_v7();
+    let c_fk = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: Some(db_rel_id),
+        source_table_id: t_lines,
+        source_column_id: Some(c_fk),
+        api_name: ApiName::new("order_ref")?,
+        display_name: DisplayName::new("Order")?,
+        target_table_id: t_orders,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Restrict,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+
+    let c_fwd_weight_sum = ColumnId::new_v7();
+    let c_fwd_count = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_lines,
+        column: Box::new(col_spec(
+            c_fwd_weight_sum,
+            "ord_weight_sum",
+            "OrdWeightSum",
+            FieldType::Rollup,
+            TypeConfig {
+                rollup: Some(RollupConfig {
+                    relation_id: db_rel_id,
+                    direction: RelationDirection::Forward,
+                    target_column_id: Some(c_ord_weight),
+                    agg: RollupAgg::Sum,
+                    filter: None,
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_lines,
+        column: Box::new(col_spec(
+            c_fwd_count,
+            "ord_count",
+            "OrdCount",
+            FieldType::Rollup,
+            TypeConfig {
+                rollup: Some(RollupConfig {
+                    relation_id: db_rel_id,
+                    direction: RelationDirection::Forward,
+                    target_column_id: None,
+                    agg: RollupAgg::Count,
+                    filter: None,
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    let o_a = RecordId::new_v7();
+    let o_b = RecordId::new_v7();
+    for (oid, lbl, w) in [(o_a, "Ord-A", "12.50"), (o_b, "Ord-B", "25.00")] {
+        let mut v = BTreeMap::new();
+        v.insert(c_ord_label, CellValue::Text(lbl.to_owned()));
+        v.insert(c_ord_weight, CellValue::Decimal(w.parse()?));
+        db.execute(Command::InsertRecord {
+            table_id: t_orders,
+            record_id: Some(oid),
+            values: v,
+        })?;
+    }
+
+    let l1 = RecordId::new_v7();
+    let l2 = RecordId::new_v7();
+    let l3 = RecordId::new_v7();
+    for (lid, oid_opt, qty) in [(l1, Some(o_a), 2), (l2, Some(o_b), 3), (l3, None, 1)] {
+        let mut v = BTreeMap::new();
+        if let Some(oid) = oid_opt {
+            v.insert(c_fk, CellValue::Relation(oid));
+        }
+        v.insert(c_line_qty, CellValue::Integer(qty));
+        db.execute(Command::InsertRecord {
+            table_id: t_lines,
+            record_id: Some(lid),
+            values: v,
+        })?;
+    }
+
+    let engine = QueryEngine::new(&db);
+    let opts = QueryOptions::default();
+
+    let line_page = engine.query_page(
+        &QuerySpec {
+            table_id: t_lines,
+            columns: Some(vec![c_line_qty, c_fwd_weight_sum, c_fwd_count]),
+            filter: Some(FilterExpr::Predicate(Predicate::InValues {
+                column: ColumnRef::User(c_fwd_count),
+                values: vec![FilterValue::Integer(0), FilterValue::Integer(1)],
+            })),
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_fwd_weight_sum),
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(t_lines)
+        },
+        &ctx,
+        &opts,
+    )?;
+    assert_eq!(line_page.rows.len(), 3);
+    assert_eq!(line_page.rows[0].record.id, l2);
+    assert_eq!(
+        line_page.rows[0].rollups.get(&c_fwd_weight_sum),
+        Some(&AggregateValue::Decimal("25.00".parse()?))
+    );
+    assert_eq!(
+        line_page.rows[0].rollups.get(&c_fwd_count),
+        Some(&AggregateValue::Count(1))
+    );
+    assert_eq!(line_page.rows[1].record.id, l1);
+    assert_eq!(
+        line_page.rows[1].rollups.get(&c_fwd_weight_sum),
+        Some(&AggregateValue::Decimal("12.50".parse()?))
+    );
+    assert_eq!(line_page.rows[2].record.id, l3);
+    assert_eq!(
+        line_page.rows[2].rollups.get(&c_fwd_weight_sum),
+        Some(&AggregateValue::Null)
+    );
+    assert_eq!(
+        line_page.rows[2].rollups.get(&c_fwd_count),
+        Some(&AggregateValue::Count(0))
+    );
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn f028_volatile_formula_rel_forward_1ton_without_projecting_fk() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(
+        tmp.path().join("f028_vol_rel_1n"),
+        &CreateConfig::new("F028VolRel"),
+    )?;
+
+    let t_cust = TableId::new_v7();
+    let t_ord = TableId::new_v7();
+    let c_cust_name = ColumnId::new_v7();
+    let c_ord_title = ColumnId::new_v7();
+    let c_cust_fk = ColumnId::new_v7();
+    let c_vol_label = ColumnId::new_v7();
+    let rel_cust = RelationId::new_v7();
+
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(t_cust),
+        api_name: ApiName::new("customers")?,
+        display_name: DisplayName::new("Customers")?,
+        description: String::new(),
+        columns: vec![col_spec(
+            c_cust_name,
+            "name",
+            "Name",
+            FieldType::Text,
+            TypeConfig::default(),
+        )?],
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(t_ord),
+        api_name: ApiName::new("orders")?,
+        display_name: DisplayName::new("Orders")?,
+        description: String::new(),
+        columns: vec![col_spec(
+            c_ord_title,
+            "title",
+            "Title",
+            FieldType::Text,
+            TypeConfig::default(),
+        )?],
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: Some(rel_cust),
+        source_table_id: t_ord,
+        source_column_id: Some(c_cust_fk),
+        api_name: ApiName::new("customer")?,
+        display_name: DisplayName::new("Customer")?,
+        target_table_id: t_cust,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::SetNull,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+
+    // Volatile formula accessing forward 1:N relation via `rel.customer` (only emits
+    // `FormulaDep::RelationColumn { direction: Forward }`, not `LocalColumn` on the FK!).
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_ord,
+        column: Box::new(col_spec(
+            c_vol_label,
+            "cust_today",
+            "Customer Today",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(skra_model::FormulaConfig {
+                    source:
+                        "rel.customer.length > 0 ? (rel.customer[0].name + ' ' + today()) : null"
+                            .to_owned(),
+                    result_type: skra_model::FormulaResultType::Text,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    let cust_a = RecordId::new_v7();
+    let mut cv = BTreeMap::new();
+    cv.insert(c_cust_name, CellValue::Text("Acme GmbH".to_owned()));
+    db.execute(Command::InsertRecord {
+        table_id: t_cust,
+        record_id: Some(cust_a),
+        values: cv,
+    })?;
+
+    let ord_linked = RecordId::new_v7();
+    let mut ov1 = BTreeMap::new();
+    ov1.insert(c_ord_title, CellValue::Text("A-1".to_owned()));
+    ov1.insert(c_cust_fk, CellValue::Relation(cust_a));
+    db.execute(Command::InsertRecord {
+        table_id: t_ord,
+        record_id: Some(ord_linked),
+        values: ov1,
+    })?;
+
+    let ord_unlinked = RecordId::new_v7();
+    let mut ov2 = BTreeMap::new();
+    ov2.insert(c_ord_title, CellValue::Text("B-2".to_owned()));
+    db.execute(Command::InsertRecord {
+        table_id: t_ord,
+        record_id: Some(ord_unlinked),
+        values: ov2,
+    })?;
+
+    let engine = QueryEngine::new(&db);
+    let ctx = ctx_en()?;
+    // Project ONLY the volatile formula column — omit `c_cust_fk` completely!
+    let page = engine.query_page(
+        &QuerySpec {
+            table_id: t_ord,
+            columns: Some(vec![c_vol_label]),
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_ord_title),
+                direction: SortDirection::Asc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(t_ord)
+        },
+        &ctx,
+        &QueryOptions::default(),
+    )?;
+
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0].record.id, ord_linked);
+    assert_eq!(
+        page.rows[0].record.values.get(&c_vol_label),
+        Some(&CellValue::Text("Acme GmbH 2026-12-29".to_owned()))
+    );
+    assert!(!page.rows[0].record.values.contains_key(&c_cust_fk));
+
+    assert_eq!(page.rows[1].record.id, ord_unlinked);
+    assert_eq!(
+        page.rows[1].record.values.get(&c_vol_label),
+        Some(&CellValue::Null)
+    );
+    assert!(!page.rows[1].record.values.contains_key(&c_cust_fk));
+
+    // F-028: Extreme `timeout_ms: u64::MAX` must never panic via `Instant + Duration` overflow!
+    let huge_timeout_page = engine.query_page(
+        &QuerySpec {
+            table_id: t_ord,
+            columns: Some(vec![c_vol_label]),
+            ..QuerySpec::new(t_ord)
+        },
+        &ctx,
+        &QueryOptions {
+            timeout_ms: u64::MAX,
+            ..QueryOptions::default()
+        },
+    )?;
+    assert_eq!(huge_timeout_page.rows.len(), 2);
+
+    Ok(())
+}

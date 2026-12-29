@@ -2,7 +2,6 @@
 //! with WAL read-transaction snapshot isolation and zero-mutation read-only diagnostics.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -10,10 +9,10 @@ use skra_model::{
     BlobHash, DatabaseId, Enforcement, FieldType, NodeId, RelationKind, SchemaVersion,
 };
 
-use crate::blobs::external_blob_path;
+use crate::blobs::stream_verify_external_blob;
 use crate::bundle::{
-    BundleManifest, BundlePaths, OpenWarning, detect_cloud_sync_folder, open_readonly_connection,
-    read_manifest, run_integrity_check, validate_header_readonly,
+    BundleManifest, BundlePaths, OpenWarning, detect_cloud_sync_folder, read_manifest,
+    run_integrity_check, validate_header_readonly,
 };
 use crate::catalog;
 use crate::ddl::quote_ident;
@@ -94,8 +93,8 @@ pub(crate) fn verify_bundle_readonly(
         return Err(StorageError::NotFound(paths.root.clone()));
     }
 
-    let conn = match open_readonly_connection(&paths.sqlite) {
-        Ok(c) => c,
+    let (conn, _user_version) = match validate_header_readonly(&paths.sqlite) {
+        Ok(pair) => pair,
         Err(err) => {
             return Ok(VerificationReport {
                 ok: false,
@@ -106,27 +105,6 @@ pub(crate) fn verify_bundle_readonly(
                     category: "sqlite_integrity".to_owned(),
                     detail: err.to_string(),
                 }],
-            });
-        }
-    };
-
-    let mut pre_issues = Vec::new();
-    let user_version = match validate_header_readonly(&paths.sqlite) {
-        Ok((ro, ver)) => {
-            drop(ro);
-            ver
-        }
-        Err(err) => {
-            pre_issues.push(VerifyIssue {
-                category: "sqlite_integrity".to_owned(),
-                detail: err.to_string(),
-            });
-            return Ok(VerificationReport {
-                ok: false,
-                tables_checked: 0,
-                views_checked: 0,
-                blobs_checked: 0,
-                issues: pre_issues,
             });
         }
     };
@@ -145,27 +123,39 @@ pub(crate) fn verify_bundle_readonly(
         },
     };
 
-    // Check manifest.json parity against the bundle's actual `user_version` without mutating it.
-    if let Ok(expected_manifest) = catalog::read_manifest_from_meta(&conn, user_version) {
-        match read_manifest(&paths.root) {
-            Ok(disk_manifest) if disk_manifest == expected_manifest => {}
-            Ok(_) => {
-                report.issues.push(VerifyIssue {
-                    category: "manifest".to_owned(),
-                    detail: "manifest.json differs from authoritative _skra_meta".to_owned(),
-                });
-            }
-            Err(err) => {
-                report.issues.push(VerifyIssue {
-                    category: "manifest".to_owned(),
-                    detail: format!("manifest.json unreadable or corrupt: {err}"),
-                });
-            }
-        }
-    }
-
     report.ok = report.issues.is_empty();
     Ok(report)
+}
+
+/// Runs SQLite FTS5's built-in `'integrity-check'` command on a writable connection (when
+/// engine format >= v2 and `_skra_fts` exists), appending any error to `report`.
+pub(crate) fn check_fts5_integrity(
+    conn: &Connection,
+    report: &mut VerificationReport,
+) -> Result<(), StorageError> {
+    let user_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if user_version < 2 {
+        return Ok(());
+    }
+    let has_fts: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_fts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_fts {
+        return Ok(());
+    }
+    if let Err(err) = conn.execute(
+        "INSERT INTO _skra_fts(_skra_fts) VALUES('integrity-check')",
+        [],
+    ) {
+        report.issues.push(VerifyIssue {
+            category: "sqlite_integrity".to_owned(),
+            detail: format!("FTS5 integrity-check failed: {err}"),
+        });
+        report.ok = false;
+    }
+    Ok(())
 }
 
 /// Strict read-only bundle inspection for `skra inspect` (zero writes to bundle).
@@ -220,12 +210,32 @@ pub(crate) fn verify_database(
         });
     }
 
-    // 3. Validate required `_skra_meta` invariants.
+    // 3. Validate required `_skra_meta` invariants and `manifest.json` parity.
     verify_meta_table(conn, &mut issues);
+    let user_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let user_version_u32 = u32::try_from(user_version).unwrap_or(0);
+    if let Ok(expected_manifest) = catalog::read_manifest_from_meta(conn, user_version_u32) {
+        match read_manifest(&paths.root) {
+            Ok(disk_manifest) if disk_manifest == expected_manifest => {}
+            Ok(_) => {
+                issues.push(VerifyIssue {
+                    category: "manifest".to_owned(),
+                    detail: "manifest.json differs from authoritative _skra_meta".to_owned(),
+                });
+            }
+            Err(err) => {
+                issues.push(VerifyIssue {
+                    category: "manifest".to_owned(),
+                    detail: format!("manifest.json unreadable or corrupt: {err}"),
+                });
+            }
+        }
+    }
 
     // 4. Catalog vs. sqlite_master parity (forward & reverse, columns, FKs, unique indexes, views).
     let sqlite_tables = load_sqlite_objects(conn, "table")?;
     let sqlite_views = load_sqlite_objects(conn, "view")?;
+    verify_required_engine_tables(user_version, &sqlite_tables, &mut issues);
 
     let tables = catalog::load_all_tables(conn)?;
     let all_columns = catalog::load_all_columns(conn)?;
@@ -278,7 +288,7 @@ pub(crate) fn verify_database(
         if let Some(jname) = &rel.join_table_name {
             expected_user_tables.insert(jname.clone());
             if sqlite_tables.contains(jname) {
-                verify_join_table_structure(conn, jname, &mut issues)?;
+                verify_join_table_structure(conn, rel, jname, &table_by_id, &mut issues)?;
             } else {
                 issues.push(VerifyIssue {
                     category: "catalog_parity".to_owned(),
@@ -327,12 +337,11 @@ pub(crate) fn verify_database(
     }
 
     // 5. Verify FTS5 index parity (for engine format v2+ bundles).
-    let user_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if user_version >= 2 {
         verify_fts_parity(conn, &sqlite_tables, &tables, &mut issues)?;
     }
 
-    // 6. Verify every blob's size and BLAKE3 checksum (both inline and external).
+    // 6. Verify every blob's size and BLAKE3 checksum (inline & symlink-safe streaming external).
     let mut blobs_checked = 0usize;
     let mut known_blob_hashes: HashSet<BlobHash> = HashSet::new();
     // In Lazy sync mode (Engine v4+), remote-present blobs tracked in `_skra_sync_blobs`
@@ -365,40 +374,49 @@ pub(crate) fn verify_database(
         let recorded_size: i64 = r.get(2)?;
         let inline_data: Option<Vec<u8>> = r.get(3)?;
 
-        let data_result = match tier.as_str() {
-            "inline" => inline_data.ok_or_else(|| "missing inline_data".to_owned()),
-            "external" => {
-                let path = external_blob_path(paths, expected);
-                fs::read(&path).map_err(|e| format!("failed reading {}: {e}", path.display()))
-            }
-            other => Err(format!("unknown storage_tier `{other}`")),
-        };
-
-        match data_result {
-            Ok(bytes) => {
-                let actual_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-                if actual_size != recorded_size {
-                    issues.push(VerifyIssue {
-                        category: "blob".to_owned(),
-                        detail: format!(
-                            "size mismatch for {expected}: catalog={recorded_size}, actual={actual_size}"
-                        ),
-                    });
+        match tier.as_str() {
+            "inline" => match inline_data {
+                Some(bytes) => {
+                    let actual_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                    if actual_size != recorded_size {
+                        issues.push(VerifyIssue {
+                            category: "blob".to_owned(),
+                            detail: format!(
+                                "size mismatch for {expected}: catalog={recorded_size}, actual={actual_size}"
+                            ),
+                        });
+                    }
+                    let actual = BlobHash::from_bytes(*blake3::hash(&bytes).as_bytes());
+                    if actual != expected {
+                        issues.push(VerifyIssue {
+                            category: "blob".to_owned(),
+                            detail: format!("BLAKE3 mismatch for {expected}: computed {actual}"),
+                        });
+                    }
                 }
-                let actual = BlobHash::from_bytes(*blake3::hash(&bytes).as_bytes());
-                if actual != expected {
-                    issues.push(VerifyIssue {
-                        category: "blob".to_owned(),
-                        detail: format!("BLAKE3 mismatch for {expected}: computed {actual}"),
-                    });
-                }
-            }
-            Err(msg) => {
-                issues.push(VerifyIssue {
+                None => issues.push(VerifyIssue {
                     category: "blob".to_owned(),
-                    detail: format!("blob {expected}: {msg}"),
-                });
-            }
+                    detail: format!("blob {expected}: missing inline_data"),
+                }),
+            },
+            "external" => match u64::try_from(recorded_size) {
+                Ok(expected_u64) => {
+                    if let Err(err) = stream_verify_external_blob(paths, expected, expected_u64) {
+                        issues.push(VerifyIssue {
+                            category: "blob".to_owned(),
+                            detail: format!("blob {expected}: {err}"),
+                        });
+                    }
+                }
+                Err(_) => issues.push(VerifyIssue {
+                    category: "blob".to_owned(),
+                    detail: format!("blob {expected}: negative catalog size {recorded_size}"),
+                }),
+            },
+            other => issues.push(VerifyIssue {
+                category: "blob".to_owned(),
+                detail: format!("blob {expected}: unknown storage_tier `{other}`"),
+            }),
         }
     }
 
@@ -507,16 +525,58 @@ fn verify_meta_table(conn: &Connection, issues: &mut Vec<VerifyIssue>) {
             detail: format!("missing _skra_meta.local_node_id: {err}"),
         }),
     }
-    for key in ["last_hlc_phys_ms", "last_hlc_counter"] {
-        if catalog::get_meta(conn, key)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_none()
-        {
-            issues.push(VerifyIssue {
-                category: "catalog_parity".to_owned(),
-                detail: format!("invalid or missing _skra_meta.{key}"),
-            });
+    if catalog::get_meta(conn, "last_hlc_phys_ms")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_none()
+    {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: "invalid or missing _skra_meta.last_hlc_phys_ms".to_owned(),
+        });
+    }
+    if catalog::get_meta(conn, "last_hlc_counter")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_none()
+    {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: "invalid or missing _skra_meta.last_hlc_counter".to_owned(),
+        });
+    }
+}
+
+fn verify_required_engine_tables(
+    user_version: i32,
+    sqlite_tables: &HashSet<String>,
+    issues: &mut Vec<VerifyIssue>,
+) {
+    if user_version >= 3 && !sqlite_tables.contains("_skra_scripts") {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: "engine v3+ database missing required system table `_skra_scripts`".to_owned(),
+        });
+    }
+    if user_version >= 4 {
+        const V4_TABLES: &[&str] = &[
+            "_skra_cell_hlc",
+            "_skra_record_hlc",
+            "_skra_link_hlc",
+            "_skra_schema_hlc",
+            "_skra_sync_applied",
+            "_skra_sync_peers",
+            "_skra_sync_applied_batches",
+            "_skra_sync_blobs",
+            "_skra_sync_pending",
+        ];
+        for req in V4_TABLES {
+            if !sqlite_tables.contains(*req) {
+                issues.push(VerifyIssue {
+                    category: "catalog_parity".to_owned(),
+                    detail: format!("engine v4+ database missing required system table `{req}`"),
+                });
+            }
         }
     }
 }
@@ -629,7 +689,9 @@ fn verify_fts_parity(
 
 fn verify_join_table_structure(
     conn: &Connection,
+    rel: &skra_model::RelationDef,
     join_table_name: &str,
+    table_by_id: &HashMap<skra_model::TableId, &skra_model::TableDef>,
     issues: &mut Vec<VerifyIssue>,
 ) -> Result<(), StorageError> {
     let jq = quote_ident(join_table_name);
@@ -668,6 +730,66 @@ fn verify_join_table_structure(
             category: "catalog_parity".to_owned(),
             detail: format!("join table `{join_table_name}` missing index `{expected_idx}`"),
         });
+    }
+
+    let mut fks: HashSet<(String, String)> = HashSet::new();
+    let mut fk_stmt = conn.prepare(&format!("PRAGMA foreign_key_list({jq})"))?;
+    let mut fk_rows = fk_stmt.query([])?;
+    while let Some(r) = fk_rows.next()? {
+        let target_table: String = r.get(2)?;
+        let from_col: String = r.get(3)?;
+        fks.insert((from_col, target_table));
+    }
+
+    if let (Some(src_tbl), Some(dst_tbl)) = (
+        table_by_id.get(&rel.source_table_id),
+        table_by_id.get(&rel.target_table_id),
+    ) {
+        if !fks.contains(&("_source_id".to_owned(), src_tbl.physical_name.clone())) {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!(
+                    "join table `{join_table_name}` missing FK `_source_id` -> `{}`",
+                    src_tbl.physical_name
+                ),
+            });
+        }
+        if !fks.contains(&("_target_id".to_owned(), dst_tbl.physical_name.clone())) {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!(
+                    "join table `{join_table_name}` missing FK `_target_id` -> `{}`",
+                    dst_tbl.physical_name
+                ),
+            });
+        }
+        if rel.archived_at.is_none()
+            && src_tbl.archived_at.is_none()
+            && dst_tbl.archived_at.is_none()
+        {
+            let sq = quote_ident(&src_tbl.physical_name);
+            let dq = quote_ident(&dst_tbl.physical_name);
+            let stale_links: i64 = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {jq} AS j
+                     LEFT JOIN {sq} AS s ON s._id = j._source_id
+                     LEFT JOIN {dq} AS d ON d._id = j._target_id
+                     WHERE j._deleted_at IS NULL
+                       AND (s._id IS NULL OR s._deleted_at IS NOT NULL
+                            OR d._id IS NULL OR d._deleted_at IS NOT NULL)"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if stale_links > 0 {
+                issues.push(VerifyIssue {
+                    category: "foreign_key".to_owned(),
+                    detail: format!(
+                        "{stale_links} active M:N link(s) in `{join_table_name}` reference soft-deleted or missing record(s)"
+                    ),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -871,7 +993,7 @@ fn collect_stats_in_snapshot(conn: &Connection) -> Result<DatabaseStats, Storage
     }
 
     let total_blobs: i64 = conn.query_row("SELECT COUNT(*) FROM _skra_blobs", [], |r| r.get(0))?;
-    let open_cell_issues = u64::try_from(catalog::list_cell_issues(conn, None)?.len()).unwrap_or(0);
+    let open_cell_issues = catalog::count_open_cell_issues(conn)?;
     let oplog_entries: i64 =
         conn.query_row("SELECT COUNT(*) FROM _skra_oplog", [], |r| r.get(0))?;
 

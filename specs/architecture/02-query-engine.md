@@ -1,6 +1,6 @@
 # Architektur-Spezifikation 02: Query Engine, Rollups, FTS5 & Find Mode (`skra-query`)
 
-- **Status:** Proposed (bereit für Umsetzung in Milestone M2)
+- **Status:** Implemented (Engine v4)
 - **Datum:** 2026-12-29
 - **Geltungsbereich:** `crates/skra-model` (Query-IR & Kalender-Arithmetik), `crates/skra-storage` (Reader-Pool & FTS5-Sync-Hooks, Engine-Migration v1 → v2), `crates/skra-query` (SQL-Compiler, Executor, Keyset-Pagination, Rollups, FTS5-Suche, Find-Mode- & Quick-Filter-Parser)
 - **Referenzen:** [ADR-0002](../adrs/0002-sqlite-data-model-and-migrations.md), [ADR-0004](../adrs/0004-scripting-formulas-and-mobile-efficiency.md), [ADR-0005](../adrs/0005-views-reports-i18n-and-parsing.md), [01-storage-core.md](01-storage-core.md), [Roadmap](../roadmap/roadmap.md)
@@ -31,8 +31,9 @@ skra-cli / skra-ffi / apps/desktop
    - `skra_storage::Record` wird als Re-Export von `skra_model::Record` beibehalten.
 2. **Kein Codec-Duplikat:**
    - `skra-storage` stellt `encode_cell_value`, `decode_sql_value`, `quote_ident` und die FTS5-Konstanten für `skra-query` bereit (`skra-storage` hängt niemals von `skra-query` ab).
-3. **Reader-Pool in `skra-storage`:**
-   - Leichtgewichtiger Read-Only-Verbindungspool (`Mutex<Vec<Connection>>`, max. 4 Reader, RAII-Guard `PooledReader`) mit optionaler einmaliger Initialisierung für Skra-SQLite-Funktionen und `SKRA_NOCASE`-Collation. Vermeidet 0,5–2 ms Connection-Setup und Page-Cache-Verlust bei jedem Scroll-Frame.
+3. **Reader-Pools (`Database::with_reader` & `QueryEngine`):**
+   - `skra-storage::Database` bietet eine leichtgewichtige Closure-API `Database::with_reader(|conn| ...)` über einen internen Read-Only-Pool (`Mutex<Vec<Connection>>`, max. 4 Reader, automatische Rückgabe bei Autocommit-Zustand) sowie `Database::open_reader()`.
+   - `skra-query::QueryEngine` verwaltet einen eigenen dedizierten Read-Only-Verbindungspool (`MAX_QUERY_READERS = 4`), auf dem die Skra-SQLite-Erweiterungen (`skra_contains`, `skra_starts_with`, `skra_ends_with`, `skra_dec_sum`, `skra_dec_avg`, `SKRA_NOCASE`) einmalig pro Verbindung registriert werden, kombiniert mit einem `schema_version`-validierten `CatalogSnapshot`-Cache. Vermeidet 0,5–2 ms Connection-Setup und Page-Cache-Verlust bei jedem Scroll-Frame.
 4. **Zero-Dependency `rusqlite`-Features:**
    - `rusqlite 0.44` (`bundled`) kompiliert bereits mit `SQLITE_ENABLE_FTS5`, `SQLITE_ENABLE_JSON1` und `SQLITE_ENABLE_STAT4`.
    - Ergänzt werden nur die drei internen Cargo-Features `hooks` (`progress_handler`), `functions` (Skalar-/Aggregatfunktionen) und `collation` (`SKRA_NOCASE`) — **null neue externe Crates**.

@@ -6,8 +6,8 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params};
 use skra_model::{
     CellValue, ColumnConstraints, ColumnDef, ColumnId, ColumnSpec, Decimal, DecimalError,
-    FieldType, IsoDate, IssueKind, MAX_DECIMAL_SCALE, RecordId, RelationKind, TableDef, TableId,
-    TypeConfig, ValidationCode, ValidationIssue,
+    FieldType, IsoDate, IssueKind, MAX_DECIMAL_SCALE, RecordId, RelationId, RelationKind, TableDef,
+    TableId, TypeConfig, ValidationCode, ValidationIssue,
 };
 
 pub(super) use super::rollup_guards::{
@@ -27,11 +27,11 @@ pub(super) fn validate_column_relation_on_restore(
     tx: &Connection,
     tbl: &TableDef,
     col: &ColumnDef,
-    ts: i64,
-) -> Result<(), StorageError> {
+    record_sync: bool,
+) -> Result<usize, StorageError> {
     let rels = catalog::load_all_relations(tx)?;
     let Some(rel) = rels.iter().find(|r| r.source_column_id == col.id) else {
-        return Ok(());
+        return Ok(0);
     };
     let target_tbl = catalog::load_table(tx, rel.target_table_id)?;
     if target_tbl.archived_at.is_some() {
@@ -42,23 +42,33 @@ pub(super) fn validate_column_relation_on_restore(
     match rel.kind {
         RelationKind::Reference1ToN | RelationKind::Composition1ToN => {
             check_no_dangling_active_fks(tx, tbl, col, &target_tbl)?;
+            Ok(0)
         }
         RelationKind::ManyToMany => {
             if let Some(jname) = &rel.join_table_name {
-                prune_stale_mn_links(tx, jname, &tbl.physical_name, &target_tbl.physical_name, ts)?;
+                prune_stale_mn_links(
+                    tx,
+                    rel.id,
+                    jname,
+                    &tbl.physical_name,
+                    &target_tbl.physical_name,
+                    record_sync,
+                )
+            } else {
+                Ok(0)
             }
         }
     }
-    Ok(())
 }
 
 pub(super) fn validate_table_relations_on_restore(
     tx: &Connection,
     tbl: &TableDef,
-    ts: i64,
-) -> Result<(), StorageError> {
+    record_sync: bool,
+) -> Result<usize, StorageError> {
     let cols = catalog::load_table_columns(tx, tbl.id)?;
     let rels = catalog::load_all_relations(tx)?;
+    let mut pruned_total = 0usize;
 
     for rel in rels.iter().filter(|r| r.archived_at.is_none()) {
         if rel.source_table_id == tbl.id
@@ -85,16 +95,17 @@ pub(super) fn validate_table_relations_on_restore(
         {
             let src_tbl = catalog::load_table(tx, rel.source_table_id)?;
             let dst_tbl = catalog::load_table(tx, rel.target_table_id)?;
-            prune_stale_mn_links(
+            pruned_total = pruned_total.saturating_add(prune_stale_mn_links(
                 tx,
+                rel.id,
                 jname,
                 &src_tbl.physical_name,
                 &dst_tbl.physical_name,
-                ts,
-            )?;
+                record_sync,
+            )?);
         }
     }
-    Ok(())
+    Ok(pruned_total)
 }
 
 fn check_no_dangling_active_fks(
@@ -134,26 +145,43 @@ fn check_no_dangling_active_fks(
 
 fn prune_stale_mn_links(
     tx: &Connection,
+    relation_id: RelationId,
     join_table_name: &str,
     src_phys: &str,
     dst_phys: &str,
-    ts: i64,
-) -> Result<(), StorageError> {
+    record_sync: bool,
+) -> Result<usize, StorageError> {
+    // During remote CRDT Phase 1 SchemaOp replay (`record_sync == false`), never emit local
+    // `_skra_oplog` unlinks or overwrite `_skra_link_hlc`: Phase 2 may restore endpoints in the
+    // same batch, and post-Phase-2 reconciliation cleans up any still-soft-deleted M:N endpoints.
+    if !record_sync {
+        return Ok(0);
+    }
     let jq = quote_ident(join_table_name);
     let src_q = quote_ident(src_phys);
     let dst_q = quote_ident(dst_phys);
-    tx.execute(
-        &format!(
-            "UPDATE {jq} SET _deleted_at = ?1
-             WHERE _deleted_at IS NULL
-               AND (
-                   NOT EXISTS (SELECT 1 FROM {src_q} WHERE _id = {jq}._source_id AND _deleted_at IS NULL)
-                   OR NOT EXISTS (SELECT 1 FROM {dst_q} WHERE _id = {jq}._target_id AND _deleted_at IS NULL)
-               )"
-        ),
-        params![ts],
-    )?;
-    Ok(())
+    let mut stmt = tx.prepare(&format!(
+        "SELECT _source_id, _target_id FROM {jq}
+         WHERE _deleted_at IS NULL
+           AND (
+               NOT EXISTS (SELECT 1 FROM {src_q} WHERE _id = {jq}._source_id AND _deleted_at IS NULL)
+               OR NOT EXISTS (SELECT 1 FROM {dst_q} WHERE _id = {jq}._target_id AND _deleted_at IS NULL)
+           )"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut pairs = Vec::new();
+    while let Some(r) = rows.next()? {
+        let sb: Vec<u8> = r.get(0)?;
+        let tb: Vec<u8> = r.get(1)?;
+        pairs.push((RecordId::from_slice(&sb)?, RecordId::from_slice(&tb)?));
+    }
+    drop(rows);
+    drop(stmt);
+
+    for &(src_id, dst_id) in &pairs {
+        crate::records::apply_unlink_raw(tx, relation_id, src_id, dst_id)?;
+    }
+    Ok(pairs.len())
 }
 
 // --- Quarantine, constraint & config validation helpers ---
@@ -209,12 +237,7 @@ pub(super) fn validate_column_spec(
         validate_default_select_membership(spec.column_id, &spec.type_config, default_val)?;
         if let CellValue::Attachments(hashes) = default_val {
             for hash in hashes {
-                let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM _skra_blobs WHERE blake3_hash = ?1)",
-                    params![hash.as_bytes().as_slice()],
-                    |r| r.get(0),
-                )?;
-                if !exists {
+                if !crate::blobs::blob_exists_local_or_remote(conn, *hash)? {
                     return Err(StorageError::ValidationFailed(vec![ValidationIssue {
                         table_id: TableId::from_bytes([0u8; 16]),
                         record_id: None,
@@ -530,7 +553,8 @@ pub(super) fn select_config_needs_rebuild(
         }
     }
 
-    // 2. Check if any removed option is referenced by an active (non-deleted) row.
+    // 2. Check if any removed option is referenced by ANY row (active or soft-deleted) so
+    //    soft-deleted rows also go through quarantine-preserving rebuild before future RestoreRecord.
     let new_ids: HashSet<&str> = new_config
         .select_options
         .iter()
@@ -548,7 +572,7 @@ pub(super) fn select_config_needs_rebuild(
     let tbl_q = quote_ident(&table.physical_name);
     let col_q = quote_ident(&col.physical_name);
     let mut stmt = conn.prepare(&format!(
-        "SELECT {col_q} FROM {tbl_q} WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL"
+        "SELECT {col_q} FROM {tbl_q} WHERE {col_q} IS NOT NULL"
     ))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {

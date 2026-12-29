@@ -503,13 +503,13 @@ fn compile_page_query_inner(
 
     for (idx, &cid) in preagg_rollup_ids.iter().enumerate() {
         let col = st.active_column(table.id, cid)?;
-        let (cte_sql, meta, expr_sql) =
-            compile_rollup_preagg_cte(&mut st, table.id, col, idx, spec.include_deleted)?;
-        let cte_name = format!("_rollup_{idx}");
-        cte_defs.push(format!("{cte_name} AS ({cte_sql})"));
-        preagg_joins.push(format!("LEFT JOIN {cte_name} ON {cte_name}._key = t._id"));
-        preagg_exprs.insert(cid, expr_sql);
-        preagg_metas.insert(cid, meta);
+        let preagg = compile_rollup_preagg_cte(&mut st, table.id, col, idx)?;
+        if let Some(cte_def) = preagg.cte_def {
+            cte_defs.push(cte_def);
+        }
+        preagg_joins.push(preagg.join_sql);
+        preagg_exprs.insert(cid, preagg.expr_sql);
+        preagg_metas.insert(cid, preagg.meta);
     }
 
     // Build WHERE conditions (soft-delete + user filter).
@@ -563,15 +563,22 @@ fn compile_page_query_inner(
         }
     };
 
-    // Build effective sort keys (appending implicit `_id ASC` if Id is not already present).
+    // Build effective sort keys (appending implicit `_id` tie-breaker matching uniform
+    // user_sort direction so SQLite can use row-value tuple B-tree seeks for DESC too).
     let has_explicit_id = user_sort
         .iter()
         .any(|s| s.column == ColumnRef::System(SystemColumn::Id));
     let mut effective_sort = user_sort.clone();
     if !has_explicit_id {
+        let tie_dir = match user_sort.first() {
+            Some(first) if user_sort.iter().all(|s| s.direction == first.direction) => {
+                first.direction
+            }
+            _ => SortDirection::Asc,
+        };
         effective_sort.push(SortClause {
             column: ColumnRef::System(SystemColumn::Id),
-            direction: SortDirection::Asc,
+            direction: tie_dir,
             nulls: NullsOrder::First,
             case_insensitive: false,
         });
@@ -607,6 +614,33 @@ fn compile_page_query_inner(
             &preagg_exprs,
         )?;
         where_parts.push(format!("({keyset_sql})"));
+
+        // Boundary existence probe: emit `SELECT 1 ... WHERE <where_and_keyset> LIMIT 1`
+        // with NO `ORDER BY` so SQLite short-circuits on the first matching row in O(1).
+        let mut probe_sql = String::new();
+        if !cte_defs.is_empty() {
+            let _ = write!(probe_sql, "WITH {} ", cte_defs.join(", "));
+        }
+        let _ = write!(probe_sql, "SELECT 1 FROM {table_q} AS t");
+        if !preagg_joins.is_empty() {
+            let _ = write!(probe_sql, " {}", preagg_joins.join(" "));
+        }
+        if !where_parts.is_empty() {
+            let _ = write!(probe_sql, " WHERE {}", where_parts.join(" AND "));
+        }
+        probe_sql.push_str(" LIMIT 1");
+        return Ok(CompiledPageQuery {
+            sql: probe_sql,
+            params: st.params,
+            count_query: None,
+            physical_cols: Vec::new(),
+            rollup_cols: Vec::new(),
+            user_sort,
+            sort_select_types: Vec::new(),
+            effective_limit: 1,
+            reverse_rows,
+            count_cap: None,
+        });
     } else if let Some(cursor) = &spec.pagination.cursor {
         let decoded = decode_cursor(cursor, table.id, catalog.schema_version, &user_sort)?;
         let mut cursor_vals: Vec<CellValue> = decoded.sort_values;
@@ -898,6 +932,167 @@ mod tests {
             exact_decimal_threshold(2, CmpOp::Ne, d),
             DecimalThreshold::AlwaysTrueIfNotNull
         ));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn boundary_probe_omits_order_by_and_desc_sort_uses_tuple_seek_and_in_clause()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use skra_model::{
+            ApiName, ColumnConstraints, DisplayName, FilterExpr, FilterValue, Locale,
+            OnDeletePolicy, Predicate, RelationDirection, RelationKind, RollupConfig,
+            SchemaVersion,
+        };
+
+        let (t_parent, t_child) = (TableId::new_v7(), TableId::new_v7());
+        let (c_p_val, c_c_fk, c_c_int, c_c_rollup) = (
+            ColumnId::new_v7(),
+            ColumnId::new_v7(),
+            ColumnId::new_v7(),
+            ColumnId::new_v7(),
+        );
+        let rel_id = RelationId::new_v7();
+        let tbl = |id: TableId, n: &str| -> Result<TableDef, Box<dyn std::error::Error>> {
+            Ok(TableDef {
+                id,
+                api_name: ApiName::new(n)?,
+                display_name: DisplayName::new(n)?,
+                physical_name: format!("t_{}", id.to_string().replace('-', "")),
+                description: String::new(),
+                sort_order: 0,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            })
+        };
+        let col = |id: ColumnId,
+                   tid: TableId,
+                   n: &str,
+                   ft: FieldType,
+                   cfg: TypeConfig|
+         -> Result<ColumnDef, Box<dyn std::error::Error>> {
+            Ok(ColumnDef {
+                id,
+                table_id: tid,
+                api_name: ApiName::new(n)?,
+                display_name: DisplayName::new(n)?,
+                physical_name: format!("c_{}", id.to_string().replace('-', "")),
+                field_type: ft,
+                type_config: cfg,
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+                sort_order: 0,
+                created_at: 0,
+                updated_at: 0,
+                archived_at: None,
+            })
+        };
+        let fk_cfg = TypeConfig {
+            relation_id: Some(rel_id),
+            ..TypeConfig::default()
+        };
+        let r_cfg = TypeConfig {
+            rollup: Some(RollupConfig {
+                relation_id: rel_id,
+                direction: RelationDirection::Forward,
+                target_column_id: Some(c_p_val),
+                agg: RollupAgg::LookupSingle,
+                filter: None,
+            }),
+            ..TypeConfig::default()
+        };
+        let dcfg = TypeConfig::default();
+        let catalog = CatalogSnapshot {
+            schema_version: SchemaVersion(1),
+            tables: vec![tbl(t_parent, "parents")?, tbl(t_child, "children")?],
+            columns: vec![
+                col(c_p_val, t_parent, "score", FieldType::Integer, dcfg.clone())?,
+                col(c_c_fk, t_child, "parent", FieldType::Relation1ToN, fk_cfg)?,
+                col(c_c_int, t_child, "qty", FieldType::Integer, dcfg)?,
+                col(
+                    c_c_rollup,
+                    t_child,
+                    "parent_score",
+                    FieldType::Rollup,
+                    r_cfg,
+                )?,
+            ],
+            relations: vec![RelationDef {
+                id: rel_id,
+                source_table_id: t_child,
+                source_column_id: c_c_fk,
+                target_table_id: t_parent,
+                kind: RelationKind::Reference1ToN,
+                on_delete: OnDeletePolicy::Restrict,
+                join_table_name: None,
+                reverse_api_name: None,
+                reverse_display_name: None,
+                created_at: 0,
+                archived_at: None,
+            }],
+            scripts: Vec::new(),
+        };
+        let ctx = QueryContext::new(0, IsoDate::new(2026, 12, 29)?, 0, Locale::En);
+        let sort = vec![SortClause {
+            column: ColumnRef::User(c_c_int),
+            direction: SortDirection::Desc,
+            nulls: NullsOrder::First,
+            case_insensitive: false,
+        }];
+        let rid = RecordId::new_v7();
+        let cur = crate::cursor::encode_cursor(
+            t_child,
+            SchemaVersion(1),
+            &sort,
+            vec![CellValue::Integer(42)],
+            rid,
+        )?;
+        let spec = QuerySpec {
+            table_id: t_child,
+            filter: Some(FilterExpr::Predicate(Predicate::InValues {
+                column: ColumnRef::User(c_c_int),
+                values: vec![FilterValue::Integer(10), FilterValue::Integer(20)],
+            })),
+            sort,
+            pagination: PaginationSpec {
+                limit: 10,
+                cursor: Some(cur),
+                direction: PageDirection::Forward,
+            },
+            ..QuerySpec::new(t_child)
+        };
+        let compiled = compile_page_query(&catalog, &spec, &ctx)?;
+        assert!(compiled.sql.contains(" IN (?1, ?2)"), "{}", compiled.sql);
+        assert!(compiled.sql.contains(", t._id) < ("), "{}", compiled.sql);
+        assert!(compiled.sql.contains("t._id DESC"), "{}", compiled.sql);
+
+        let (probe_sql, _) = compile_boundary_probe(
+            &catalog,
+            &spec,
+            &ctx,
+            PageDirection::Backward,
+            &[CellValue::Integer(42)],
+            rid,
+        )?;
+        assert!(probe_sql.starts_with("SELECT 1 FROM "), "{probe_sql}");
+        assert!(probe_sql.ends_with(" LIMIT 1"), "{probe_sql}");
+        assert!(!probe_sql.contains("ORDER BY"), "{probe_sql}");
+
+        let r_spec = QuerySpec {
+            table_id: t_child,
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_c_rollup),
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(t_child)
+        };
+        let rc = compile_page_query(&catalog, &r_spec, &ctx)?;
+        assert!(!rc.sql.contains("WITH _rollup_"), "{}", rc.sql);
+        assert!(!rc.sql.contains("GROUP BY"), "{}", rc.sql);
+        assert!(rc.sql.contains("LEFT JOIN "), "{}", rc.sql);
         Ok(())
     }
 }

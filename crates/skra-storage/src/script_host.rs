@@ -7,11 +7,11 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use skra_model::{
     BlobHash, CellValue, ColumnDef, ColumnId, Decimal, FieldType, IsoDate, QueryContext, RecordId,
-    ScriptDef, ScriptId, ScriptKind, ScriptTrust, TableId, TriggerEvent,
+    ScriptId, ScriptKind, ScriptTrust, TableId, TriggerEvent,
 };
 use skra_script::{
-    MAX_TRIGGER_DEPTH, ScriptCancelToken, ScriptDbHost, ScriptError, ScriptLimits,
-    run_action_script as exec_js_action,
+    DEFAULT_MAX_TRIGGERS_PER_TX, MAX_SCRIPT_OPS_PER_RUN, MAX_TRIGGER_DEPTH, ScriptCancelToken,
+    ScriptDbHost, ScriptError, ScriptExecutionBudget, ScriptLimits, run_action_script_with_budget,
 };
 
 use crate::catalog;
@@ -61,6 +61,14 @@ pub(crate) fn run_action_script_tx(
     let mut inverse_actions = Vec::new();
     let mut soft_warnings = 0u64;
 
+    let limits = ScriptLimits::action_default();
+    let budget = ScriptExecutionBudget::new(
+        limits,
+        MAX_SCRIPT_OPS_PER_RUN,
+        DEFAULT_MAX_TRIGGERS_PER_TX,
+        cancel_token.cloned(),
+    );
+
     let mut host = TxScriptHost {
         tx: &tx,
         forward: &mut forward_actions,
@@ -68,16 +76,10 @@ pub(crate) fn run_action_script_tx(
         soft_warnings: &mut soft_warnings,
         trigger_depth: 0,
         op_seq: 0,
+        budget: budget.clone(),
     };
 
-    let ret = exec_js_action(
-        &script,
-        input,
-        qctx,
-        ScriptLimits::action_default(),
-        cancel_token,
-        &mut host,
-    )?;
+    let ret = run_action_script_with_budget(&script, input, qctx, limits, &budget, &mut host)?;
 
     if !forward_actions.is_empty() || !inverse_actions.is_empty() {
         inverse_actions.reverse();
@@ -92,8 +94,8 @@ pub(crate) fn run_action_script_tx(
 /// `(table_id, event)` inside the caller's active SQLite transaction.
 ///
 /// Untrusted triggers (e.g. from imported templates) are safely skipped until explicitly approved.
-/// Exceeding [`MAX_TRIGGER_DEPTH`] aborts with [`ScriptError::TriggerReentrancyExceeded`] so
-/// the entire transaction rolls back cleanly.
+/// Exceeding [`MAX_TRIGGER_DEPTH`] or the shared [`ScriptExecutionBudget`] aborts so the entire
+/// transaction rolls back cleanly.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fire_record_triggers(
     tx: &Connection,
@@ -104,19 +106,9 @@ pub(crate) fn fire_record_triggers(
     inverse: &mut Vec<UndoAction>,
     soft_warnings: &mut u64,
     trigger_depth: usize,
+    budget: Option<&ScriptExecutionBudget>,
 ) -> Result<(), StorageError> {
-    let scripts: Vec<ScriptDef> = catalog::load_all_scripts(tx)?
-        .into_iter()
-        .filter(|s| {
-            s.archived_at.is_none()
-                && s.enabled
-                && s.kind == ScriptKind::Trigger
-                && s.table_id == Some(table_id)
-                && s.trigger_event == Some(event)
-                && s.trust_state == ScriptTrust::Trusted
-        })
-        .collect();
-
+    let scripts = catalog::load_active_trusted_triggers(tx, table_id, event)?;
     if scripts.is_empty() {
         return Ok(());
     }
@@ -128,6 +120,20 @@ pub(crate) fn fire_record_triggers(
         ));
     }
 
+    let limits = ScriptLimits::action_default();
+    let owned_budget;
+    let active_budget = if let Some(b) = budget {
+        b
+    } else {
+        owned_budget = ScriptExecutionBudget::new(
+            limits,
+            MAX_SCRIPT_OPS_PER_RUN,
+            DEFAULT_MAX_TRIGGERS_PER_TX,
+            None,
+        );
+        &owned_budget
+    };
+
     let qctx = materialization_query_context()?;
     let table = catalog::load_table(tx, table_id)?;
     let input = serde_json::json!({
@@ -137,6 +143,7 @@ pub(crate) fn fire_record_triggers(
     });
 
     for script in &scripts {
+        active_budget.try_enter_trigger()?;
         let mut host = TxScriptHost {
             tx,
             forward,
@@ -144,15 +151,10 @@ pub(crate) fn fire_record_triggers(
             soft_warnings,
             trigger_depth: trigger_depth + 1,
             op_seq: 0,
+            budget: active_budget.clone(),
         };
-        let _ = exec_js_action(
-            script,
-            &input,
-            &qctx,
-            ScriptLimits::action_default(),
-            None,
-            &mut host,
-        )?;
+        let _ =
+            run_action_script_with_budget(script, &input, &qctx, limits, active_budget, &mut host)?;
     }
 
     Ok(())
@@ -165,6 +167,7 @@ struct TxScriptHost<'tx, 'acc> {
     soft_warnings: &'acc mut u64,
     trigger_depth: usize,
     op_seq: usize,
+    budget: ScriptExecutionBudget,
 }
 
 impl TxScriptHost<'_, '_> {
@@ -237,7 +240,8 @@ impl ScriptDbHost for TxScriptHost<'_, '_> {
         let (table_id, cols) = resolve_active_table_by_api(self.tx, table_api)?;
         let typed = map_json_to_typed_cells(&cols, &values)?;
         self.with_savepoint(|host| {
-            let (rid, sw) = records::insert_record_in_tx(
+            let budget = host.budget.clone();
+            let (rid, sw) = records::insert_record_with_budget_in_tx(
                 host.tx,
                 table_id,
                 None,
@@ -245,6 +249,7 @@ impl ScriptDbHost for TxScriptHost<'_, '_> {
                 host.forward,
                 host.inverse,
                 host.trigger_depth,
+                Some(&budget),
             )?;
             *host.soft_warnings = host.soft_warnings.saturating_add(sw);
             Ok(rid)
@@ -260,7 +265,8 @@ impl ScriptDbHost for TxScriptHost<'_, '_> {
         let (table_id, cols) = resolve_active_table_by_api(self.tx, table_api)?;
         let typed = map_json_to_typed_cells(&cols, &patch)?;
         self.with_savepoint(|host| {
-            let sw = records::update_record_in_tx(
+            let budget = host.budget.clone();
+            let sw = records::update_record_with_budget_in_tx(
                 host.tx,
                 table_id,
                 record_id,
@@ -268,6 +274,7 @@ impl ScriptDbHost for TxScriptHost<'_, '_> {
                 host.forward,
                 host.inverse,
                 host.trigger_depth,
+                Some(&budget),
             )?;
             *host.soft_warnings = host.soft_warnings.saturating_add(sw);
             Ok(())
@@ -281,13 +288,15 @@ impl ScriptDbHost for TxScriptHost<'_, '_> {
     ) -> Result<(), ScriptError> {
         let (table_id, _) = resolve_active_table_by_api(self.tx, table_api)?;
         self.with_savepoint(|host| {
-            let sw = records::soft_delete_record_in_tx(
+            let budget = host.budget.clone();
+            let sw = records::soft_delete_record_with_budget_in_tx(
                 host.tx,
                 table_id,
                 record_id,
                 host.forward,
                 host.inverse,
                 host.trigger_depth,
+                Some(&budget),
             )?;
             *host.soft_warnings = host.soft_warnings.saturating_add(sw);
             Ok(())

@@ -1,6 +1,6 @@
 # Architektur-Spezifikation 03: Scripting-Sandbox, Formel-DAG & `.d.ts`-Codegen (M2b)
 
-- **Status:** Proposed (bereit zur Freigabe durch Founder)
+- **Status:** Implemented (Engine v4)
 - **Datum:** 2026-12-29
 - **Bezug:** [ADR-0002](../adrs/0002-sqlite-data-model-and-migrations.md), [ADR-0004](../adrs/0004-scripting-formulas-and-mobile-efficiency.md), [01-storage-core.md](01-storage-core.md), [02-query-engine.md](02-query-engine.md)
 
@@ -88,8 +88,8 @@ pub struct FormulaConfig {
     pub source: String,
     /// Declared result type (determines SQLite encoding & query operators).
     pub result_type: FormulaResultType,
-    /// Decimal scale (`0..=6`) when `result_type == FormulaResultType::Decimal`.
-    #[serde(default)]
+    /// Decimal scale (`0..=6`, default `4` via `DEFAULT_DECIMAL_SCALE`) when `result_type == FormulaResultType::Decimal`.
+    #[serde(default = "default_decimal_scale")]
     pub decimal_scale: u8,
     /// Computed by static analyzer (`true` => never materialized, viewport-only).
     #[serde(default)]
@@ -198,7 +198,7 @@ Erkannte Zugriffsmuster:
 1. `row.<api_name>` und `row["<api_name>"]` / `row['<api_name>']` → `FormulaDep::LocalColumn` (oder `RelationColumn` bei Forward-1:N `row.<rel_api>.<col_api>`).
 2. Destructuring: `const { a, b: alias } = row` → `FormulaDep::LocalColumn` für `a` und `b`.
 3. Reverse-1:N / M:N-Relationen: `rel.<rel_api_name>` (oder `rel["<rel_api_name>"]`) → `FormulaDep::RelationColumn`.
-4. **Dynamische / opake `row`-Zugriffe verboten:** `row[expr]` (nicht-statischer Key), `{ ...row }`, `Object.keys(row)` oder Weitergabe des rohen `row`-Identifikators an beliebige Funktionen werden beim Speichern mit `FormulaError::DynamicRowAccessNotAllowed` abgewiesen.
+4. **Dynamische / opake `row`- und `rel`-Zugriffe verboten:** `row[expr]` / `rel[expr]` (nicht-statischer Key), `{ ...row }`, `Object.keys(row)` oder Weitergabe des rohen `row`-/`rel`-Identifikators an beliebige Funktionen werden beim Speichern mit `FormulaError::DynamicAccessNotAllowed { ident, detail }` abgewiesen.
 5. **Volatilitätserkennung:** Aufrufe von `today()`, `now()`, `Date.now()`, `Math.random()`, `new Date()` (ohne Argumente) setzen `volatile = true`.
 6. **Syntax- & Compile-Prüfung:** Anschließend kompiliert QuickJS-ng die Formel sofort zu Bytecode — Syntaxfehler werden bereits bei `AddColumn`/`UpdateColumnConfig` abgewiesen, nie erst beim Lesen.
 
@@ -260,23 +260,26 @@ Bei der Auswertung erhält `row` **ausschließlich die Properties aus `FormulaCo
   - In `QueryEngine::query_page` werden projizierte volatile Formelspalten nach dem Keyset-Fetch (maximal `effective_limit <= 500` Zeilen) über `skra-script` mit dem übergebenen `QueryContext` ausgewertet und direkt in `QueryRow.record.values` (bzw. bei Fehler `CellValue::Null` + transientes Issue) eingetragen.
 
 ### 7.4 Stufe-2 Action-Skripte & Trigger
-- `Database::run_action_script(script_id, table_id, record_id, input_json, ctx, cancel_token)`:
-  - Prüft `trust_state == ScriptTrust::Trusted` (sonst `StorageError::InvalidState { code: "script_untrusted" }`).
+- `Database::run_action_script(script_id, input, qctx, cancel_token)`:
+  - Prüft `trust_state == ScriptTrust::Trusted` (sonst `StorageError::Script(ScriptError::UntrustedScript)`).
   - Öffnet eine atomare SQLite-Transaktion (gemeinsame `TxId` im Undo-Log!).
   - Stellt im JS-Context `db.get(tableApi, id)`, `db.insert(tableApi, values)`, `db.update(tableApi, id, patch)`, `db.softDelete(tableApi, id)` und `input` bereit (mit `MAX_SCRIPT_OPS_PER_RUN = 500`).
   - Bei JS-Fehler, Timeout, OOM oder Hard-Constraint-Verletzung erfolgt ein vollständiger `ROLLBACK` — null halbe Zustände!
 - **Trigger (`AfterInsert`, `AfterUpdate`, `AfterSoftDelete`):**
-  - Laufen innerhalb derselben Transaktion mit einem `trigger_depth`-Zähler; bei `trigger_depth >= MAX_TRIGGER_DEPTH (8)` sofortiger Abbruch + `ROLLBACK` (`trigger_reentrancy_limit_exceeded`).
+  - Laufen innerhalb derselben Transaktion mit einem `trigger_depth`-Zähler; bei `trigger_depth >= MAX_TRIGGER_DEPTH (8)` sofortiger Abbruch + `ROLLBACK` (`StorageError::Script(ScriptError::TriggerReentrancyExceeded { max_depth })`).
 
 ---
 
 ## 8. Deterministischer `.d.ts`-Codegen (`skra-script::codegen` + `skra-cli`)
 
 - Sortiert Tabellen, Spalten, Select-Optionen und Relationen deterministisch nach `api_name` (damit `.d.ts`-Diffs reproduzierbar bleiben).
-- Erzeugt pro aktiver Tabelle:
-  - `export interface <PascalApiName>Row { readonly _id: RecordId; ... }` mit exakten String-Literal-Unions für `SingleSelect` (`"open" | "paid"`) und `MultiSelect` (`readonly ("urgent" | "low")[]`), `SkraDecimal` für `Decimal`, `IsoDate` für `Date`, `readonly` für `Formula`/`Rollup`.
-  - Typisierte Relation-Map (`<PascalApiName>Relations`) für `rel.*`.
-  - Vollständige Deklaration der Sandbox-Globals (`dec`, `today`, `now`, `dateAdd`, `dateDiffDays`, `coalesce`, `clamp`, `db`).
+- Erzeugt pro aktiver Tabelle vier klar getrennte Interfaces:
+  - `export interface <PascalApiName>Row { readonly _id: RecordId; ... }` — read-only Formel-`row`-Ansicht (`SkraDecimal` für `Decimal`, aktive 1:N-Relationen auf Ziel-`*Row` aufgelöst, ohne `Rollup`/`RelationManyToMany`, exakte String-Literal-Unions für `SingleSelect` und `MultiSelect`, `IsoDate` für `Date`).
+  - `export interface <PascalApiName>Record { readonly _id: RecordId; ... }` — Stage-2 `db.get()`-JSON-Rückgabeformat (`Decimal` als `string`, `Relation1ToN` als `RecordId`).
+  - `export interface <PascalApiName>Write { ... }` — Stage-2 `db.insert()`/`db.update()`-Schreib-Payload (optionale Felder, `Decimal` als `string | number`, ohne `Formula`/`Rollup`/`RelationManyToMany`).
+  - `export interface <PascalApiName>Relations { ... }` — typisierte 1-Hop-Relationen für `rel.*`.
+- Erzeugt globale Maps `export interface SkraTableMap` (`api_name -> <PascalApiName>Record`) und `export interface SkraWriteMap` (`api_name -> <PascalApiName>Write`) für `SkraDbHost` (`get`, `insert`, `update`, `softDelete`).
+- Vollständige Deklaration der Sandbox-Globals (`dec`, `today`, `now`, `dateAdd`, `dateAddMonths`, `dateDiffDays`, `coalesce`, `clamp`, `round`, `FormulaContext`, `SkraDbHost`).
 - CLI-Command (strictly read-only):
   - `skra schema types <db_dir> [--out <path>]`
 

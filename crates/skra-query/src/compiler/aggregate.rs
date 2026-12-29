@@ -107,13 +107,13 @@ pub fn compile_aggregate_query(
     let mut preagg_joins = Vec::new();
     for (idx, &cid) in preagg_ids.iter().enumerate() {
         let col = st.active_column(table.id, cid)?;
-        let (cte_sql, meta, expr_sql) =
-            compile_rollup_preagg_cte(&mut st, table.id, col, idx, spec.include_deleted)?;
-        let cte_name = format!("_rollup_{idx}");
-        cte_defs.push(format!("{cte_name} AS ({cte_sql})"));
-        preagg_joins.push(format!("LEFT JOIN {cte_name} ON {cte_name}._key = t._id"));
-        preagg_exprs.insert(cid, expr_sql);
-        preagg_metas.insert(cid, meta);
+        let preagg = compile_rollup_preagg_cte(&mut st, table.id, col, idx)?;
+        if let Some(cte_def) = preagg.cte_def {
+            cte_defs.push(cte_def);
+        }
+        preagg_joins.push(preagg.join_sql);
+        preagg_exprs.insert(cid, preagg.expr_sql);
+        preagg_metas.insert(cid, preagg.meta);
     }
 
     let mut select_exprs = Vec::new();
@@ -131,6 +131,16 @@ pub fn compile_aggregate_query(
     let mut aggregates = Vec::with_capacity(spec.aggregates.len());
     let mut alias_to_sql_col: HashMap<String, String> = HashMap::new();
     for (idx, agg) in spec.aggregates.iter().enumerate() {
+        if agg.alias.trim().is_empty() {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: "aggregate alias must not be empty".to_owned(),
+            });
+        }
+        if alias_to_sql_col.contains_key(&agg.alias) {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: format!("duplicate aggregate alias `{}`", agg.alias),
+            });
+        }
         let (expr, meta) = compile_aggregate_clause(&st, table.id, "t", agg, &preagg_exprs)?;
         let col_alias = format!("_a{idx}");
         // For FilledPercent we project TWO columns: non_empty count and total count,
@@ -458,7 +468,7 @@ pub(super) fn non_empty_sql_expr(
                 let pred = match vr.config.agg {
                     RollupAgg::Count | RollupAgg::CountNonEmpty => format!("({expr} > 0)"),
                     RollupAgg::Min | RollupAgg::Max | RollupAgg::LookupSingle => {
-                        match vr.target_col.map(|c| c.field_type) {
+                        match vr.target_field_type {
                             Some(FieldType::Text) => {
                                 format!("({expr} IS NOT NULL AND {expr} != '')")
                             }
@@ -470,11 +480,7 @@ pub(super) fn non_empty_sql_expr(
                     }
                     _ => format!("{expr} IS NOT NULL"),
                 };
-                return Ok((
-                    pred,
-                    vr.target_col.map(|c| c.field_type),
-                    vr.target_col.map_or(0, |c| c.type_config.decimal_scale),
-                ));
+                return Ok((pred, vr.target_field_type, vr.target_decimal_scale));
             }
             if col.field_type == FieldType::RelationManyToMany {
                 let rel_id = col.type_config.relation_id.ok_or_else(|| {

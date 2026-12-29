@@ -1,6 +1,6 @@
 # 04 — Sync Engine, CRDT Merging & Post-Quantum Encryption
 
-- **Status:** Accepted
+- **Status:** Implemented (Engine v4)
 - **Date:** 2026-12-29
 - **References:** [ADR-0002](../adrs/0002-sqlite-data-model-and-migrations.md), [ADR-0003](../adrs/0003-sync-and-encryption.md), [01-storage-core.md](01-storage-core.md)
 
@@ -17,7 +17,9 @@
     - `_skra_link_hlc(relation_id, source_id, target_id)` → `(is_linked, sort_order, hlc_phys_ms, hlc_counter, hlc_node_id, op_id)`
     - `_skra_schema_hlc(entity_kind, entity_id, attr)` → `(hlc_phys_ms, hlc_counter, hlc_node_id, op_id)`
     - `_skra_sync_applied(op_id PRIMARY KEY, applied_at)` — O(1) idempotency guard
-    - `_skra_sync_peers(node_id PRIMARY KEY, last_batch_seq, last_hlc_phys_ms, last_hlc_counter, updated_at)`
+    - `_skra_sync_peers(node_id PRIMARY KEY, last_batch_seq, last_lan_op_seq, last_hlc_phys_ms, last_hlc_counter, updated_at)` — tracks contiguous BYO-Storage batch watermarks (`last_batch_seq`) and isolated LAN-P2P watermarks (`last_lan_op_seq`) independently so both transports compose cleanly
+    - `_skra_sync_applied_batches(node_id, batch_seq, applied_at, PRIMARY KEY (node_id, batch_seq))` — records applied remote batch sequences explicitly so out-of-order deliveries never leapfrog gaps
+    - `_skra_sync_purged_entities` — tombstones permanently purged tables/columns so stale or out-of-order historical ops cannot resurrect purged entities or stall `_skra_sync_pending`
     - `_skra_sync_blobs(blake3_hash PRIMARY KEY, remote_present, local_present, mime_type, original_name, size_bytes, updated_at)` — Lazy/On-Demand Blob tracking
     - `_skra_sync_pending(op_id PRIMARY KEY, op_json, reason, created_at)` — Causal deferral queue for out-of-order schema/FK ops
   - Canonicalizes every `SchemaOp` with explicit resolved IDs before writing to `_skra_oplog`.
@@ -31,12 +33,13 @@
 
 ### 2.1 Key Hierarchy (`SyncKey`)
 - 256-bit CSPRNG master key per database (`ZeroizeOnDrop`, redacted `Debug`).
-- Domain-separated subkeys via `BLAKE3::derive_key` bound to `db_id`:
-  - `skra-v1-op-batch:<db_id>` — OpLog batch encryption
-  - `skra-v1-blob:<db_id>` — Content-addressed blob encryption
-  - `skra-v1-checkpoint:<db_id>` — Compacted checkpoint encryption
-  - `skra-v1-discovery:<db_id>` — Blind rotating mDNS discovery tag
-  - `skra-v1-lan-auth:<db_id>` — Mutual peer authentication MAC key for LAN-P2P
+- Domain-separated subkeys via `BLAKE3::derive_key` using context `skra-sync-v1:<purpose>:<db_id_hex32>`:
+  - `skra-sync-v1:op-batch:<db_id_hex32>` — OpLog batch encryption
+  - `skra-sync-v1:blob:<db_id_hex32>` — Content-addressed blob encryption
+  - `skra-sync-v1:checkpoint:<db_id_hex32>` — Compacted checkpoint encryption
+  - `skra-sync-v1:mdns-discovery:<db_id_hex32>` — Blind hourly-rotating discovery tag (mDNS & `SKLP v2` `ClientHello`)
+  - `skra-sync-v1:lan-ch-auth:<db_id_hex32>` — Pre-KEM `ClientHello` authenticator MAC key
+  - `skra-sync-v1:lan-auth:<db_id_hex32>` — Mutual LAN-P2P hybrid master-secret key
 
 ### 2.2 Versioned AEAD Envelope (Data-at-Rest & BYO-Cloud)
 Fixed binary header + authenticated ciphertext:
@@ -45,25 +48,33 @@ Fixed binary header + authenticated ciphertext:
 - `crypto_suite_id: u16` (BE) = `1` (`XChaCha20Poly1305` + `BLAKE3-KDF`, 128-bit PQ security against Grover)
 - `nonce: [u8; 24]` (fresh CSPRNG 192-bit nonce per object)
 - `ciphertext || poly1305_tag`
-- **Mandatory Associated Data (AAD):** `magic || format_version || crypto_suite_id || db_id (16B) || object_kind_tag || canonical_object_path`.
-  - Prevents cross-database replay, object-kind confusion, and path-swap attacks on untrusted cloud storage.
+- **Mandatory Associated Data (AAD):** `magic (4B) || format_version (u16 BE) || crypto_suite_id (u16 BE) || db_id (16B) || object_kind_tag (u8) || path_len (u32 BE) || canonical_object_path`.
+  - Prevents cross-database replay, object-kind confusion, prefix-ambiguity, and path-swap attacks on untrusted cloud storage.
   - Truncated or half-uploaded files fail Poly1305 authentication and are never applied to SQLite.
 
 ### 2.3 Recovery Key & Device Pairing
-- **Recovery Envelope (`skra-recovery-v1:...`):** Derives a 256-bit KEK from user passphrase + 16-byte random salt using **Argon2id** (`m=64 MiB, t=3, p=1` default) and wraps `(db_id, SyncKey)` with `XChaCha20-Poly1305` + AAD binding Argon2 parameters and version.
-- **Pairing Payload (`skra-pair-v1:...`):** Base64url-encoded `(version, db_id, sync_key, issuer_node_id, created_at_ms, blake3_checksum)` suitable for QR codes or desktop copy-paste.
+- **Recovery Envelope (`skra-recovery-v1:...`):** Derives a 256-bit KEK from user passphrase + 16-byte random salt using **Argon2id** (`m=64 MiB, t=3, p=1` default, validated against strict upper bounds `m <= 128 MiB`, `t <= 6`, `p <= 4`, `m*t <= 512 MiB-iter`) and wraps `(db_id, SyncKey)` with `XChaCha20-Poly1305` + AAD binding the 58-byte header (`magic "SKRR" || version || m || t || p || salt || nonce`).
+- **Pairing Payload (`skra-pair-v1:...`):** Unpadded URL-safe Base64 encoding of the exact binary layout (wrapped in `Zeroizing`):
+  `version (u8 = 1) || db_id (16B) || sync_key (32B) || created_at_ms (i64 BE, 8B) || issuer_node_len (u8) || issuer_node_id (UTF-8, 1..=64B) || keyed_blake3_tag (16B, keyed via blake3::derive_key("skra-pair-checksum-v1", sync_key))` — suitable for QR codes or desktop copy-paste, with optional expiry + 5-minute future-skew enforcement (`decode_with_max_age`).
 
-### 2.4 Hybrid Post-Quantum LAN-P2P Protocol (`X25519 + ML-KEM-768`)
-- Runs over any `Read + Write` stream (`TcpStream` on local Wi-Fi).
+### 2.4 Hybrid Post-Quantum LAN-P2P Protocol (`SKLP v2`: `X25519 + fips203 ML-KEM-768`)
+- Runs over any `Read + Write` stream (`TcpStream` on local Wi-Fi), 100% pure Rust (`#![forbid(unsafe_code)]`, `x25519-dalek` + NIST FIPS 203 `fips203::ml_kem_768`).
+- **Zero cleartext `db_id` or `node_id` on the wire** and strict pre-handshake frame caps prevent unauthenticated memory/CPU DoS and `db_id` existence oracles.
 - **Handshake:**
-  1. Initiator sends `ClientHello(version, db_id, node_id, client_nonce, x25519_pk, mlkem768_ek)`.
-  2. Responder validates `db_id`, generates ephemeral `x25519_sk`, encapsulates `mlkem768_ct`, derives `shared_secret = BLAKE3_KDF("skra-lan-pq-v1", x25519_ss || mlkem_ss || sync_key || transcript_hash)`, and sends `ServerHello(node_id, server_nonce, x25519_pk, mlkem768_ct, server_mac)`.
-  3. Initiator decapsulates `mlkem768_ct`, computes identical `shared_secret`, verifies `server_mac` (constant-time), and sends `ClientFinish(client_mac)`.
-  4. Responder verifies `client_mac` (constant-time).
+  1. **Initiator → Responder (`ClientHello`, exact 1,302 B):**
+     `magic (4B "SKLP") || version (u16 BE = 2) || blind_tag (16B hourly rotating BLAKE3 tag under skra-sync-v1:mdns-discovery:<db_id_hex32>) || client_nonce (32B) || x25519_pk (32B) || mlkem768_ek (1,184B) || ch_auth (32B pre-KEM keyed BLAKE3 MAC with domain "skra-lan-ch-auth-v2" under skra-sync-v1:lan-ch-auth:<db_id_hex32>)`.
+  2. **Responder Validation & Response (`ServerHello`, exact 1,190 B):**
+     Verifies `ch_auth` (constant-time) and `blind_tag` within `[hour - 1, hour, hour + 1]` **before** running `X25519` (with `was_contributory()` check) or `ML-KEM-768` encapsulation.
+     Computes `transcript_hash = BLAKE3("skra-lan-transcript-v2" || len(ClientHello) || ClientHello || len(ServerHello_body) || ServerHello_body)` and `master = BLAKE3_keyed(lan_auth_key, "skra-lan-pq-hybrid-v2" || x25519_ss || mlkem_ss || transcript_hash)`.
+     Sends `ServerHello`: `magic (4B) || version (2B) || server_nonce (32B) || x25519_pk (32B) || mlkem768_ct (1,088B) || server_mac (32B, BLAKE3_keyed(master, "server-auth" || transcript_hash))`.
+  3. **Initiator → Responder (`ClientFinish`, exact 32 B):**
+     Runs `X25519` (`was_contributory()`), decapsulates `mlkem768_ct`, derives `master`, verifies `server_mac` (constant-time), and sends `client_mac (32B, BLAKE3_keyed(master, "client-auth" || transcript_hash || server_mac))`.
+  4. **Encrypted Post-Handshake `node_id` Exchange & Delta Streaming:**
+     Derives directional keys via `BLAKE3::derive_key` with labels `skra-lan-session-c2s-v2` (32B), `skra-lan-session-s2c-v2` (32B), and `skra-lan-session-salt-v2` (15B). Both peers exchange `local_node_id` strictly inside the first encrypted frames (rejecting self-sync with identical `node_id`), then exchange paginated op chunks and raw binary blob chunks (`<= 2 MiB`) keyed by isolated `last_lan_op_seq` watermarks.
 - **Properties:**
   - **Hybrid Post-Quantum Forward Secrecy** (FIPS 203 `ML-KEM-768` + `X25519`): recorded traffic stays confidential even if quantum computers break X25519 or `SyncKey` leaks later.
-  - **Mutual Authentication** bound to `SyncKey`: unauthorized LAN peers are rejected before any metadata or ops are exchanged.
-  - **Directional Session Keys:** `c2s_key` and `s2c_key` with strict monotonic 64-bit frame counters (24-byte XChaCha20 nonce constructed from direction byte + frame counter + session salt) prevent reflection and replay attacks.
+  - **Pre-KEM Mutual Authentication** bound to `SyncKey`: unauthorized LAN peers are rejected before any KEM work, metadata, or ops are exchanged.
+  - **Directional Session Keys & Frame AEAD:** `c2s_key` and `s2c_key` with strict monotonic 64-bit frame counters, 24B `XChaCha20-Poly1305` nonce (`dir (0x01/0x02) || seq (u64 BE) || session_salt (15B)`), and 25B AAD (`dir || seq || db_id (16B)`) prevent reflection and replay attacks.
 
 ---
 
@@ -87,7 +98,10 @@ Fixed binary header + authenticated ciphertext:
 1. **Independent Local Auto-Snapshots:** Before applying any remote merge containing schema ops or `>= snapshot_op_threshold` record ops (default `10`), `SyncEngine` creates an Online-Backup snapshot in `backups/` isolated from sync state.
 2. **Mass-Deletion Fail-Safe:** Pre-scans incoming remote tombstones before touching SQLite. If any table would lose both `>= min_delete_count` (or `>= hard_delete_count`, default `50`) or `> max_delete_ratio` (default `20%` on non-trivial tables), sync pauses with `SyncError::ShieldTriggered(SyncShieldAlert::MassDeletion { .. })` until explicitly approved.
 3. **Defensive Delta Validation, Clock-Skew Guard & Start-Fresh Protection:**
-   - Rejects remote timestamps drifting more than `max_clock_skew_ms` (default 10 minutes) into the future (`SyncShieldAlert::ClockSkew`).
+   - **Clock-Skew Guard (`SyncShieldAlert::ClockSkew`, default `max_clock_skew_ms = 10 min`):**
+     - **Asynchronous BYO-Storage pull:** enforces a **forward-only** skew check (`remote_ts > now + max_clock_skew_ms`) so legitimate multi-day offline edits sync cleanly without false positives, combined with an **extreme-past sanity floor** rejecting corrupted/implausibly ancient timestamps (excluding synthetic genesis `physical_ms == 0` checkpoint ops).
+     - **Live LAN-P2P sync:** enforces a **bidirectional** clock-skew check (`|now - remote_ts| > max_clock_skew_ms`) because both peers communicate live in real time.
+     - Local HLC observation is forward-clamped (`15 min`) so manually approving a skewed peer once never virally poisons the local HLC mesh.
    - Validates every remote op against payload size limits, valid IDs, and syntax (remote scripts always validate syntax before storage).
    - Blocks an empty fresh device from pushing destructive/empty state when remote peers already have data (`SyncShieldAlert::StartFreshPullRequired`).
 4. **Active Cloud-Folder Warning:** Propagated from `Database::open` into `SyncStatusSummary` so clients warn users immediately if `data.sqlite` resides in a live cloud-synced directory.

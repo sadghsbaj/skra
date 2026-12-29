@@ -4,10 +4,10 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use skra_model::{DatabaseId, NodeId, SchemaVersion};
 use uuid::Uuid;
@@ -126,6 +126,9 @@ impl BundlePaths {
     }
 
     pub(crate) fn ensure_dirs(&self) -> Result<(), StorageError> {
+        verify_real_dir_no_symlinks(&self.root, &["blobs"])?;
+        verify_real_dir_no_symlinks(&self.root, &["backups"])?;
+        verify_real_dir_no_symlinks(&self.root, &["tmp"])?;
         for dir in [&self.root, &self.blobs, &self.backups, &self.tmp] {
             fs::create_dir_all(dir).map_err(|e| StorageError::io(dir, e))?;
         }
@@ -133,9 +136,15 @@ impl BundlePaths {
     }
 
     pub(crate) fn cleanup_tmp(&self) -> Result<(), StorageError> {
+        self.cleanup_tmp_older_than(Duration::from_secs(60))
+    }
+
+    pub(crate) fn cleanup_tmp_older_than(&self, max_age: Duration) -> Result<(), StorageError> {
+        verify_real_dir_no_symlinks(&self.root, &["tmp"])?;
         if !self.tmp.exists() {
             return Ok(());
         }
+        let now = SystemTime::now();
         for entry in fs::read_dir(&self.tmp).map_err(|e| StorageError::io(&self.tmp, e))? {
             let entry = entry.map_err(|e| StorageError::io(&self.tmp, e))?;
             let path = entry.path();
@@ -143,10 +152,67 @@ impl BundlePaths {
                 continue;
             };
             if meta.file_type().is_file() {
-                fs::remove_file(&path).map_err(|e| StorageError::io(&path, e))?;
+                let is_old_enough = max_age.is_zero()
+                    || meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .is_some_and(|age| age >= max_age);
+                if is_old_enough
+                    && let Err(err) = fs::remove_file(&path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(StorageError::io(&path, err));
+                }
             }
         }
         Ok(())
+    }
+}
+
+/// Verifies that every existing path component in `rel` under `root` is a real directory
+/// and NOT a symlink (preventing symlink-following attacks on `tmp/`, `blobs/`, `blobs/<ab>`).
+pub(crate) fn verify_real_dir_no_symlinks(root: &Path, rel: &[&str]) -> Result<(), StorageError> {
+    let mut cur = root.to_path_buf();
+    for comp in rel {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::InvalidState {
+                        code: "symlink_not_allowed",
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(StorageError::InvalidState {
+                        code: "expected_directory",
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(StorageError::io(&cur, err)),
+        }
+    }
+    Ok(())
+}
+
+fn verify_single_dir_not_symlink(dir: &Path) -> Result<(), StorageError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::InvalidState {
+                    code: "symlink_not_allowed",
+                });
+            }
+            if !meta.file_type().is_dir() {
+                return Err(StorageError::InvalidState {
+                    code: "expected_directory",
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StorageError::io(dir, err)),
     }
 }
 
@@ -157,8 +223,31 @@ pub(crate) fn atomic_write(
     target: &Path,
     bytes: &[u8],
 ) -> Result<(), StorageError> {
+    verify_single_dir_not_symlink(tmp_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(StorageError::InvalidState {
+            code: "symlink_not_allowed",
+        });
+    }
     let parent_created = if let Some(parent) = target.parent() {
-        let existed = parent.exists();
+        if let Some(root) = tmp_dir.parent()
+            && let Ok(rel_path) = parent.strip_prefix(root)
+        {
+            let rel_comps: Vec<String> = rel_path
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let rel_refs: Vec<&str> = rel_comps.iter().map(String::as_str).collect();
+            verify_real_dir_no_symlinks(root, &rel_refs)?;
+        } else {
+            verify_single_dir_not_symlink(parent)?;
+        }
+        let existed = fs::symlink_metadata(parent).is_ok();
         fs::create_dir_all(parent).map_err(|e| StorageError::io(parent, e))?;
         !existed
     } else {
@@ -215,6 +304,12 @@ pub(crate) fn write_manifest(
 /// or deserialized.
 pub fn read_manifest(bundle_dir: &Path) -> Result<BundleManifest, StorageError> {
     let path = bundle_dir.join("manifest.json");
+    let meta = fs::symlink_metadata(&path).map_err(|e| StorageError::io(&path, e))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(StorageError::InvalidState {
+            code: "symlink_not_allowed",
+        });
+    }
     let raw = fs::read(&path).map_err(|e| StorageError::io(&path, e))?;
     Ok(serde_json::from_slice(&raw)?)
 }
@@ -323,11 +418,26 @@ pub(crate) fn configure_writer_connection(
     Ok(())
 }
 
-/// Opens a read-only SQLite connection against `data.sqlite`, falling back to `immutable=1`
-/// on read-only media when no uncheckpointed WAL file is present.
-pub(crate) fn open_readonly_connection(sqlite_path: &Path) -> Result<Connection, StorageError> {
+/// Opens a strict read-only SQLite connection against a live `data.sqlite` WITHOUT any
+/// `immutable=1` fallback so concurrent WAL updates and busy errors are never bypassed.
+pub(crate) fn open_readonly_connection_strict(
+    sqlite_path: &Path,
+) -> Result<Connection, StorageError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(sqlite_path, flags)?;
+    conn.busy_timeout(Duration::from_millis(5_000))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
+
+/// Opens a read-only SQLite connection for offline/CLI inspection, falling back to `immutable=1`
+/// ONLY on read-only filesystem/permission errors (never `BUSY`/`LOCKED`/`READONLY_RECOVERY`)
+/// and ONLY when neither a non-empty `-wal` nor any `-journal` sidecar is present.
+pub(crate) fn open_readonly_for_inspection(sqlite_path: &Path) -> Result<Connection, StorageError> {
     let try_normal = || -> rusqlite::Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(sqlite_path, flags)?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.pragma_update(None, "query_only", "ON")?;
@@ -341,13 +451,7 @@ pub(crate) fn open_readonly_connection(sqlite_path: &Path) -> Result<Connection,
     match try_normal() {
         Ok(conn) => Ok(conn),
         Err(orig_err) => {
-            // Only fall back to `immutable=1` if there is NO non-empty `-wal` file,
-            // so uncheckpointed WAL transactions are never silently ignored.
-            let mut wal_os = sqlite_path.as_os_str().to_os_string();
-            wal_os.push("-wal");
-            let wal_path = PathBuf::from(wal_os);
-            let has_active_wal = wal_path.metadata().is_ok_and(|m| m.len() > 0);
-            if has_active_wal {
+            if !allows_immutable_fallback(&orig_err) || has_active_journal_sidecars(sqlite_path) {
                 return Err(StorageError::Sqlite(orig_err));
             }
             let uri = format!(
@@ -364,6 +468,43 @@ pub(crate) fn open_readonly_connection(sqlite_path: &Path) -> Result<Connection,
             conn.pragma_update(None, "temp_store", "MEMORY")?;
             Ok(conn)
         }
+    }
+}
+
+fn allows_immutable_fallback(err: &rusqlite::Error) -> bool {
+    let rusqlite::Error::SqliteFailure(inner, _) = err else {
+        return false;
+    };
+    let ext = inner.extended_code.get();
+    if ext == rusqlite::ffi::SQLITE_READONLY_RECOVERY {
+        return false;
+    }
+    matches!(
+        inner.code,
+        ErrorCode::ReadOnly | ErrorCode::CannotOpen | ErrorCode::PermissionDenied
+    )
+}
+
+fn has_active_journal_sidecars(sqlite_path: &Path) -> bool {
+    // Check `-wal`: only safe if strictly NotFound or an empty regular file.
+    let mut wal_os = sqlite_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let wal_present = match fs::symlink_metadata(&wal_path) {
+        Ok(m) => !(m.file_type().is_file() && m.len() == 0),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if wal_present {
+        return true;
+    }
+
+    // Check `-journal`: ANY existing file (or non-NotFound error) conservatively blocks immutable=1.
+    let mut journal_os = sqlite_path.as_os_str().to_os_string();
+    journal_os.push("-journal");
+    let journal_path = PathBuf::from(journal_os);
+    match fs::symlink_metadata(&journal_path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -413,8 +554,21 @@ pub(crate) fn create_online_backup(
     dest_path: &Path,
 ) -> Result<(), StorageError> {
     let resolved_live = resolve_normalized_path(live_sqlite_path);
+    let mut wal_os = live_sqlite_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let resolved_wal = resolve_normalized_path(Path::new(&wal_os));
+    let mut shm_os = live_sqlite_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    let resolved_shm = resolve_normalized_path(Path::new(&shm_os));
+    let mut journal_os = live_sqlite_path.as_os_str().to_os_string();
+    journal_os.push("-journal");
+    let resolved_journal = resolve_normalized_path(Path::new(&journal_os));
     let resolved_dest = resolve_normalized_path(dest_path);
-    if resolved_dest == resolved_live {
+    if resolved_dest == resolved_live
+        || resolved_dest == resolved_wal
+        || resolved_dest == resolved_shm
+        || resolved_dest == resolved_journal
+    {
         return Err(StorageError::InvalidState {
             code: "backup_target_is_live_database",
         });
@@ -490,6 +644,7 @@ pub(crate) fn bootstrap_new_database(
             fts::create_fts_v2(&tx)?;
             catalog::create_scripts_v3(&tx)?;
             crate::sync_bridge::schema_v4::create_sync_v4(&tx)?;
+            catalog::ensure_hot_indexes(&tx)?;
             catalog::write_initial_meta(
                 &tx,
                 db_id,
@@ -542,7 +697,7 @@ pub(crate) fn validate_header_readonly(
             sqlite_path.parent().unwrap_or(sqlite_path).to_path_buf(),
         ));
     }
-    let ro = open_readonly_connection(sqlite_path)?;
+    let ro = open_readonly_for_inspection(sqlite_path)?;
     let app_id: i32 = ro.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app_id != SKRA_APPLICATION_ID {
         return Err(StorageError::NotASkraDatabase {
@@ -577,6 +732,10 @@ pub(crate) fn open_existing_database(
         ver
     };
 
+    verify_real_dir_no_symlinks(&paths.root, &["tmp"])?;
+    verify_real_dir_no_symlinks(&paths.root, &["blobs"])?;
+    verify_real_dir_no_symlinks(&paths.root, &["backups"])?;
+
     paths.ensure_dirs()?;
     paths.cleanup_tmp()?;
 
@@ -600,6 +759,9 @@ pub(crate) fn open_existing_database(
     if policy.verify_on_open {
         run_integrity_check(&conn, false)?;
     }
+
+    catalog::ensure_hot_indexes(&conn)?;
+    crate::sync_bridge::schema_v4::ensure_sync_v4_extensions(&conn)?;
 
     let authoritative_manifest = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)?;
     let disk_manifest = read_manifest(&paths.root).ok();

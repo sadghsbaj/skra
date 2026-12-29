@@ -47,7 +47,8 @@ pub(super) fn analyze_and_validate_formula_config(
 }
 
 /// Rejects switching a materialized formula to volatile when active materialized formulas
-/// depend on it (preventing stale downstream materialized values).
+/// OR active 1-hop relation formulas depend on it (preventing stale downstream materialized
+/// values and invalid cross-table/self-relation volatile formula references).
 pub(super) fn ensure_no_materialized_formula_depends_on_column(
     conn: &Connection,
     table_id: TableId,
@@ -61,11 +62,28 @@ pub(super) fn ensure_no_materialized_formula_depends_on_column(
             .columns
             .iter()
             .find(|c| c.id == dep_cid && c.archived_at.is_none())
-            && !dag.is_volatile(dep_col.table_id, dep_col.id)
         {
-            return Err(StorageError::InvalidState {
-                code: "formula_referenced_by_materialized_formula",
-            });
+            if !dag.is_volatile(dep_col.table_id, dep_col.id) {
+                return Err(StorageError::InvalidState {
+                    code: "formula_referenced_by_materialized_formula",
+                });
+            }
+            if dep_col.type_config.formula.as_ref().is_some_and(|f| {
+                f.dependencies.iter().any(|d| {
+                    matches!(
+                        d,
+                        skra_model::FormulaDep::RelationColumn {
+                            remote_table_id,
+                            remote_column_id: Some(cid),
+                            ..
+                        } if *remote_table_id == table_id && *cid == column_id
+                    )
+                })
+            }) {
+                return Err(StorageError::InvalidState {
+                    code: "formula_referenced_by_relation_formula",
+                });
+            }
         }
     }
     Ok(())
@@ -153,7 +171,45 @@ pub(super) fn ensure_no_active_formula_depends_on_relation(
     Ok(())
 }
 
-/// Rejects archiving a table referenced by active formulas on other tables.
+/// Returns active formulas declared directly on `table_id` that reference `column_id` via
+/// `FormulaDep::LocalColumn` (used to detect `row.<rel> ? 1 : 0` existence checks without
+/// falsely matching unrelated reverse-relation `rel.*` formulas on other tables!).
+fn active_local_formulas_referencing_column(
+    catalog: &skra_model::CatalogSnapshot,
+    table_id: TableId,
+    column_id: ColumnId,
+) -> Vec<ColumnId> {
+    if !catalog
+        .tables
+        .iter()
+        .any(|t| t.id == table_id && t.archived_at.is_none())
+    {
+        return Vec::new();
+    }
+    catalog
+        .columns
+        .iter()
+        .filter(|c| {
+            c.table_id == table_id
+                && c.archived_at.is_none()
+                && c.field_type == FieldType::Formula
+                && c.type_config.formula.as_ref().is_some_and(|f| {
+                    f.dependencies.iter().any(|d| {
+                        matches!(
+                            d,
+                            skra_model::FormulaDep::LocalColumn { column_id: cid }
+                                if *cid == column_id
+                        )
+                    })
+                })
+        })
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Rejects archiving a table referenced by active formulas on other tables (including 1:N
+/// relation existence checks like `row.customer ? 1 : 0` whose `active_relation` check requires
+/// the target table to stay active).
 pub(super) fn ensure_no_active_formula_depends_on_table(
     conn: &Connection,
     table_id: TableId,
@@ -164,6 +220,22 @@ pub(super) fn ensure_no_active_formula_depends_on_table(
         return Err(StorageError::InvalidState {
             code: "table_referenced_by_formula",
         });
+    }
+    for rel in &catalog.relations {
+        if rel.archived_at.is_none()
+            && rel.target_table_id == table_id
+            && rel.source_table_id != table_id
+            && !active_local_formulas_referencing_column(
+                &catalog,
+                rel.source_table_id,
+                rel.source_column_id,
+            )
+            .is_empty()
+        {
+            return Err(StorageError::InvalidState {
+                code: "table_referenced_by_formula",
+            });
+        }
     }
     Ok(())
 }
@@ -196,15 +268,68 @@ pub(super) fn populate_preview_formula_script_impact(
             column_id,
             ..
         } => {
+            let mut formulas = dag.formulas_referencing_column(*table_id, *column_id);
+            for rel in &catalog.relations {
+                if rel.archived_at.is_none()
+                    && rel.source_table_id == *table_id
+                    && rel.source_column_id == *column_id
+                {
+                    for fcid in dag.formulas_referencing_relation(rel.id) {
+                        if !formulas.contains(&fcid) {
+                            formulas.push(fcid);
+                        }
+                    }
+                }
+            }
+            report.affected_formulas = formulas;
+            report.affected_scripts = catalog
+                .scripts
+                .iter()
+                .filter(|s| s.archived_at.is_none() && s.table_id == Some(*table_id))
+                .map(|s| s.id)
+                .collect();
+        }
+        SchemaOp::UpdateColumnConfig {
+            table_id,
+            column_id,
+            ..
+        } => {
             report.affected_formulas = dag.formulas_referencing_column(*table_id, *column_id);
         }
         SchemaOp::ArchiveRelation { relation_id } => {
-            report.affected_formulas = dag.formulas_referencing_relation(*relation_id);
+            let mut formulas = dag.formulas_referencing_relation(*relation_id);
+            if let Some(rel) = catalog.relations.iter().find(|r| r.id == *relation_id) {
+                for fcid in
+                    dag.formulas_referencing_column(rel.source_table_id, rel.source_column_id)
+                {
+                    if !formulas.contains(&fcid) {
+                        formulas.push(fcid);
+                    }
+                }
+            }
+            report.affected_formulas = formulas;
         }
         SchemaOp::ArchiveTable { table_id }
         | SchemaOp::PurgeTable { table_id, .. }
         | SchemaOp::RenameTableApi { table_id, .. } => {
-            report.affected_formulas = dag.formulas_referencing_table(*table_id);
+            let mut formulas = dag.formulas_referencing_table(*table_id);
+            for rel in &catalog.relations {
+                if rel.archived_at.is_none()
+                    && rel.target_table_id == *table_id
+                    && rel.source_table_id != *table_id
+                {
+                    for fcid in active_local_formulas_referencing_column(
+                        &catalog,
+                        rel.source_table_id,
+                        rel.source_column_id,
+                    ) {
+                        if !formulas.contains(&fcid) {
+                            formulas.push(fcid);
+                        }
+                    }
+                }
+            }
+            report.affected_formulas = formulas;
             report.affected_scripts = catalog
                 .scripts
                 .iter()

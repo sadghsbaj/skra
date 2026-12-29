@@ -51,8 +51,9 @@ pub struct MergeOutcome {
 
 /// Deterministically merges two concurrent operations targeting the same cell.
 ///
-/// The operation with the greater [`HlcTimestamp`] wins; if both timestamps are equal
-/// and payloads match, no conflict entry is recorded.
+/// The operation with the greater `(HlcTimestamp, value)` tuple wins so merging remains strictly
+/// commutative even when distinct payloads share an identical HLC; if both operations are
+/// identical, no conflict entry is recorded.
 #[must_use]
 pub fn resolve_lww(local: CellOp, remote: CellOp) -> MergeOutcome {
     if local == remote {
@@ -62,7 +63,7 @@ pub fn resolve_lww(local: CellOp, remote: CellOp) -> MergeOutcome {
         };
     }
 
-    if remote.hlc > local.hlc {
+    if (&remote.hlc, &remote.value) > (&local.hlc, &local.value) {
         MergeOutcome {
             winner: remote,
             superseded: Some(local),
@@ -108,5 +109,29 @@ mod tests {
         assert_eq!(ab.winner, ba.winner);
         assert_eq!(ab.winner, b);
         assert_eq!(ab.superseded, Some(a));
+    }
+
+    #[test]
+    fn resolve_lww_is_commutative_when_hlc_equal_and_values_differ() {
+        let Some(a) = sample_op(1_000, 0, "same-node", "Alpha") else {
+            return;
+        };
+        let Some(b) = sample_op(1_000, 0, "same-node", "Beta") else {
+            return;
+        };
+        let mut c = a.clone();
+        c.value = None;
+
+        let ab = resolve_lww(a.clone(), b.clone());
+        let ba = resolve_lww(b.clone(), a.clone());
+        assert_eq!(ab, ba);
+        assert_eq!(ab.winner, b);
+        assert_eq!(ab.superseded, Some(a.clone()));
+
+        let ac = resolve_lww(a.clone(), c.clone());
+        let ca = resolve_lww(c.clone(), a.clone());
+        assert_eq!(ac, ca);
+        assert_eq!(ac.winner, a);
+        assert_eq!(ac.superseded, Some(c));
     }
 }

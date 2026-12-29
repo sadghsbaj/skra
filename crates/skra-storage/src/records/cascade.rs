@@ -30,13 +30,14 @@ pub(crate) fn soft_delete_record(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut forward_actions: Vec<UndoAction> = Vec::new();
     let mut inverse_actions: Vec<UndoAction> = Vec::new();
-    let soft_warnings_created = soft_delete_record_in_tx(
+    let soft_warnings_created = soft_delete_record_with_budget_in_tx(
         &tx,
         table_id,
         record_id,
         &mut forward_actions,
         &mut inverse_actions,
         0,
+        None,
     )?;
 
     // Reverse inverse order so parent records are restored BEFORE child FK/link/issue restorations.
@@ -62,14 +63,15 @@ pub(crate) fn soft_delete_record(
 }
 
 /// Soft-deletes a record inside an active SQLite transaction (shared with Stage-2 script host).
-#[allow(clippy::too_many_lines)]
-pub(crate) fn soft_delete_record_in_tx(
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(crate) fn soft_delete_record_with_budget_in_tx(
     tx: &Connection,
     table_id: TableId,
     record_id: RecordId,
     forward_actions: &mut Vec<UndoAction>,
     inverse_actions: &mut Vec<UndoAction>,
     trigger_depth: usize,
+    script_budget: Option<&skra_script::ScriptExecutionBudget>,
 ) -> Result<u64, StorageError> {
     let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
@@ -155,7 +157,21 @@ pub(crate) fn soft_delete_record_in_tx(
         soft_warnings_created = soft_warnings_created.saturating_add(cw);
     }
 
-    // Fire AfterUpdate triggers on surviving SetNull children, then AfterSoftDelete on deleted rows.
+    // Fire AfterUpdate triggers on surviving SetNull children, then AfterSoftDelete on deleted rows,
+    // sharing ONE transaction-wide ScriptExecutionBudget so cascades cannot multiply trigger limits.
+    let owned_budget;
+    let active_budget = if let Some(b) = script_budget {
+        b
+    } else {
+        owned_budget = skra_script::ScriptExecutionBudget::new(
+            skra_script::ScriptLimits::action_default(),
+            skra_script::MAX_SCRIPT_OPS_PER_RUN,
+            skra_script::DEFAULT_MAX_TRIGGERS_PER_TX,
+            None,
+        );
+        &owned_budget
+    };
+
     for &(child_tbl, child_rid) in &updated_children {
         crate::script_host::fire_record_triggers(
             tx,
@@ -166,6 +182,7 @@ pub(crate) fn soft_delete_record_in_tx(
             inverse_actions,
             &mut soft_warnings_created,
             trigger_depth,
+            Some(active_budget),
         )?;
     }
 
@@ -179,6 +196,7 @@ pub(crate) fn soft_delete_record_in_tx(
             inverse_actions,
             &mut soft_warnings_created,
             trigger_depth,
+            Some(active_budget),
         )?;
     }
 
@@ -528,13 +546,25 @@ pub(crate) fn restore_record(
     record_id: RecordId,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let table = catalog::load_table(&tx, table_id)?;
+    let outcome = restore_record_in_tx(&tx, table_id, record_id)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Restores a previously soft-deleted record inside an active SQLite transaction (shared with
+/// atomic conflict resolution).
+pub(crate) fn restore_record_in_tx(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+) -> Result<CommandOutcome, StorageError> {
+    let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
         });
     }
-    let rec = get_record(&tx, table_id, record_id, true)?.ok_or(StorageError::RecordNotFound {
+    let rec = get_record(tx, table_id, record_id, true)?.ok_or(StorageError::RecordNotFound {
         table_id,
         record_id,
     })?;
@@ -544,10 +574,10 @@ pub(crate) fn restore_record(
         });
     }
 
-    let cols = active_physical_columns(&tx, table_id)?;
-    let (_, soft_warnings) = validate_and_encode_row(&tx, &table, &cols, record_id, &rec.values)?;
+    let cols = active_physical_columns(tx, table_id)?;
+    let (_, soft_warnings) = validate_and_encode_row(tx, &table, &cols, record_id, &rec.values)?;
 
-    apply_restore_raw(&tx, table_id, record_id)?;
+    apply_restore_raw(tx, table_id, record_id)?;
 
     // Preserve any `type_conversion` Quarantine rows created before or while in trash!
     tx.execute(
@@ -565,7 +595,7 @@ pub(crate) fn restore_record(
         .collect();
     for issue in &saved_warnings {
         catalog::upsert_cell_issue(
-            &tx,
+            tx,
             issue.table_id,
             issue.record_id,
             issue.column_id,
@@ -603,13 +633,12 @@ pub(crate) fn restore_record(
         },
     ];
 
-    let tx_id = record_undo_tx(&tx, "record.restore", &forward, &inverse)?;
+    let tx_id = record_undo_tx(tx, "record.restore", &forward, &inverse)?;
     let (local_fw, _) =
-        crate::formulas::recompute_record_formulas(&tx, table_id, record_id, None, None)?;
+        crate::formulas::recompute_record_formulas(tx, table_id, record_id, None, None)?;
     let cross_fw =
-        crate::formulas::recompute_cross_table_formulas(&tx, table_id, record_id, None, &[])?;
-    crate::fts::upsert_record_fts(&tx, table_id, record_id)?;
-    tx.commit()?;
+        crate::formulas::recompute_cross_table_formulas(tx, table_id, record_id, None, &[])?;
+    crate::fts::upsert_record_fts(tx, table_id, record_id)?;
 
     Ok(CommandOutcome {
         tx_id: Some(tx_id),

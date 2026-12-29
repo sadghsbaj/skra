@@ -188,16 +188,16 @@ impl FormulaDag {
                                 }
                             }
                             None => {
-                                if let Some(remote_formulas) =
-                                    formulas_by_table.get(remote_table_id)
+                                // Skip intra-table edges for whole-row self-referencing relations
+                                // (e.g. `rel.children` on a tree table) so multiple formulas on
+                                // the same table referencing `rel.children` do not create
+                                // spurious mutual edges and false-positive `CycleDetected` errors.
+                                if *remote_table_id != node.table_id
+                                    && let Some(remote_formulas) =
+                                        formulas_by_table.get(remote_table_id)
                                 {
                                     for &rf in remote_formulas {
                                         let dep_key = (*remote_table_id, rf);
-                                        // Allow self-referencing table `rel.*` / bare `row.parent`
-                                        // (e.g. `rel.children.length`, `row.parent !== null`).
-                                        if dep_key == node_key {
-                                            continue;
-                                        }
                                         if adj.entry(dep_key).or_default().insert(node_key)
                                             && let Some(d) = in_degree.get_mut(&node_key)
                                         {

@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use rusqlite::Connection;
 use skra_model::{
-    CatalogSnapshot, CellIssue, CellValue, ColumnDef, ColumnId, FieldType, IssueId, IssueKind,
-    IssueSeverity, QueryContext, TableId,
+    CatalogSnapshot, CellIssue, CellValue, ColumnDef, ColumnId, FieldType, FormulaDep, IssueId,
+    IssueKind, IssueSeverity, QueryContext, RelationDirection, RelationKind, TableId,
 };
 use skra_script::{FormulaDag, QuickJsRuntime, ScriptCancelToken, ScriptError, ScriptLimits};
 use skra_storage::codec::{build_formula_row_input, load_record_readonly};
@@ -74,17 +74,62 @@ pub(crate) fn evaluate_volatile_formulas_for_page(
         .as_ref()
         .map(|t| ScriptCancelToken::from_arc(t.raw_flag()));
 
-    // Load authoritative full records for the bounded viewport (<= MAX_PAGE_SIZE) so volatile
-    // formulas see every declared dependency even when `spec.columns` omits some columns.
+    // Only fetch full records from SQLite when the projected viewport row is missing a local
+    // column required by one of the volatile formulas (eliminates 3*N N+1 queries on default views!).
+    let mut required_local_cols: HashSet<ColumnId> = HashSet::new();
+    for &cid in &eval_order {
+        if let Some(&col) = col_by_id.get(&cid)
+            && let Some(ref fcfg) = col.type_config.formula
+        {
+            for dep in &fcfg.dependencies {
+                match dep {
+                    FormulaDep::LocalColumn { column_id } if !eval_order.contains(column_id) => {
+                        required_local_cols.insert(*column_id);
+                    }
+                    FormulaDep::RelationColumn {
+                        relation_id,
+                        direction: RelationDirection::Forward,
+                        ..
+                    } => {
+                        if let Some(rel) = catalog
+                            .relations
+                            .iter()
+                            .find(|r| r.id == *relation_id && r.archived_at.is_none())
+                            && matches!(
+                                rel.kind,
+                                RelationKind::Reference1ToN | RelationKind::Composition1ToN
+                            )
+                        {
+                            required_local_cols.insert(rel.source_column_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let mut full_records = Vec::with_capacity(rows.len());
     for row in rows.iter() {
-        let full = load_record_readonly(conn, table_id, row.record.id, true)?
-            .unwrap_or_else(|| row.record.clone());
+        let needs_reload = required_local_cols
+            .iter()
+            .any(|cid| !row.record.values.contains_key(cid));
+        let full = if needs_reload {
+            load_record_readonly(conn, table_id, row.record.id, true)?
+                .unwrap_or_else(|| row.record.clone())
+        } else {
+            row.record.clone()
+        };
         full_records.push(full);
     }
 
     let rt = QuickJsRuntime::new();
     let base_limits = ScriptLimits::formula_default();
+    let batch_deadline = if opts.timeout_ms > 0 {
+        query_start.checked_add(std::time::Duration::from_millis(opts.timeout_ms))
+    } else {
+        None
+    };
 
     for col_id in eval_order {
         if script_cancel
@@ -126,7 +171,7 @@ pub(crate) fn evaluate_volatile_formulas_for_page(
         }
 
         let batch = rt
-            .eval_formula_batch(
+            .eval_formula_batch_with_deadline(
                 &fcfg.source,
                 &inputs,
                 fcfg.result_type,
@@ -134,6 +179,7 @@ pub(crate) fn evaluate_volatile_formulas_for_page(
                 ctx,
                 limits,
                 script_cancel.as_ref(),
+                batch_deadline,
             )
             .map_err(|err| match err {
                 ScriptError::Cancelled => QueryError::Cancelled,

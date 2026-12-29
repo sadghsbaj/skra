@@ -46,7 +46,16 @@ fn cmd_sync_keygen(args: &[String]) -> Result<ExitCode, String> {
     if let Some(path) = out_path {
         key.write_to_new_file(&path)
             .map_err(|e| format!("failed writing key file {}: {e}", path.display()))?;
+        #[cfg(unix)]
         println!("Wrote 256-bit sync key to {} (mode 0600).", path.display());
+        #[cfg(not(unix))]
+        {
+            println!("Wrote 256-bit sync key to {}.", path.display());
+            eprintln!(
+                "warning: restrict OS file permissions on {} so only your user account can read it",
+                path.display()
+            );
+        }
     } else {
         let encoded = key.to_base64();
         println!("{}", *encoded);
@@ -238,6 +247,8 @@ fn cmd_sync_folder(args: &[String]) -> Result<ExitCode, String> {
     let sync_dir = sync_dir.ok_or(USAGE)?;
     let key_file = key_file.ok_or(USAGE)?;
 
+    validate_sync_folder_paths(&dir, &sync_dir, &key_file)?;
+
     let (key, insecure_perms) = SyncKey::read_from_file(&key_file)
         .map_err(|e| format!("failed reading key file {}: {e}", key_file.display()))?;
     if insecure_perms {
@@ -253,12 +264,6 @@ fn cmd_sync_folder(args: &[String]) -> Result<ExitCode, String> {
     }
 
     let backend = LocalFolderBackend::open(&sync_dir).map_err(|e| e.to_string())?;
-    if paths_overlap(&dir, &sync_dir) {
-        return Err(
-            "--sync-dir must not overlap the live database directory (keep sync store separate)"
-                .to_owned(),
-        );
-    }
 
     let policy = SyncPolicy {
         blob_mode: if lazy_blobs {
@@ -293,12 +298,101 @@ fn cmd_sync_folder(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let Ok(ca) = std::fs::canonicalize(a) else {
-        return false;
+fn validate_sync_folder_paths(dir: &Path, sync_dir: &Path, key_file: &Path) -> Result<(), String> {
+    let canon_dir = resolve_canonical_path(dir)?;
+    let canon_sync = resolve_canonical_path(sync_dir)?;
+    if canon_dir.starts_with(&canon_sync) || canon_sync.starts_with(&canon_dir) {
+        return Err(
+            "--sync-dir must not overlap the live database directory (keep sync store separate)"
+                .to_owned(),
+        );
+    }
+
+    let canon_key = resolve_canonical_path(key_file)?;
+    if canon_key.starts_with(&canon_sync) {
+        return Err(
+            "--key-file must not be stored inside --sync-dir (never store plaintext keys inside the sync store)"
+                .to_owned(),
+        );
+    }
+    if let Some(key_parent) = key_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let canon_key_parent = resolve_canonical_path(key_parent)?;
+        if canon_key_parent.starts_with(&canon_sync) {
+            return Err(
+                "--key-file must not be stored inside --sync-dir (never store plaintext keys inside the sync store)"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `path` to a canonical absolute path by canonicalizing the nearest existing
+/// ancestor (resolving symlinks and `..`) and joining any remaining non-existent tail.
+///
+/// Fails closed (`Err`) on empty paths or any I/O error other than `NotFound`.
+pub(crate) fn resolve_canonical_path(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
+        return Err("path cannot be empty".to_owned());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed resolving current working directory: {e}"))?
+            .join(path)
     };
-    let Ok(cb) = std::fs::canonicalize(b) else {
-        return false;
-    };
-    ca.starts_with(&cb) || cb.starts_with(&ca)
+
+    let mut resolved = PathBuf::new();
+    let mut diverged = false;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if !diverged {
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canon) => resolved = canon,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            diverged = true;
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "failed canonicalizing path {}: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Component::ParentDir => {
+                if diverged {
+                    resolved.pop();
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canon) => {
+                            resolved = canon;
+                            diverged = false;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(format!(
+                                "failed canonicalizing path {}: {e}",
+                                path.display()
+                            ));
+                        }
+                    }
+                } else {
+                    resolved.push("..");
+                    resolved = std::fs::canonicalize(&resolved).map_err(|e| {
+                        format!("failed canonicalizing path {}: {e}", path.display())
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }

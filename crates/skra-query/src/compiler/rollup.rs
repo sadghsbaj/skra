@@ -10,7 +10,7 @@ use skra_model::{
 use super::filter::compile_filter_expr;
 use super::{
     CompileState, CompiledRollupMeta, MAX_FILTER_DEPTH, MAX_FILTER_NODES, MAX_ROLLUP_LOOKUP_LIST,
-    validate_physical_ident,
+    effective_sql_field_type, validate_physical_ident,
 };
 use crate::error::QueryError;
 
@@ -76,6 +76,30 @@ pub(super) struct ValidatedRollup<'a> {
     pub(super) rel: &'a RelationDef,
     pub(super) remote_table: &'a TableDef,
     pub(super) target_col: Option<&'a ColumnDef>,
+    pub(super) target_field_type: Option<FieldType>,
+    pub(super) target_decimal_scale: u8,
+}
+
+pub(super) struct CompiledPreaggRollup {
+    pub(super) cte_def: Option<String>,
+    pub(super) join_sql: String,
+    pub(super) meta: CompiledRollupMeta,
+    pub(super) expr_sql: String,
+}
+
+fn build_rollup_meta(column_id: ColumnId, vr: &ValidatedRollup<'_>) -> CompiledRollupMeta {
+    let target_type_config = vr.target_col.map(|c| {
+        let mut cfg = c.type_config.clone();
+        cfg.decimal_scale = vr.target_decimal_scale;
+        Box::new(cfg)
+    });
+    CompiledRollupMeta {
+        column_id,
+        agg: vr.config.agg,
+        target_field_type: vr.target_field_type,
+        target_decimal_scale: vr.target_decimal_scale,
+        target_type_config,
+    }
 }
 
 pub(super) fn validate_rollup_column<'a>(
@@ -112,8 +136,8 @@ pub(super) fn validate_rollup_column<'a>(
     };
     let remote_table = st.active_table(remote_table_id)?;
 
-    let target_col = if config.agg == RollupAgg::Count {
-        None
+    let (target_col, target_field_type, target_decimal_scale) = if config.agg == RollupAgg::Count {
+        (None, None, 0)
     } else {
         let tcid = config
             .target_column_id
@@ -121,31 +145,33 @@ pub(super) fn validate_rollup_column<'a>(
                 detail: "rollup aggregation requires target_column_id".to_owned(),
             })?;
         let tc = st.active_column(remote_table.id, tcid)?;
-        if !tc.field_type.has_physical_column()
-            || matches!(tc.field_type, FieldType::Rollup | FieldType::Formula)
-        {
+        if !tc.field_type.has_physical_column() || tc.field_type == FieldType::Rollup {
             return Err(QueryError::InvalidRollup {
                 detail: format!("rollup target column cannot be {}", tc.field_type.as_tag()),
             });
         }
+        let (eff_ft, eff_scale) =
+            effective_sql_field_type(tc).map_err(|err| QueryError::InvalidRollup {
+                detail: err.to_string(),
+            })?;
         if matches!(config.agg, RollupAgg::Sum | RollupAgg::Avg)
             && !matches!(
-                tc.field_type,
+                eff_ft,
                 FieldType::Integer | FieldType::Decimal | FieldType::Float | FieldType::Duration
             )
         {
             return Err(QueryError::InvalidRollup {
-                detail: format!("SUM/AVG rollup unsupported on {}", tc.field_type.as_tag()),
+                detail: format!("SUM/AVG rollup unsupported on {}", eff_ft.as_tag()),
             });
         }
         if matches!(config.agg, RollupAgg::Min | RollupAgg::Max)
-            && tc.field_type == FieldType::Relation1ToN
+            && eff_ft == FieldType::Relation1ToN
         {
             return Err(QueryError::InvalidRollup {
                 detail: "MIN/MAX rollup unsupported on Relation1ToN".to_owned(),
             });
         }
-        Some(tc)
+        (Some(tc), Some(eff_ft), eff_scale)
     };
 
     Ok(ValidatedRollup {
@@ -153,6 +179,8 @@ pub(super) fn validate_rollup_column<'a>(
         rel,
         remote_table,
         target_col,
+        target_field_type,
+        target_decimal_scale,
     })
 }
 
@@ -160,6 +188,7 @@ fn rollup_agg_sql_expr(
     agg: RollupAgg,
     remote_alias: &str,
     target_col: Option<&ColumnDef>,
+    target_field_type: Option<FieldType>,
 ) -> Result<String, QueryError> {
     if agg == RollupAgg::Count {
         return Ok("COUNT(*)".to_owned());
@@ -172,25 +201,25 @@ fn rollup_agg_sql_expr(
 
     Ok(match agg {
         RollupAgg::Count => "COUNT(*)".to_owned(),
-        RollupAgg::CountNonEmpty => match tc.field_type {
-            FieldType::Text => {
+        RollupAgg::CountNonEmpty => match target_field_type {
+            Some(FieldType::Text) => {
                 format!(
                     "COALESCE(SUM(CASE WHEN {col_expr} IS NOT NULL AND {col_expr} != '' THEN 1 ELSE 0 END), 0)"
                 )
             }
-            FieldType::MultiSelect | FieldType::Attachment => {
+            Some(FieldType::MultiSelect | FieldType::Attachment) => {
                 format!(
                     "COALESCE(SUM(CASE WHEN {col_expr} IS NOT NULL AND {col_expr} != '[]' AND {col_expr} != '' THEN 1 ELSE 0 END), 0)"
                 )
             }
             _ => format!("COUNT({col_expr})"),
         },
-        RollupAgg::Sum => match tc.field_type {
-            FieldType::Float => format!("SUM({col_expr})"),
+        RollupAgg::Sum => match target_field_type {
+            Some(FieldType::Float) => format!("SUM({col_expr})"),
             _ => format!("skra_dec_sum({col_expr})"),
         },
-        RollupAgg::Avg => match tc.field_type {
-            FieldType::Float => format!("AVG({col_expr})"),
+        RollupAgg::Avg => match target_field_type {
+            Some(FieldType::Float) => format!("AVG({col_expr})"),
             _ => format!("skra_dec_avg({col_expr})"),
         },
         RollupAgg::Min => format!("MIN({col_expr})"),
@@ -200,15 +229,14 @@ fn rollup_agg_sql_expr(
     })
 }
 
-/// Mode B: Pre-aggregated CTE grouped by owning table `_id`.
+/// Mode B: Pre-aggregated CTE (or direct `LEFT JOIN` for Forward 1:N) bound to owning table `t`.
 #[allow(clippy::too_many_lines)]
 pub(super) fn compile_rollup_preagg_cte(
     st: &mut CompileState<'_>,
     table_id: TableId,
     col: &ColumnDef,
     cte_idx: usize,
-    include_deleted: bool,
-) -> Result<(String, CompiledRollupMeta, String), QueryError> {
+) -> Result<CompiledPreaggRollup, QueryError> {
     let vr = validate_rollup_column(st, table_id, col)?;
     let remote_q = validate_physical_ident(&vr.remote_table.physical_name)?;
     let ra = st.next_alias("_rr");
@@ -221,7 +249,83 @@ pub(super) fn compile_rollup_preagg_cte(
         sub_where.push(format!("({f_sql})"));
     }
 
-    let agg_expr = rollup_agg_sql_expr(vr.config.agg, &ra, vr.target_col)?;
+    let meta = build_rollup_meta(col.id, &vr);
+
+    // Forward 1:N joins at most 1 remote row per owning row via PRIMARY KEY `_id`,
+    // so we compile a direct `LEFT JOIN` instead of a full-table self-join CTE + `GROUP BY`.
+    if matches!(
+        (vr.rel.kind, vr.config.direction),
+        (
+            RelationKind::Reference1ToN | RelationKind::Composition1ToN,
+            RelationDirection::Forward
+        )
+    ) {
+        if matches!(vr.config.agg, RollupAgg::LookupList) {
+            return Err(QueryError::InvalidRollup {
+                detail: "LookupList rollup cannot be filtered or sorted directly".to_owned(),
+            });
+        }
+        let fk_col = st.active_column(vr.rel.source_table_id, vr.rel.source_column_id)?;
+        let fk_q = validate_physical_ident(&fk_col.physical_name)?;
+        let join_sql = format!(
+            "LEFT JOIN {remote_q} AS {ra} ON {ra}._id = t.{fk_q} AND {}",
+            sub_where.join(" AND ")
+        );
+        let expr_sql = match vr.config.agg {
+            RollupAgg::Count => format!("CASE WHEN {ra}._id IS NOT NULL THEN 1 ELSE 0 END"),
+            RollupAgg::CountNonEmpty => {
+                let tc = vr.target_col.ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target column for rollup".to_owned(),
+                })?;
+                let tcq = validate_physical_ident(&tc.physical_name)?;
+                let col_expr = format!("{ra}.{tcq}");
+                match vr.target_field_type {
+                    Some(FieldType::Text) => {
+                        format!(
+                            "CASE WHEN {col_expr} IS NOT NULL AND {col_expr} != '' THEN 1 ELSE 0 END"
+                        )
+                    }
+                    Some(FieldType::MultiSelect | FieldType::Attachment) => {
+                        format!(
+                            "CASE WHEN {col_expr} IS NOT NULL AND {col_expr} != '[]' AND {col_expr} != '' THEN 1 ELSE 0 END"
+                        )
+                    }
+                    _ => format!("CASE WHEN {col_expr} IS NOT NULL THEN 1 ELSE 0 END"),
+                }
+            }
+            RollupAgg::Sum | RollupAgg::Avg => {
+                let tc = vr.target_col.ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target column for rollup".to_owned(),
+                })?;
+                let tcq = validate_physical_ident(&tc.physical_name)?;
+                let col_expr = format!("{ra}.{tcq}");
+                match vr.target_field_type {
+                    Some(FieldType::Float) => format!("CAST({col_expr} AS REAL)"),
+                    _ => format!("skra_encode_i128({col_expr})"),
+                }
+            }
+            RollupAgg::Min | RollupAgg::Max | RollupAgg::LookupSingle => {
+                let tc = vr.target_col.ok_or_else(|| QueryError::InvalidRollup {
+                    detail: "missing target column for rollup".to_owned(),
+                })?;
+                let tcq = validate_physical_ident(&tc.physical_name)?;
+                format!("{ra}.{tcq}")
+            }
+            RollupAgg::LookupList => {
+                return Err(QueryError::InvalidRollup {
+                    detail: "LookupList rollup cannot be filtered or sorted directly".to_owned(),
+                });
+            }
+        };
+        return Ok(CompiledPreaggRollup {
+            cte_def: None,
+            join_sql,
+            meta,
+            expr_sql,
+        });
+    }
+
+    let agg_expr = rollup_agg_sql_expr(vr.config.agg, &ra, vr.target_col, vr.target_field_type)?;
     let cte_sql = match (vr.rel.kind, vr.config.direction) {
         (
             RelationKind::Reference1ToN | RelationKind::Composition1ToN,
@@ -243,35 +347,6 @@ pub(super) fn compile_rollup_preagg_cte(
                 "SELECT {ra}.{fk_q} AS _key, {agg_expr} AS _val FROM {remote_q} AS {ra} WHERE {} GROUP BY {ra}.{fk_q}",
                 sub_where.join(" AND ")
             )
-        }
-        (
-            RelationKind::Reference1ToN | RelationKind::Composition1ToN,
-            RelationDirection::Forward,
-        ) => {
-            let own_table = st.active_table(table_id)?;
-            let own_q = validate_physical_ident(&own_table.physical_name)?;
-            let fk_col = st.active_column(vr.rel.source_table_id, vr.rel.source_column_id)?;
-            let fk_q = validate_physical_ident(&fk_col.physical_name)?;
-            let oa = st.next_alias("_ro");
-            if matches!(vr.config.agg, RollupAgg::LookupList) {
-                return Err(QueryError::InvalidRollup {
-                    detail: "LookupList rollup cannot be filtered or sorted directly".to_owned(),
-                });
-            }
-            if !include_deleted {
-                sub_where.insert(0, format!("{oa}._deleted_at IS NULL"));
-            }
-            if vr.config.agg == RollupAgg::LookupSingle {
-                format!(
-                    "SELECT {oa}._id AS _key, {agg_expr} AS _val FROM {own_q} AS {oa} JOIN {remote_q} AS {ra} ON {ra}._id = {oa}.{fk_q} WHERE {}",
-                    sub_where.join(" AND ")
-                )
-            } else {
-                format!(
-                    "SELECT {oa}._id AS _key, {agg_expr} AS _val FROM {own_q} AS {oa} JOIN {remote_q} AS {ra} ON {ra}._id = {oa}.{fk_q} WHERE {} GROUP BY {oa}._id",
-                    sub_where.join(" AND ")
-                )
-            }
         }
         (RelationKind::ManyToMany, dir) => {
             if matches!(
@@ -300,24 +375,29 @@ pub(super) fn compile_rollup_preagg_cte(
                 sub_where.join(" AND ")
             )
         }
-    };
-
-    let meta = CompiledRollupMeta {
-        column_id: col.id,
-        agg: vr.config.agg,
-        target_field_type: vr.target_col.map(|c| c.field_type),
-        target_decimal_scale: vr.target_col.map_or(0, |c| c.type_config.decimal_scale),
-        target_type_config: vr.target_col.map(|c| Box::new(c.type_config.clone())),
+        (
+            RelationKind::Reference1ToN | RelationKind::Composition1ToN,
+            RelationDirection::Forward,
+        ) => {
+            return Err(QueryError::InvalidRollup {
+                detail: "unexpected forward 1:N fallback".to_owned(),
+            });
+        }
     };
 
     let cte_name = format!("_rollup_{cte_idx}");
-    let outer_expr = if matches!(vr.config.agg, RollupAgg::Count | RollupAgg::CountNonEmpty) {
+    let expr_sql = if matches!(vr.config.agg, RollupAgg::Count | RollupAgg::CountNonEmpty) {
         format!("COALESCE({cte_name}._val, 0)")
     } else {
         format!("{cte_name}._val")
     };
 
-    Ok((cte_sql, meta, outer_expr))
+    Ok(CompiledPreaggRollup {
+        cte_def: Some(format!("{cte_name} AS ({cte_sql})")),
+        join_sql: format!("LEFT JOIN {cte_name} ON {cte_name}._key = t._id"),
+        meta,
+        expr_sql,
+    })
 }
 
 /// Mode A: Late-materialized correlated subquery evaluated only for rows in `_page`.
@@ -402,7 +482,7 @@ pub(super) fn compile_rollup_correlated_subquery(
             })?;
             let tcq = validate_physical_ident(&tc.physical_name)?;
             // `json_group_array` rejects raw SQLite BLOBs, so hex-encode Relation1ToN UUID bytes.
-            let proj = if tc.field_type == FieldType::Relation1ToN {
+            let proj = if vr.target_field_type == Some(FieldType::Relation1ToN) {
                 format!("CASE WHEN {ra}.{tcq} IS NOT NULL THEN lower(hex({ra}.{tcq})) END")
             } else {
                 format!("{ra}.{tcq}")
@@ -413,7 +493,7 @@ pub(super) fn compile_rollup_correlated_subquery(
             )
         }
         other => {
-            let agg_expr = rollup_agg_sql_expr(other, &ra, vr.target_col)?;
+            let agg_expr = rollup_agg_sql_expr(other, &ra, vr.target_col, vr.target_field_type)?;
             let raw = format!(
                 "SELECT {agg_expr} FROM {from_clause} WHERE {}",
                 sub_where.join(" AND ")
@@ -426,13 +506,7 @@ pub(super) fn compile_rollup_correlated_subquery(
         }
     };
 
-    let meta = CompiledRollupMeta {
-        column_id: col.id,
-        agg: vr.config.agg,
-        target_field_type: vr.target_col.map(|c| c.field_type),
-        target_decimal_scale: vr.target_col.map_or(0, |c| c.type_config.decimal_scale),
-        target_type_config: vr.target_col.map(|c| Box::new(c.type_config.clone())),
-    };
+    let meta = build_rollup_meta(col.id, &vr);
 
     Ok((sql, meta))
 }

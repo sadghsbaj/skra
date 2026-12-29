@@ -220,7 +220,8 @@ fn validate_sync_prefix(prefix: &str) -> Result<Vec<&str>, SyncError> {
 }
 
 /// Validates a directory/identifier segment: strictly lowercase ASCII `[a-z0-9_-]`,
-/// preventing dot-prefixes (`.skra-sync-*`), `.tmp` suffixes, and macOS/Windows case collisions.
+/// preventing dot-prefixes (`.skra-sync-*`), `.tmp` suffixes, macOS/Windows case collisions,
+/// and Windows reserved DOS device names (`con`, `prn`, `aux`, `nul`, `com1`..`com9`, `lpt1`..`lpt9`).
 fn validate_dir_segment(seg: &str, context: &str) -> Result<(), SyncError> {
     if seg.is_empty()
         || seg.len() > 128
@@ -235,7 +236,41 @@ fn validate_dir_segment(seg: &str, context: &str) -> Result<(), SyncError> {
             ),
         });
     }
+    if is_windows_reserved_device_name(seg) {
+        return Err(SyncError::PathInvalid {
+            path: context.to_owned(),
+            detail: format!("reserved Windows device name `{seg}` is forbidden"),
+        });
+    }
     Ok(())
+}
+
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    matches!(
+        seg,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 /// Validates a canonical `.enc` leaf filename (`<lowercase-alnum-dash-underscore>.enc`).
@@ -307,13 +342,18 @@ impl LocalFolderBackend {
         let mut cur = self.root.clone();
         for seg in segments {
             cur.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&cur)
-                && meta.file_type().is_symlink()
-            {
-                return Err(SyncError::PathInvalid {
-                    path: path.to_owned(),
-                    detail: "symlinks are forbidden inside sync backend directory".to_owned(),
-                });
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SyncError::PathInvalid {
+                        path: path.to_owned(),
+                        detail: "symlinks are forbidden inside sync backend directory".to_owned(),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(SyncError::Backend(format!("stat failed on {path}: {e}")));
+                }
             }
         }
         Ok(cur)
@@ -325,11 +365,19 @@ impl LocalFolderBackend {
         depth: usize,
         out: &mut Vec<String>,
     ) -> Result<(), SyncError> {
-        if depth > MAX_SYNC_WALK_DEPTH || !dir.exists() {
+        if depth > MAX_SYNC_WALK_DEPTH {
             return Ok(());
         }
-        let dir_meta = fs::symlink_metadata(dir)
-            .map_err(|e| SyncError::Backend(format!("stat failed on {}: {e}", dir.display())))?;
+        let dir_meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(SyncError::Backend(format!(
+                    "stat failed on {}: {e}",
+                    dir.display()
+                )));
+            }
+        };
         if dir_meta.file_type().is_symlink() {
             return Ok(());
         }
@@ -350,8 +398,15 @@ impl LocalFolderBackend {
             let entry =
                 entry_res.map_err(|e| SyncError::Backend(format!("dir entry failed: {e}")))?;
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(SyncError::Backend(format!(
+                        "stat failed on {}: {e}",
+                        path.display()
+                    )));
+                }
             };
             if meta.file_type().is_symlink() {
                 continue;
@@ -390,13 +445,18 @@ impl SyncBackend for LocalFolderBackend {
         let mut target = self.root.clone();
         for seg in &segs {
             target.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&target)
-                && meta.file_type().is_symlink()
-            {
-                return Err(SyncError::PathInvalid {
-                    path: prefix.to_owned(),
-                    detail: "symlinks are forbidden inside sync backend directory".to_owned(),
-                });
+            match fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SyncError::PathInvalid {
+                        path: prefix.to_owned(),
+                        detail: "symlinks are forbidden inside sync backend directory".to_owned(),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(SyncError::Backend(format!("stat failed on {prefix}: {e}")));
+                }
             }
         }
         let rel_base = segs.join("/");
@@ -415,7 +475,7 @@ impl SyncBackend for LocalFolderBackend {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
-        opts.custom_flags(libc_o_nofollow());
+        opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
 
         let file = match opts.open(&full) {
             Ok(f) => f,
@@ -503,60 +563,150 @@ impl SyncBackend for LocalFolderBackend {
 
     fn delete(&self, path: &str) -> Result<(), SyncError> {
         let full = self.resolve_checked(path)?;
-        if let Ok(meta) = fs::symlink_metadata(&full) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(SyncError::PathInvalid {
-                    path: path.to_owned(),
-                    detail: "refusing to delete non-regular file".to_owned(),
-                });
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(SyncError::Backend(format!("stat failed on {path}: {e}")));
             }
-            fs::remove_file(&full)
-                .map_err(|e| SyncError::Backend(format!("failed deleting {path}: {e}")))?;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(SyncError::PathInvalid {
+                path: path.to_owned(),
+                detail: "refusing to delete non-regular file".to_owned(),
+            });
         }
-        Ok(())
+        match fs::remove_file(&full) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(SyncError::Backend(format!("failed deleting {path}: {e}"))),
+        }
     }
 }
 
 /// Platform `O_NOFOLLOW` constant without adding a `libc` dependency (`#![forbid(unsafe_code)]`).
 #[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
+pub(crate) const fn libc_o_nofollow() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
-        target_os = "netbsd"
+        target_os = "netbsd",
+        target_os = "dragonfly"
     ))]
     {
         0x0100
     }
     #[cfg(all(
-        unix,
         not(any(
             target_os = "macos",
             target_os = "ios",
             target_os = "freebsd",
             target_os = "openbsd",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_os = "dragonfly"
         )),
-        any(target_arch = "aarch64", target_arch = "arm")
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
     ))]
     {
         0o100_000
     }
     #[cfg(all(
-        unix,
         not(any(
             target_os = "macos",
             target_os = "ios",
             target_os = "freebsd",
             target_os = "openbsd",
-            target_os = "netbsd"
+            target_os = "netbsd",
+            target_os = "dragonfly"
         )),
-        not(any(target_arch = "aarch64", target_arch = "arm"))
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        ))
     ))]
     {
         0o400_000
+    }
+}
+
+/// Platform `O_NONBLOCK` constant without adding a `libc` dependency (`#![forbid(unsafe_code)]`).
+#[cfg(unix)]
+pub(crate) const fn libc_o_nonblock() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4_000
     }
 }
 
@@ -626,6 +776,21 @@ impl SyncBackend for MemoryBackend {
         Ok(map.get(path).cloned())
     }
 
+    fn get_bounded(&self, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, SyncError> {
+        let _ = validate_sync_path(path)?;
+        let map = self
+            .objects
+            .lock()
+            .map_err(|_| SyncError::Backend("memory backend lock poisoned".to_owned()))?;
+        let Some(bytes) = map.get(path) else {
+            return Ok(None);
+        };
+        if bytes.len() > max_bytes {
+            return Err(SyncError::ObjectTooLarge { max_bytes });
+        }
+        Ok(Some(bytes.clone()))
+    }
+
     fn put_atomic(&self, path: &str, data: &[u8]) -> Result<(), SyncError> {
         let _ = validate_sync_path(path)?;
         let mut map = self
@@ -644,5 +809,65 @@ impl SyncBackend for MemoryBackend {
             .map_err(|_| SyncError::Backend("memory backend lock poisoned".to_owned()))?;
         map.remove(path);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_sync_path_rejects_windows_reserved_device_names() {
+        for reserved in [
+            "con", "prn", "aux", "nul", "com1", "com5", "com9", "lpt1", "lpt4", "lpt9",
+        ] {
+            let as_dir = format!("ops/{reserved}/00000000000000000001.enc");
+            assert!(
+                matches!(
+                    validate_sync_path(&as_dir),
+                    Err(SyncError::PathInvalid { .. })
+                ),
+                "expected reserved dir `{reserved}` to be rejected"
+            );
+            let as_stem = format!("checkpoints/{reserved}.enc");
+            assert!(
+                matches!(
+                    validate_sync_path(&as_stem),
+                    Err(SyncError::PathInvalid { .. })
+                ),
+                "expected reserved stem `{reserved}.enc` to be rejected"
+            );
+        }
+        // Non-reserved neighbors remain valid.
+        assert!(validate_sync_path("ops/console/00000000000000000001.enc").is_ok());
+        assert!(validate_sync_path("checkpoints/com10.enc").is_ok());
+        assert!(validate_sync_path("checkpoints/null.enc").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_folder_backend_get_bounded_rejects_fifo_without_blocking() {
+        let Ok(tmp) = tempfile::TempDir::new() else {
+            return;
+        };
+        let Ok(backend) = LocalFolderBackend::open(tmp.path()) else {
+            return;
+        };
+        let node_dir = tmp.path().join("ops").join("node1");
+        if fs::create_dir_all(&node_dir).is_err() {
+            return;
+        }
+        let fifo_path = node_dir.join("00000000000000000001.enc");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            return;
+        }
+        let res = backend.get_bounded("ops/node1/00000000000000000001.enc", 1_024);
+        assert!(
+            matches!(res, Err(SyncError::PathInvalid { .. })),
+            "expected PathInvalid on FIFO, got {res:?}"
+        );
     }
 }

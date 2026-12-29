@@ -2,12 +2,13 @@
 //! and graceful `FormulaError` issue logging for `skra-storage` (shared projection helper for `skra-query`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
 use skra_model::{
     CatalogSnapshot, CellValue, ColumnDef, ColumnId, FieldType, FormulaDep, IsoDate, IssueKind,
     IssueSeverity, Locale, QueryContext, Record, RecordId, RelationDirection, RelationId,
-    RelationKind, TableId, TypeConfig,
+    RelationKind, TableId,
 };
 use skra_script::{
     FormulaField, FormulaRelationInput, FormulaRowInput, MAX_FORMULA_REL_ROWS, QuickJsRuntime,
@@ -318,6 +319,23 @@ fn load_related_record_ids(
     }
 }
 
+/// Fast-path probe returning `false` when the database has zero active formula columns,
+/// avoiding unnecessary catalog loads and DAG construction on every record mutation.
+fn has_active_formula_columns(conn: &Connection) -> Result<bool, StorageError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM _skra_columns c
+            JOIN _skra_tables t ON t.table_id = c.table_id
+            WHERE c.field_type = 'formula'
+              AND c.archived_at IS NULL
+              AND t.archived_at IS NULL
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
 /// Incrementally recomputes materialized formula columns on a single active record in
 /// topological DAG order inside an existing SQLite transaction.
 ///
@@ -332,15 +350,24 @@ pub(crate) fn recompute_record_formulas(
     changed_cols: Option<&[ColumnId]>,
     explicit_formula_cols: Option<&[ColumnId]>,
 ) -> Result<(u64, bool), StorageError> {
-    let catalog = catalog::load_catalog(tx)?;
-    let dag = skra_script::FormulaDag::from_catalog(&catalog)?;
+    if let Some(explicit) = explicit_formula_cols {
+        if explicit.is_empty() {
+            return Ok((0, false));
+        }
+    } else if !has_active_formula_columns(tx)? {
+        return Ok((0, false));
+    }
 
+    let catalog = catalog::load_catalog(tx)?;
     let formula_cols: Vec<ColumnId> = if let Some(explicit) = explicit_formula_cols {
         explicit.to_vec()
-    } else if let Some(changed) = changed_cols {
-        dag.affected_local_formulas_topo(table_id, changed)
     } else {
-        dag.all_materialized_formulas_topo(table_id)
+        let dag = skra_script::FormulaDag::from_catalog(&catalog)?;
+        if let Some(changed) = changed_cols {
+            dag.affected_local_formulas_topo(table_id, changed)
+        } else {
+            dag.all_materialized_formulas_topo(table_id)
+        }
     };
 
     if formula_cols.is_empty() {
@@ -429,21 +456,19 @@ pub(crate) fn backfill_table_formulas(
     table_id: TableId,
     seed_formula_cols: &[ColumnId],
 ) -> Result<u64, StorageError> {
+    if seed_formula_cols.is_empty() || !has_active_formula_columns(tx)? {
+        return Ok(0);
+    }
     let catalog = catalog::load_catalog(tx)?;
     let dag = skra_script::FormulaDag::from_catalog(&catalog)?;
 
     // Expand seeds to include transitive downstream materialized formulas in topological order!
-    let mut to_recompute: Vec<ColumnId> = Vec::new();
     let mut seen = HashSet::new();
     for &c in seed_formula_cols {
-        if seen.insert(c) {
-            to_recompute.push(c);
-        }
+        seen.insert(c);
     }
     for dep in dag.affected_local_formulas_topo(table_id, seed_formula_cols) {
-        if seen.insert(dep) {
-            to_recompute.push(dep);
-        }
+        seen.insert(dep);
     }
     let ordered: Vec<ColumnId> = dag
         .all_materialized_formulas_topo(table_id)
@@ -462,6 +487,28 @@ pub(crate) fn backfill_table_formulas(
         return Ok(0);
     };
     let tbl_q = quote_ident(&table.physical_name);
+
+    // Null out materialized formula values on soft-deleted rows first so changing `result_type`
+    // never leaves stale incompatible values that break `get_record(..., true)` or `RestoreRecord`.
+    for &f_cid in &ordered {
+        if let Some(col) = catalog
+            .columns
+            .iter()
+            .find(|c| c.table_id == table_id && c.id == f_cid && c.archived_at.is_none())
+            && col
+                .type_config
+                .formula
+                .as_ref()
+                .is_some_and(|f| !f.volatile)
+        {
+            let col_q = quote_ident(&col.physical_name);
+            tx.execute(
+                &format!("UPDATE {tbl_q} SET {col_q} = NULL WHERE _deleted_at IS NOT NULL"),
+                [],
+            )?;
+        }
+    }
+
     let mut stmt = tx.prepare(&format!(
         "SELECT _id FROM {tbl_q} WHERE _deleted_at IS NULL ORDER BY _id ASC"
     ))?;
@@ -475,12 +522,14 @@ pub(crate) fn backfill_table_formulas(
     drop(stmt);
 
     if active_ids.is_empty() {
+        fts::rebuild_table_fts(tx, table_id)?;
         return Ok(0);
     }
 
     let rt = QuickJsRuntime::new();
     let qctx = materialization_query_context()?;
     let limits = ScriptLimits::formula_default();
+    let backfill_deadline = Instant::now().checked_add(Duration::from_secs(30));
     let mut total_warnings = 0u64;
 
     for f_cid in ordered {
@@ -509,7 +558,7 @@ pub(crate) fn backfill_table_formulas(
         }
         let inputs_only: Vec<FormulaRowInput> =
             batch_inputs.iter().map(|(_, inp)| inp.clone()).collect();
-        let outcomes = rt.eval_formula_batch(
+        let outcomes = rt.eval_formula_batch_with_deadline(
             &fcfg.source,
             &inputs_only,
             fcfg.result_type,
@@ -517,6 +566,7 @@ pub(crate) fn backfill_table_formulas(
             &qctx,
             limits,
             None,
+            backfill_deadline,
         )?;
 
         let col_q = quote_ident(&col.physical_name);
@@ -556,6 +606,9 @@ pub(crate) fn backfill_dependent_formulas_for_column(
     column_id: ColumnId,
     include_local: bool,
 ) -> Result<u64, StorageError> {
+    if !has_active_formula_columns(tx)? {
+        return Ok(0);
+    }
     let catalog = catalog::load_catalog(tx)?;
     let dag = skra_script::FormulaDag::from_catalog(&catalog)?;
     let mut warnings = 0u64;
@@ -582,6 +635,7 @@ pub(crate) fn backfill_dependent_formulas_for_column(
 
 /// Propagates 1-hop cross-table materialized formula recalculations after a record in
 /// `mutated_table_id` is inserted, updated, soft-deleted, restored, or linked/unlinked.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn recompute_cross_table_formulas(
     tx: &Connection,
     mutated_table_id: TableId,
@@ -589,6 +643,9 @@ pub(crate) fn recompute_cross_table_formulas(
     changed_cols: Option<&[ColumnId]>,
     extra_target_rows: &[(TableId, RecordId)],
 ) -> Result<u64, StorageError> {
+    if !has_active_formula_columns(tx)? {
+        return Ok(0);
+    }
     let catalog = catalog::load_catalog(tx)?;
     let dag = skra_script::FormulaDag::from_catalog(&catalog)?;
     let targets = dag.affected_cross_table_formulas(mutated_table_id, changed_cols);
@@ -596,6 +653,10 @@ pub(crate) fn recompute_cross_table_formulas(
         return Ok(0);
     }
 
+    let rt = QuickJsRuntime::new();
+    let qctx = materialization_query_context()?;
+    let limits = ScriptLimits::formula_default();
+    let batch_deadline = Instant::now().checked_add(Duration::from_millis(5_000));
     let mut warnings = 0u64;
     let lim = i64::try_from(MAX_CASCADE_RECALC_ROWS).unwrap_or(5_000);
 
@@ -604,6 +665,13 @@ pub(crate) fn recompute_cross_table_formulas(
             .relations
             .iter()
             .find(|r| r.id == target.relation_id && r.archived_at.is_none())
+        else {
+            continue;
+        };
+        let Some(formula_table) = catalog
+            .tables
+            .iter()
+            .find(|t| t.id == target.formula_table_id && t.archived_at.is_none())
         else {
             continue;
         };
@@ -634,18 +702,95 @@ pub(crate) fn recompute_cross_table_formulas(
             }
         }
 
+        if affected_rids.is_empty() {
+            continue;
+        }
+
+        let mut active_recs: Vec<Record> = Vec::with_capacity(affected_rids.len());
         for rid in affected_rids {
-            let (w, changed) = recompute_record_formulas(
-                tx,
-                target.formula_table_id,
-                rid,
-                None,
-                Some(&target.formula_columns),
-            )?;
-            warnings = warnings.saturating_add(w);
-            if changed {
-                fts::upsert_record_fts(tx, target.formula_table_id, rid)?;
+            if let Some(rec) = records::get_record(tx, target.formula_table_id, rid, false)? {
+                active_recs.push(rec);
             }
+        }
+        if active_recs.is_empty() {
+            continue;
+        }
+
+        let tbl_q = quote_ident(&formula_table.physical_name);
+        let mut changed_rids: HashSet<RecordId> = HashSet::new();
+
+        for &f_cid in &target.formula_columns {
+            let Some(col) = catalog.columns.iter().find(|c| {
+                c.table_id == target.formula_table_id && c.id == f_cid && c.archived_at.is_none()
+            }) else {
+                continue;
+            };
+            let Some(ref fcfg) = col.type_config.formula else {
+                continue;
+            };
+            if fcfg.volatile {
+                continue;
+            }
+
+            let mut inputs = Vec::with_capacity(active_recs.len());
+            for rec in &active_recs {
+                inputs.push(build_formula_row_input(
+                    tx,
+                    &catalog,
+                    target.formula_table_id,
+                    rec,
+                    &fcfg.dependencies,
+                )?);
+            }
+
+            let outcomes = rt.eval_formula_batch_with_deadline(
+                &fcfg.source,
+                &inputs,
+                fcfg.result_type,
+                fcfg.decimal_scale,
+                &qctx,
+                limits,
+                None,
+                batch_deadline,
+            )?;
+
+            let col_q = quote_ident(&col.physical_name);
+            let mut upd_stmt =
+                tx.prepare(&format!("UPDATE {tbl_q} SET {col_q} = ?1 WHERE _id = ?2"))?;
+            let mut null_stmt =
+                tx.prepare(&format!("UPDATE {tbl_q} SET {col_q} = NULL WHERE _id = ?1"))?;
+
+            for (rec, outcome) in active_recs.iter_mut().zip(outcomes) {
+                match outcome {
+                    Ok(val) => {
+                        let sql_val = encode_cell_value(&val, FieldType::Formula, &col.type_config)
+                            .map_err(|code| StorageError::CorruptedCatalog(format!("{code:?}")))?;
+                        upd_stmt.execute(params![sql_val, rec.id.as_bytes().as_slice()])?;
+                        clear_formula_error_issue(tx, target.formula_table_id, rec.id, f_cid)?;
+                        if rec.values.get(&f_cid) != Some(&val) {
+                            changed_rids.insert(rec.id);
+                        }
+                        rec.values.insert(f_cid, val);
+                    }
+                    Err(err) => {
+                        null_stmt.execute(params![rec.id.as_bytes().as_slice()])?;
+                        upsert_formula_error_issue(
+                            tx,
+                            target.formula_table_id,
+                            rec.id,
+                            f_cid,
+                            &err.to_string(),
+                        )?;
+                        rec.values.insert(f_cid, CellValue::Null);
+                        warnings = warnings.saturating_add(1);
+                        changed_rids.insert(rec.id);
+                    }
+                }
+            }
+        }
+
+        for rid in changed_rids {
+            fts::upsert_record_fts(tx, target.formula_table_id, rid)?;
         }
     }
 
@@ -780,22 +925,4 @@ fn upsert_formula_error_issue(
         IssueSeverity::Warning,
         &details_json,
     )
-}
-
-/// Ensures every non-volatile formula column on `table_id` has a clean `TypeConfig`
-/// when reading/encoding.
-#[allow(dead_code)]
-pub(crate) const fn formula_result_type_config(decimal_scale: u8) -> TypeConfig {
-    TypeConfig {
-        decimal_scale,
-        text_subtype: skra_model::TextSubtype::Plain,
-        currency_code: None,
-        timezone: None,
-        select_options: Vec::new(),
-        target_table_id: None,
-        relation_id: None,
-        formula_source: None,
-        formula: None,
-        rollup: None,
-    }
 }

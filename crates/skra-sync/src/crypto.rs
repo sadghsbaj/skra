@@ -86,9 +86,9 @@ impl SyncKey {
     /// Generates a fresh cryptographically secure 256-bit random key from OS entropy.
     #[must_use]
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        Self(bytes)
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(bytes.as_mut());
+        Self(*bytes)
     }
 
     /// Constructs a [`SyncKey`] from 32 raw bytes.
@@ -107,7 +107,9 @@ impl SyncKey {
     /// material is scrubbed from heap memory on drop.
     #[must_use]
     pub fn to_base64(&self) -> Zeroizing<String> {
-        Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0))
+        let mut out = Zeroizing::new(String::with_capacity(43));
+        URL_SAFE_NO_PAD.encode_string(self.0, &mut out);
+        out
     }
 
     /// Decodes a [`SyncKey`] from URL-safe Base64.
@@ -127,24 +129,51 @@ impl SyncKey {
                 .decode(trimmed)
                 .map_err(|e| SyncError::Crypto(format!("invalid base64 sync key: {e}")))?,
         );
-        let bytes: [u8; 32] = raw
-            .as_slice()
-            .try_into()
-            .map_err(|_| SyncError::Crypto("sync key must be exactly 32 bytes".to_owned()))?;
-        Ok(Self(bytes))
+        if raw.len() != 32 {
+            return Err(SyncError::Crypto(
+                "sync key must be exactly 32 bytes".to_owned(),
+            ));
+        }
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes.copy_from_slice(&raw);
+        Ok(Self(*bytes))
     }
 
     /// Safely reads a Base64-encoded [`SyncKey`] from a regular file (capped at 1 KiB, scrubbed
     /// on drop via [`Zeroizing`]). Returns `(key, insecure_permissions)` where `insecure_permissions`
     /// is `true` on Unix if group/other permission bits (`0o077`) are set.
     ///
+    /// Opens directly with `O_NOFOLLOW | O_NONBLOCK` on Unix and validates metadata via `fstat`
+    /// on the opened file descriptor to prevent TOCTOU symlink swaps and FIFO hangs.
+    ///
     /// # Errors
     /// Returns [`SyncError::Io`] or [`SyncError::Crypto`] if the path is not a regular file,
     /// exceeds 1 KiB, or does not contain a valid key.
     pub fn read_from_file(path: &std::path::Path) -> Result<(Self, bool), SyncError> {
         use std::io::Read as _;
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(
+                crate::backend::libc_o_nofollow() | crate::backend::libc_o_nonblock(),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let pre_meta = std::fs::symlink_metadata(path)?;
+            if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+                return Err(SyncError::Crypto(
+                    "sync key path must be a regular file (not a symlink or FIFO)".to_owned(),
+                ));
+            }
+        }
+
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
             return Err(SyncError::Crypto(
                 "sync key path must be a regular file (not a symlink or FIFO)".to_owned(),
             ));
@@ -162,9 +191,13 @@ impl SyncKey {
         #[cfg(not(unix))]
         let insecure_perms = false;
 
-        let file = std::fs::File::open(path)?;
-        let mut buf = Zeroizing::new(String::new());
+        let mut buf = Zeroizing::new(String::with_capacity(1_025));
         file.take(1_025).read_to_string(&mut buf)?;
+        if buf.len() > 1_024 {
+            return Err(SyncError::Crypto(
+                "sync key file exceeds maximum 1 KiB size".to_owned(),
+            ));
+        }
         let key = Self::from_base64(&buf)?;
         Ok((key, insecure_perms))
     }
@@ -525,9 +558,9 @@ pub fn decrypt_recovery_envelope(
             })?,
     );
     let db_id = DatabaseId::from_slice(&pt[0..16])?;
-    let mut key_bytes = [0u8; 32];
+    let mut key_bytes = Zeroizing::new([0u8; 32]);
     key_bytes.copy_from_slice(&pt[16..48]);
-    Ok((db_id, SyncKey::from_bytes(key_bytes)))
+    Ok((db_id, SyncKey::from_bytes(*key_bytes)))
 }
 
 /// Zero-knowledge device-pairing payload encoded for QR codes or desktop copy-paste
@@ -567,7 +600,12 @@ impl PairingPayload {
         ));
         let tag = blake3::keyed_hash(&mac_key, &buf);
         buf.extend_from_slice(&tag.as_bytes()[..16]);
-        Zeroizing::new(format!("{PAIRING_PREFIX}{}", URL_SAFE_NO_PAD.encode(&*buf)))
+        let mut out = Zeroizing::new(String::with_capacity(
+            PAIRING_PREFIX.len() + 200.max(buf.len().div_ceil(3).saturating_mul(4)),
+        ));
+        out.push_str(PAIRING_PREFIX);
+        URL_SAFE_NO_PAD.encode_string(&*buf, &mut out);
+        out
     }
 
     /// Decodes and verifies a `skra-pair-v1:...` string in constant time.
@@ -613,9 +651,9 @@ impl PairingPayload {
 
         let db_id = DatabaseId::from_slice(&raw[1..17])
             .map_err(|e| SyncError::InvalidPairingCode(e.to_string()))?;
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         key_bytes.copy_from_slice(&raw[17..49]);
-        let sync_key = SyncKey::from_bytes(key_bytes);
+        let sync_key = SyncKey::from_bytes(*key_bytes);
 
         let payload_without_tag = &raw[..58 + node_len];
         let provided_tag = &raw[58 + node_len..];
@@ -708,4 +746,67 @@ pub fn blind_discovery_tags_window(
         blind_discovery_tag(db_id, key, epoch_hour),
         blind_discovery_tag(db_id, key, epoch_hour.saturating_add(1)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_key_read_from_file_enforces_size_and_roundtrip() {
+        let Ok(tmp) = tempfile::TempDir::new() else {
+            return;
+        };
+        let key = SyncKey::generate();
+        let key_path = tmp.path().join("sync.key");
+        assert!(key.write_to_new_file(&key_path).is_ok());
+
+        let loaded = SyncKey::read_from_file(&key_path);
+        assert!(loaded.is_ok());
+        if let Ok((loaded_key, insecure)) = loaded {
+            assert_eq!(loaded_key, key);
+            assert!(!insecure);
+        }
+
+        let big_path = tmp.path().join("big.key");
+        if std::fs::write(&big_path, vec![b'a'; 1_025]).is_ok() {
+            assert!(matches!(
+                SyncKey::read_from_file(&big_path),
+                Err(SyncError::Crypto(_))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_key_read_from_file_rejects_symlink_and_fifo_without_blocking() {
+        let Ok(tmp) = tempfile::TempDir::new() else {
+            return;
+        };
+        let key = SyncKey::generate();
+        let real_path = tmp.path().join("real.key");
+        assert!(key.write_to_new_file(&real_path).is_ok());
+
+        let link_path = tmp.path().join("link.key");
+        if std::os::unix::fs::symlink(&real_path, &link_path).is_ok() {
+            assert!(
+                SyncKey::read_from_file(&link_path).is_err(),
+                "symlink key path must be rejected by O_NOFOLLOW"
+            );
+        }
+
+        let fifo_path = tmp.path().join("fifo.key");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            assert!(
+                matches!(
+                    SyncKey::read_from_file(&fifo_path),
+                    Err(SyncError::Crypto(_))
+                ),
+                "FIFO key path must be rejected without blocking"
+            );
+        }
+    }
 }

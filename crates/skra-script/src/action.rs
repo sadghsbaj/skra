@@ -2,8 +2,9 @@
 //! so host SQLite transactions stay on the caller thread with `#![forbid(unsafe_code)]`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use rquickjs::{Ctx, Exception, Function, Object, Value};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -11,12 +12,177 @@ use skra_model::{QueryContext, RecordId, ScriptDef, ScriptTrust};
 
 use crate::bridge::{SandboxIntrinsics, build_query_ctx_js};
 use crate::error::{
-    MAX_JS_JSON_BYTES, MAX_SCRIPT_OPS_PER_RUN, MAX_SCRIPT_SOURCE_BYTES, ScriptCancelToken,
-    ScriptError, ScriptLimits,
+    MAX_JS_JSON_BYTES, MAX_SCRIPT_OPS_PER_RUN, MAX_SCRIPT_SOURCE_BYTES, MAX_TRIGGER_DEPTH,
+    ScriptCancelToken, ScriptError, ScriptLimits,
 };
 use crate::sandbox::{
-    HardenedSlot, clear_interrupt_handler, install_interrupt_handler_with_abort, map_qjs_error,
+    HardenedSlot, clear_interrupt_handler, install_interrupt_handler_with_deadline_and_abort,
+    map_qjs_error,
 };
+
+/// Default cumulative trigger invocation budget for a single transaction.
+pub const DEFAULT_MAX_TRIGGERS_PER_TX: usize = MAX_TRIGGER_DEPTH * 8;
+
+#[derive(Debug)]
+struct ScriptExecutionBudgetInner {
+    ops_used: AtomicUsize,
+    trigger_invocations: AtomicUsize,
+    deadline: Instant,
+    has_timeout: bool,
+    timeout_ms: u64,
+    max_total_ops: usize,
+    max_total_triggers: usize,
+    cancel_token: Option<ScriptCancelToken>,
+}
+
+/// Shared cumulative execution budget across an action script and all triggers it transitively
+/// invokes within a single transaction.
+///
+/// Cloning this handle shares the same underlying atomic counters, deadline, and cancel token.
+#[derive(Clone, Debug)]
+pub struct ScriptExecutionBudget {
+    inner: Arc<ScriptExecutionBudgetInner>,
+}
+
+impl ScriptExecutionBudget {
+    /// Creates a new shared budget capped by `limits.timeout_ms`, `max_ops`, `max_triggers`,
+    /// and an optional cooperative `cancel_token`.
+    #[must_use]
+    pub fn new(
+        limits: ScriptLimits,
+        max_ops: usize,
+        max_triggers: usize,
+        cancel_token: Option<ScriptCancelToken>,
+    ) -> Self {
+        let has_timeout = limits.timeout_ms > 0;
+        let deadline = if has_timeout {
+            Instant::now()
+                .checked_add(Duration::from_millis(limits.timeout_ms))
+                .unwrap_or_else(Instant::now)
+        } else {
+            Instant::now()
+        };
+        Self {
+            inner: Arc::new(ScriptExecutionBudgetInner {
+                ops_used: AtomicUsize::new(0),
+                trigger_invocations: AtomicUsize::new(0),
+                deadline,
+                has_timeout,
+                timeout_ms: limits.timeout_ms,
+                max_total_ops: max_ops,
+                max_total_triggers: max_triggers,
+                cancel_token,
+            }),
+        }
+    }
+
+    /// Consumes one database host operation from the shared transaction budget.
+    ///
+    /// # Errors
+    /// Returns [`ScriptError::Cancelled`], [`ScriptError::Timeout`], or
+    /// [`ScriptError::OperationLimitExceeded`] if the budget is exhausted.
+    pub fn try_consume_op(&self) -> Result<(), ScriptError> {
+        if self
+            .inner
+            .cancel_token
+            .as_ref()
+            .is_some_and(ScriptCancelToken::is_cancelled)
+        {
+            return Err(ScriptError::Cancelled);
+        }
+        if self.is_expired() {
+            return Err(ScriptError::Timeout {
+                timeout_ms: self.inner.timeout_ms,
+            });
+        }
+        let prev = self.inner.ops_used.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.inner.max_total_ops {
+            return Err(ScriptError::OperationLimitExceeded {
+                max_ops: self.inner.max_total_ops,
+            });
+        }
+        Ok(())
+    }
+
+    /// Consumes one trigger invocation from the shared transaction budget.
+    ///
+    /// # Errors
+    /// Returns [`ScriptError::Cancelled`], [`ScriptError::Timeout`], or
+    /// [`ScriptError::TriggerReentrancyExceeded`] if the trigger fan-out limit is exceeded.
+    pub fn try_enter_trigger(&self) -> Result<(), ScriptError> {
+        if self
+            .inner
+            .cancel_token
+            .as_ref()
+            .is_some_and(ScriptCancelToken::is_cancelled)
+        {
+            return Err(ScriptError::Cancelled);
+        }
+        if self.is_expired() {
+            return Err(ScriptError::Timeout {
+                timeout_ms: self.inner.timeout_ms,
+            });
+        }
+        let prev = self
+            .inner
+            .trigger_invocations
+            .fetch_add(1, Ordering::AcqRel);
+        if prev >= self.inner.max_total_triggers {
+            return Err(ScriptError::TriggerReentrancyExceeded {
+                max_depth: self.inner.max_total_triggers,
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if this budget's wall-clock deadline has elapsed.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.inner.has_timeout && Instant::now() >= self.inner.deadline
+    }
+
+    /// Returns remaining wall-clock milliseconds (`0` when expired, `u64::MAX` if unbounded).
+    #[must_use]
+    pub fn remaining_ms(&self) -> u64 {
+        if !self.inner.has_timeout {
+            return u64::MAX;
+        }
+        let now = Instant::now();
+        if now >= self.inner.deadline {
+            return 0;
+        }
+        u64::try_from(
+            self.inner
+                .deadline
+                .saturating_duration_since(now)
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1)
+    }
+
+    /// Returns the optional cooperative cancellation token attached to this budget.
+    #[must_use]
+    pub fn cancel_token(&self) -> Option<&ScriptCancelToken> {
+        self.inner.cancel_token.as_ref()
+    }
+
+    /// Returns the cumulative number of host operations consumed so far.
+    #[must_use]
+    pub fn ops_used(&self) -> usize {
+        self.inner.ops_used.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative number of trigger invocations consumed so far.
+    #[must_use]
+    pub fn trigger_invocations(&self) -> usize {
+        self.inner.trigger_invocations.load(Ordering::Acquire)
+    }
+
+    fn effective_deadline(&self) -> Option<Instant> {
+        self.inner.has_timeout.then_some(self.inner.deadline)
+    }
+}
 
 /// Host database operations exposed to Stage-2 trusted action scripts and triggers (`db.*`).
 ///
@@ -102,24 +268,47 @@ const fn is_fatal_host_error(err: &ScriptError) -> bool {
 }
 
 /// Executes a trusted, enabled, non-archived Stage-2 action or trigger script in a fresh isolated
-/// QuickJS-ng context.
+/// QuickJS-ng context using a fresh default [`ScriptExecutionBudget`].
 ///
 /// Enforces:
 /// - `script.trust_state == ScriptTrust::Trusted`, `script.enabled`, `script.archived_at.is_none()`
 /// - `limits` (memory, stack, wall-clock timeout, cooperative cancel)
-/// - `MAX_SCRIPT_OPS_PER_RUN` total `db.*` mutations per invocation
+/// - `MAX_SCRIPT_OPS_PER_RUN` total `db.*` operations per invocation
 /// - Immediate un-catchable abort on any fatal error (timeout, OOM, cancel, op limit, re-entrancy)
 /// - Complete isolation (fresh context per run; `eval`/`Function` disabled)
 ///
 /// # Errors
 /// Returns [`ScriptError`] on untrusted/disabled script, limit violation, host error, or JS throw.
-#[allow(clippy::too_many_lines)]
 pub fn run_action_script(
     script: &ScriptDef,
     input: &JsonValue,
     qctx: &QueryContext,
     limits: ScriptLimits,
     cancel_token: Option<&ScriptCancelToken>,
+    host: &mut dyn ScriptDbHost,
+) -> Result<JsonValue, ScriptError> {
+    let budget = ScriptExecutionBudget::new(
+        limits,
+        MAX_SCRIPT_OPS_PER_RUN,
+        DEFAULT_MAX_TRIGGERS_PER_TX,
+        cancel_token.cloned(),
+    );
+    run_action_script_with_budget(script, input, qctx, limits, &budget, host)
+}
+
+/// Executes a trusted, enabled, non-archived Stage-2 action or trigger script in a fresh isolated
+/// QuickJS-ng context while enforcing a shared [`ScriptExecutionBudget`] across nested triggers.
+///
+/// # Errors
+/// Returns [`ScriptError`] on untrusted/disabled script, budget/limit exhaustion, host error,
+/// or JS exception.
+#[allow(clippy::too_many_lines)]
+pub fn run_action_script_with_budget(
+    script: &ScriptDef,
+    input: &JsonValue,
+    qctx: &QueryContext,
+    limits: ScriptLimits,
+    budget: &ScriptExecutionBudget,
     host: &mut dyn ScriptDbHost,
 ) -> Result<JsonValue, ScriptError> {
     if script.trust_state != ScriptTrust::Trusted {
@@ -135,15 +324,24 @@ pub fn run_action_script(
             max_bytes: MAX_SCRIPT_SOURCE_BYTES,
         });
     }
-    if cancel_token.is_some_and(ScriptCancelToken::is_cancelled) {
+    if budget
+        .cancel_token()
+        .is_some_and(ScriptCancelToken::is_cancelled)
+    {
         return Err(ScriptError::Cancelled);
+    }
+    if budget.is_expired() || budget.remaining_ms() == 0 {
+        return Err(ScriptError::Timeout {
+            timeout_ms: limits.timeout_ms,
+        });
     }
 
     let source = script.source.clone();
     let input_json = serde_json::to_string(input)
         .map_err(|e| ScriptError::Evaluation(format!("input encode failed: {e}")))?;
     let qctx_owned = *qctx;
-    let cancel_owned = cancel_token.cloned();
+    let cancel_owned = budget.cancel_token().cloned();
+    let budget_deadline = budget.effective_deadline();
     let abort_flag = Arc::new(AtomicBool::new(false));
     let worker_abort = Arc::clone(&abort_flag);
 
@@ -157,12 +355,12 @@ pub fn run_action_script(
                 &qctx_owned,
                 limits,
                 cancel_owned.as_ref(),
+                budget_deadline,
                 worker_abort,
                 &req_tx,
             )
         });
 
-        let mut op_count = 0usize;
         let mut fatal_error: Option<ScriptError> = None;
 
         while let Ok(req) = req_rx.recv() {
@@ -170,17 +368,14 @@ pub fn run_action_script(
             // without touching `host` and force the worker to interrupt.
             if let Some(ref fatal) = fatal_error {
                 abort_flag.store(true, Ordering::Release);
-                match req {
-                    HostRequest::Get { reply, .. } => {
-                        let _ = reply.send(Err(fatal.clone()));
-                    }
-                    HostRequest::Insert { reply, .. } => {
-                        let _ = reply.send(Err(fatal.clone()));
-                    }
-                    HostRequest::Update { reply, .. } | HostRequest::SoftDelete { reply, .. } => {
-                        let _ = reply.send(Err(fatal.clone()));
-                    }
-                }
+                reject_host_request(req, fatal);
+                continue;
+            }
+
+            if let Err(err) = budget.try_consume_op() {
+                fatal_error = Some(err.clone());
+                abort_flag.store(true, Ordering::Release);
+                reject_host_request(req, &err);
                 continue;
             }
 
@@ -204,24 +399,13 @@ pub fn run_action_script(
                     values,
                     reply,
                 } => {
-                    op_count += 1;
-                    let res = if op_count > MAX_SCRIPT_OPS_PER_RUN {
-                        let err = ScriptError::OperationLimitExceeded {
-                            max_ops: MAX_SCRIPT_OPS_PER_RUN,
-                        };
+                    let res = host.insert_record(&table_api, values);
+                    if let Err(ref err) = res
+                        && is_fatal_host_error(err)
+                    {
                         fatal_error = Some(err.clone());
                         abort_flag.store(true, Ordering::Release);
-                        Err(err)
-                    } else {
-                        let r = host.insert_record(&table_api, values);
-                        if let Err(ref err) = r
-                            && is_fatal_host_error(err)
-                        {
-                            fatal_error = Some(err.clone());
-                            abort_flag.store(true, Ordering::Release);
-                        }
-                        r
-                    };
+                    }
                     let _ = reply.send(res);
                 }
                 HostRequest::Update {
@@ -230,24 +414,13 @@ pub fn run_action_script(
                     patch,
                     reply,
                 } => {
-                    op_count += 1;
-                    let res = if op_count > MAX_SCRIPT_OPS_PER_RUN {
-                        let err = ScriptError::OperationLimitExceeded {
-                            max_ops: MAX_SCRIPT_OPS_PER_RUN,
-                        };
+                    let res = host.update_record(&table_api, record_id, patch);
+                    if let Err(ref err) = res
+                        && is_fatal_host_error(err)
+                    {
                         fatal_error = Some(err.clone());
                         abort_flag.store(true, Ordering::Release);
-                        Err(err)
-                    } else {
-                        let r = host.update_record(&table_api, record_id, patch);
-                        if let Err(ref err) = r
-                            && is_fatal_host_error(err)
-                        {
-                            fatal_error = Some(err.clone());
-                            abort_flag.store(true, Ordering::Release);
-                        }
-                        r
-                    };
+                    }
                     let _ = reply.send(res);
                 }
                 HostRequest::SoftDelete {
@@ -255,24 +428,13 @@ pub fn run_action_script(
                     record_id,
                     reply,
                 } => {
-                    op_count += 1;
-                    let res = if op_count > MAX_SCRIPT_OPS_PER_RUN {
-                        let err = ScriptError::OperationLimitExceeded {
-                            max_ops: MAX_SCRIPT_OPS_PER_RUN,
-                        };
+                    let res = host.soft_delete_record(&table_api, record_id);
+                    if let Err(ref err) = res
+                        && is_fatal_host_error(err)
+                    {
                         fatal_error = Some(err.clone());
                         abort_flag.store(true, Ordering::Release);
-                        Err(err)
-                    } else {
-                        let r = host.soft_delete_record(&table_api, record_id);
-                        if let Err(ref err) = r
-                            && is_fatal_host_error(err)
-                        {
-                            fatal_error = Some(err.clone());
-                            abort_flag.store(true, Ordering::Release);
-                        }
-                        r
-                    };
+                    }
                     let _ = reply.send(res);
                 }
             }
@@ -288,20 +450,40 @@ pub fn run_action_script(
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn reject_host_request(req: HostRequest, fatal: &ScriptError) {
+    match req {
+        HostRequest::Get { reply, .. } => {
+            let _ = reply.send(Err(fatal.clone()));
+        }
+        HostRequest::Insert { reply, .. } => {
+            let _ = reply.send(Err(fatal.clone()));
+        }
+        HostRequest::Update { reply, .. } | HostRequest::SoftDelete { reply, .. } => {
+            let _ = reply.send(Err(fatal.clone()));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_action_worker(
     source: &str,
     input_json: &str,
     qctx: &QueryContext,
     limits: ScriptLimits,
     cancel_token: Option<&ScriptCancelToken>,
+    cap_deadline: Option<Instant>,
     abort_flag: Arc<AtomicBool>,
     req_tx: &mpsc::Sender<HostRequest>,
 ) -> Result<JsonValue, ScriptError> {
     // Fresh context per action run -> 100% isolated even without cross-run reuse.
     let slot = HardenedSlot::new(limits, false, qctx)?;
-    let interrupt_reason =
-        install_interrupt_handler_with_abort(&slot.runtime, limits, cancel_token, Some(abort_flag));
+    let interrupt_reason = install_interrupt_handler_with_deadline_and_abort(
+        &slot.runtime,
+        limits,
+        cancel_token,
+        cap_deadline,
+        Some(abort_flag),
+    );
 
     let res = slot.context.with(|ctx| -> Result<JsonValue, ScriptError> {
         let db_obj = build_db_host_object(&ctx, &slot.intrinsics, req_tx).map_err(|e| {

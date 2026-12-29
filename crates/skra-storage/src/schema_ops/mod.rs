@@ -28,6 +28,7 @@ use formula_guards::{
 };
 use preview::inspect_column_conversion;
 use rebuild::apply_rebuild_schema_op;
+use rollup_guards::formula_result_field_type;
 use validation::{
     effective_constraints_for_type, ensure_no_active_rollup_depends_on_column,
     ensure_no_active_rollup_depends_on_relation, ensure_no_active_rollup_depends_on_table,
@@ -82,7 +83,14 @@ pub(crate) fn apply_schema_op_with_sync_flag(
     };
 
     if preview.requires_table_rebuild || matches!(op, SchemaOp::PurgeTable { .. }) {
-        return apply_rebuild_schema_op(conn, op, preview, backup_path.as_deref(), record_sync);
+        return apply_rebuild_schema_op(
+            conn,
+            op,
+            preview,
+            backup_path.as_deref(),
+            undo_flag_update,
+            record_sync,
+        );
     }
 
     apply_fast_schema_op(
@@ -239,10 +247,12 @@ pub(super) fn validate_schema_op_preconditions(
         SchemaOp::RenameColumnApi {
             table_id,
             column_id,
-            ..
+            new_api_name,
         } => {
-            let _ = load_column(conn, *table_id, *column_id)?;
-            ensure_no_active_formula_depends_on_column(conn, *table_id, *column_id)?;
+            let col = load_column(conn, *table_id, *column_id)?;
+            if col.api_name != *new_api_name {
+                ensure_no_active_formula_depends_on_column(conn, *table_id, *column_id)?;
+            }
         }
         SchemaOp::UpdateColumnConfig {
             table_id,
@@ -277,6 +287,17 @@ pub(super) fn validate_schema_op_preconditions(
                     .is_some_and(|f| !f.volatile);
                 if was_materialized && analyzed_cfg.volatile {
                     ensure_no_materialized_formula_depends_on_column(conn, *table_id, *column_id)?;
+                    ensure_no_active_rollup_depends_on_column(conn, *table_id, *column_id)?;
+                } else if was_materialized
+                    && col.type_config.formula.as_ref().map(|f| f.result_type)
+                        != Some(analyzed_cfg.result_type)
+                {
+                    ensure_rollups_compatible_with_type_change(
+                        conn,
+                        *table_id,
+                        *column_id,
+                        formula_result_field_type(analyzed_cfg.result_type),
+                    )?;
                 }
             }
             if is_relation_field(col.field_type)
@@ -331,7 +352,17 @@ pub(super) fn validate_schema_op_preconditions(
                 });
             }
             ensure_no_active_rollup_depends_on_relation(conn, *relation_id)?;
+            ensure_no_active_rollup_depends_on_column(
+                conn,
+                rel.source_table_id,
+                rel.source_column_id,
+            )?;
             ensure_no_active_formula_depends_on_relation(conn, *relation_id)?;
+            ensure_no_active_formula_depends_on_column(
+                conn,
+                rel.source_table_id,
+                rel.source_column_id,
+            )?;
         }
         SchemaOp::ArchiveTable { table_id } => {
             let tbl = catalog::load_table(conn, *table_id)?;

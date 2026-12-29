@@ -52,8 +52,8 @@ Gesucht waren: ein unverwechselbarer Name, eine passende Open-Source-Lizenz, ein
 ├── crates/
 │   ├── skra-model/      # Domain-Typen, Schema-Definitionen, UUIDv7, HLC, Commands, Render-IR
 │   ├── skra-storage/    # SQLite-Engine, Migrationen, WAL, Integrity-Checks, Import/Export
-│   ├── skra-query/      # Query-Planer, Keyset-Pagination, Filter/Sort, Formel-DAG
-│   ├── skra-script/     # ScriptRuntime-Trait & JS-Sandbox (QuickJS-ng)
+│   ├── skra-query/      # Query-Planer, Keyset-Pagination, Filter/Sort, Rollups, Aggregationen, FTS5
+│   ├── skra-script/     # ScriptRuntime-Trait, JS-Sandbox (QuickJS-ng), Formel-DAG & .d.ts-Codegen
 │   ├── skra-sync/       # OpLog, CRDT-Merge, Transport-Trait (LAN P2P / BYO Storage)
 │   ├── skra-ffi/        # UniFFI-Adapter für Android (einzige FFI-Grenze)
 │   └── skra-cli/        # CLI / Debug- & AI-Schnittstelle

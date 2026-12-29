@@ -39,7 +39,7 @@ Auch bei einer lokalen App ist Sandboxing Pflicht — wegen **geteilter `.skra`-
    - Beim Import fremder `.skra`-Archive werden enthaltene Skripte standardmäßig als **untrusted** markiert, bis der Nutzer sie explizit freigibt.
 
 ### 3. Formel-Abhängigkeitsgraph (DAG) & Auswertungsstrategie
-- **Statische Abhängigkeitsanalyse (`skra-query`):** Beim Speichern einer Formel extrahiert Skra alle referenzierten Spalten und Relationen und pflegt einen gerichteten azyklischen Graphen (DAG).
+- **Statische Abhängigkeitsanalyse (`skra-script`):** Beim Speichern einer Formel extrahiert Skra alle referenzierten Spalten und Relationen und pflegt einen gerichteten azyklischen Graphen (DAG).
 - **Sofortige Zyklenerkennung:** Zirkuläre Abhängigkeiten (`A → B → A`) werden beim Speichern abgewiesen, nie erst zur Laufzeit.
 - **Inkrementelle Neuberechnung:** Bei Änderung einer Zelle berechnet der DAG nur die tatsächlich betroffenen abhängigen Zellen in topologischer Reihenfolge neu — niemals die gesamte Tabelle.
 - **Materialisiert vs. Volatil:**

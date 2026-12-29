@@ -181,6 +181,39 @@ impl QuickJsRuntime {
         limits: ScriptLimits,
         cancel_token: Option<&ScriptCancelToken>,
     ) -> Result<Vec<Result<CellValue, ScriptError>>, ScriptError> {
+        self.eval_formula_batch_with_deadline(
+            expr_source,
+            rows,
+            result_type,
+            decimal_scale,
+            qctx,
+            limits,
+            cancel_token,
+            None,
+        )
+    }
+
+    /// Compiles `expr_source` once inside a hardened QuickJS-ng context and evaluates it across
+    /// `rows`, enforcing an optional cumulative `batch_deadline`.
+    ///
+    /// Each row's QuickJS interrupt deadline is capped at `min(now + limits.timeout_ms, batch_deadline)`.
+    /// Once `batch_deadline` expires, all remaining rows immediately return
+    /// [`ScriptError::Timeout`].
+    ///
+    /// # Errors
+    /// Returns [`ScriptError`] if compilation/initialization fails or cancellation is triggered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_formula_batch_with_deadline(
+        &self,
+        expr_source: &str,
+        rows: &[FormulaRowInput],
+        result_type: FormulaResultType,
+        decimal_scale: u8,
+        qctx: &QueryContext,
+        limits: ScriptLimits,
+        cancel_token: Option<&ScriptCancelToken>,
+        batch_deadline: Option<Instant>,
+    ) -> Result<Vec<Result<CellValue, ScriptError>>, ScriptError> {
         if expr_source.len() > MAX_SCRIPT_SOURCE_BYTES {
             return Err(ScriptError::SourceTooLarge {
                 max_bytes: MAX_SCRIPT_SOURCE_BYTES,
@@ -203,12 +236,21 @@ impl QuickJsRuntime {
             if cancel_token.is_some_and(ScriptCancelToken::is_cancelled) {
                 return Err(ScriptError::Cancelled);
             }
+            if let Some(bdl) = batch_deadline
+                && Instant::now() >= bdl
+            {
+                results.push(Err(ScriptError::Timeout {
+                    timeout_ms: limits.timeout_ms,
+                }));
+                continue;
+            }
             if slot.is_none() {
                 slot = Some(CompiledFormulaSlot::new(
                     expr_source,
                     limits,
                     qctx,
                     cancel_token,
+                    batch_deadline,
                 )?);
             }
             let Some(active) = slot.as_ref() else {
@@ -221,9 +263,9 @@ impl QuickJsRuntime {
                 input,
                 result_type,
                 decimal_scale,
-                qctx,
                 limits,
                 cancel_token,
+                batch_deadline,
             );
 
             // Discard poisoned runtimes immediately on OOM, timeout, or cancellation.
@@ -437,13 +479,14 @@ impl HardenedSlot {
     }
 }
 
-/// Hardened slot holding a single precompiled QuickJS formula arrow function (`Persistent`)
-/// for zero-reparse batch evaluation across many rows.
+/// Hardened slot holding a single precompiled QuickJS formula function and pre-built frozen
+/// `qctx` object (`Persistent`) for zero-reparse batch evaluation across many rows.
 ///
-/// Field declaration order is load-bearing: `func` MUST drop before `slot`
+/// Field declaration order is load-bearing: `func` and `qctx_obj` MUST drop before `slot`
 /// (`intrinsics`, `context`, then `runtime`).
 struct CompiledFormulaSlot {
     func: Persistent<Function<'static>>,
+    qctx_obj: Persistent<Value<'static>>,
     slot: HardenedSlot,
 }
 
@@ -453,18 +496,41 @@ impl CompiledFormulaSlot {
         limits: ScriptLimits,
         qctx: &QueryContext,
         cancel_token: Option<&ScriptCancelToken>,
+        cap_deadline: Option<Instant>,
     ) -> Result<Self, ScriptError> {
         let slot = HardenedSlot::new(limits, true, qctx)?;
-        let interrupt_reason = install_interrupt_handler(&slot.runtime, limits, cancel_token);
-        let func = slot.context.with(
-            |ctx| -> Result<Persistent<Function<'static>>, ScriptError> {
+        let interrupt_reason = install_interrupt_handler_with_deadline_and_abort(
+            &slot.runtime,
+            limits,
+            cancel_token,
+            cap_deadline,
+            None,
+        );
+        let built = slot.context.with(
+            |ctx| -> Result<
+                (Persistent<Function<'static>>, Persistent<Value<'static>>),
+                ScriptError,
+            > {
                 let compiled =
                     slot.compile_formula(&ctx, expr_source, limits, &interrupt_reason)?;
-                Ok(Persistent::save(&ctx, compiled))
+                let qctx_val = build_query_ctx_js(&ctx, qctx)
+                    .and_then(|o| slot.intrinsics.freeze_value(&ctx, o.into_value()))
+                    .map_err(|e| {
+                        map_qjs_error(&ctx, &e, limits, interrupt_reason.load(Ordering::Acquire))
+                    })?;
+                Ok((
+                    Persistent::save(&ctx, compiled),
+                    Persistent::save(&ctx, qctx_val),
+                ))
             },
         );
         clear_interrupt_handler(&slot.runtime);
-        Ok(Self { func: func?, slot })
+        let (func, qctx_obj) = built?;
+        Ok(Self {
+            func,
+            qctx_obj,
+            slot,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -473,11 +539,17 @@ impl CompiledFormulaSlot {
         input: &FormulaRowInput,
         result_type: FormulaResultType,
         decimal_scale: u8,
-        qctx: &QueryContext,
         limits: ScriptLimits,
         cancel_token: Option<&ScriptCancelToken>,
+        cap_deadline: Option<Instant>,
     ) -> Result<CellValue, ScriptError> {
-        let interrupt_reason = install_interrupt_handler(&self.slot.runtime, limits, cancel_token);
+        let interrupt_reason = install_interrupt_handler_with_deadline_and_abort(
+            &self.slot.runtime,
+            limits,
+            cancel_token,
+            cap_deadline,
+            None,
+        );
         let res = self
             .slot
             .context
@@ -505,11 +577,9 @@ impl CompiledFormulaSlot {
                                 interrupt_reason.load(Ordering::Acquire),
                             )
                         })?;
-                let qctx_obj = build_query_ctx_js(&ctx, qctx)
-                    .and_then(|o| self.slot.intrinsics.freeze_value(&ctx, o.into_value()))
-                    .map_err(|e| {
-                        map_qjs_error(&ctx, &e, limits, interrupt_reason.load(Ordering::Acquire))
-                    })?;
+                let qctx_obj = self.qctx_obj.clone().restore(&ctx).map_err(|e| {
+                    map_qjs_error(&ctx, &e, limits, interrupt_reason.load(Ordering::Acquire))
+                })?;
 
                 let out: Value<'_> = func.call((row_obj, rel_obj, qctx_obj)).map_err(|e| {
                     map_qjs_error(&ctx, &e, limits, interrupt_reason.load(Ordering::Acquire))
@@ -534,21 +604,28 @@ pub(crate) fn install_interrupt_handler(
     limits: ScriptLimits,
     cancel_token: Option<&ScriptCancelToken>,
 ) -> Arc<AtomicU8> {
-    install_interrupt_handler_with_abort(runtime, limits, cancel_token, None)
+    install_interrupt_handler_with_deadline_and_abort(runtime, limits, cancel_token, None, None)
 }
 
-pub(crate) fn install_interrupt_handler_with_abort(
+pub(crate) fn install_interrupt_handler_with_deadline_and_abort(
     runtime: &Runtime,
     limits: ScriptLimits,
     cancel_token: Option<&ScriptCancelToken>,
+    cap_deadline: Option<Instant>,
     extra_abort: Option<Arc<AtomicBool>>,
 ) -> Arc<AtomicU8> {
     let reason = Arc::new(AtomicU8::new(INTERRUPT_NONE));
     let reason_cb = Arc::clone(&reason);
-    let deadline = if limits.timeout_ms > 0 {
+    let row_deadline = if limits.timeout_ms > 0 {
         Instant::now().checked_add(Duration::from_millis(limits.timeout_ms))
     } else {
         None
+    };
+    let deadline = match (row_deadline, cap_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
     let cancel_flag: Option<Arc<AtomicBool>> = cancel_token.map(ScriptCancelToken::raw_flag);
 

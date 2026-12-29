@@ -135,6 +135,7 @@ fuzz_target!(|data: &[u8]| {
             },
         ],
         relations: vec![],
+        scripts: vec![],
     };
 
     let Ok(today) = IsoDate::new(2026, 12, 29) else {

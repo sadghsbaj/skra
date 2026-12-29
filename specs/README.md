@@ -31,6 +31,10 @@ specs/
 │   └── 04-sync-and-encryption.md
 ├── roadmap/               # Phasen & Milestones
 │   └── roadmap.md
+├── reviews/               # Strukturierte Codebase-Reviews, Red-Team-Audits & Verifikations-Logs
+│   ├── README.md
+│   ├── TEMPLATE.md
+│   └── 001-rust-core-m0-m3-full-audit.md
 └── plans/                 # Konkrete, ausführbare Umsetzungspläne pro Milestone/Feature
     ├── 0001-base-scaffold.md
     ├── 0002-m1-storage-core.md

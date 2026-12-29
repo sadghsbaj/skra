@@ -9,7 +9,9 @@ use skra_model::{
 };
 
 use super::aggregate::non_empty_sql_expr;
-use super::decimal::{compile_decimal_i64_cmp, compile_rollup_cmp};
+use super::decimal::{
+    compile_decimal_i64_cmp, compile_rollup_cmp, compile_rollup_in_values, compile_scalar_in_values,
+};
 use super::keyset::sort_key_sql_expr;
 use super::relation::{compile_relation_has_all, compile_relation_in, compile_relation_matches};
 use super::rollup::validate_rollup_column;
@@ -228,22 +230,7 @@ fn compile_predicate(
             Ok(format!("({lo_sql}) AND ({hi_sql})"))
         }
         Predicate::InValues { column, values } => {
-            if values.len() > MAX_IN_LIST_LEN {
-                return Err(QueryError::LimitExceeded {
-                    limit: "in_list_len",
-                    max: MAX_IN_LIST_LEN,
-                });
-            }
-            if values.is_empty() {
-                return Ok("0".to_owned());
-            }
-            let mut parts = Vec::with_capacity(values.len());
-            for v in values {
-                let eq =
-                    compile_ordered_cmp(st, table_id, alias, *column, CmpOp::Eq, v, preagg_exprs)?;
-                parts.push(format!("({eq})"));
-            }
-            Ok(parts.join(" OR "))
+            compile_in_values(st, table_id, alias, *column, values, preagg_exprs)
         }
         Predicate::RelativeDate { column, range } => {
             let (start_date, end_date) = resolve_date_range(*range, st.ctx)?;
@@ -267,7 +254,7 @@ fn compile_predicate(
                         let vr = validate_rollup_column(st, table_id, col)?;
                         let target_ft = match vr.config.agg {
                             RollupAgg::Min | RollupAgg::Max | RollupAgg::LookupSingle => {
-                                vr.target_col.map(|c| c.field_type)
+                                vr.target_field_type
                             }
                             _ => None,
                         };
@@ -744,14 +731,14 @@ fn compile_predicate(
                                 }
                             }
                             FieldType::Decimal => {
-                                let tp = st.bind(SqlValue::Text(term.clone()))?;
+                                let tp = st.bind(SqlValue::Text(folded_term.clone()))?;
                                 let sc = i64::from(eff_scale);
                                 per_col.push(format!(
                                     "skra_contains_folded(skra_dec_fmt({alias}.{cq}, {sc}), {tp}) = 1"
                                 ));
                             }
                             _ => {
-                                let tp = st.bind(SqlValue::Text(term.clone()))?;
+                                let tp = st.bind(SqlValue::Text(folded_term.clone()))?;
                                 per_col.push(format!(
                                     "skra_contains_folded(CAST({alias}.{cq} AS TEXT), {tp}) = 1"
                                 ));
@@ -767,6 +754,64 @@ fn compile_predicate(
             }
 
             Ok(fts_sub)
+        }
+    }
+}
+
+fn compile_in_values(
+    st: &mut CompileState<'_>,
+    table_id: TableId,
+    alias: &str,
+    column: ColumnRef,
+    values: &[FilterValue],
+    preagg_exprs: &HashMap<ColumnId, String>,
+) -> Result<String, QueryError> {
+    if values.len() > MAX_IN_LIST_LEN {
+        return Err(QueryError::LimitExceeded {
+            limit: "in_list_len",
+            max: MAX_IN_LIST_LEN,
+        });
+    }
+    if values.is_empty() {
+        return Ok("0".to_owned());
+    }
+
+    match column {
+        ColumnRef::System(SystemColumn::CreatedAt | SystemColumn::UpdatedAt) => {
+            let expr = sort_key_sql_expr(st, table_id, alias, column, preagg_exprs)?;
+            let mut ph = Vec::with_capacity(values.len());
+            for v in values {
+                let (FilterValue::DateTime(ms) | FilterValue::Integer(ms)) = v else {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: "system timestamp comparison requires DateTime or Integer"
+                            .to_owned(),
+                    });
+                };
+                ph.push(st.bind(SqlValue::Integer(*ms))?);
+            }
+            Ok(format!("{expr} IN ({})", ph.join(", ")))
+        }
+        ColumnRef::System(SystemColumn::Id) => Err(QueryError::IncompatiblePredicate {
+            detail: "ordered Compare not supported on _id".to_owned(),
+        }),
+        ColumnRef::User(cid) => {
+            let col = st.active_column(table_id, cid)?;
+            if col.field_type == FieldType::Rollup {
+                let expr =
+                    preagg_exprs
+                        .get(&cid)
+                        .cloned()
+                        .ok_or_else(|| QueryError::InvalidRollup {
+                            detail: format!("rollup {cid} missing preagg CTE"),
+                        })?;
+                let vr = validate_rollup_column(st, table_id, col)?;
+                return compile_rollup_in_values(st, &expr, &vr, values);
+            }
+
+            let (eff_ft, eff_scale) = effective_sql_field_type(col)?;
+            let cq = validate_physical_ident(&col.physical_name)?;
+            let expr = format!("{alias}.{cq}");
+            compile_scalar_in_values(st, &expr, eff_ft, eff_scale, values)
         }
     }
 }
