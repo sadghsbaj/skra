@@ -25,10 +25,12 @@ specs/
 │   ├── 0004-scripting-formulas-and-mobile-efficiency.md
 │   └── 0005-views-reports-i18n-and-parsing.md
 ├── architecture/          # Technische System-, Datenmodell-, Security- & Schnittstellen-Specs
+│   └── 01-storage-core.md
 ├── roadmap/               # Phasen & Milestones
 │   └── roadmap.md
 └── plans/                 # Konkrete, ausführbare Umsetzungspläne pro Milestone/Feature
-    └── 0001-base-scaffold.md
+    ├── 0001-base-scaffold.md
+    └── 0002-m1-storage-core.md
 ```
 
 ## Rollenverteilung & Arbeitsweise
@@ -48,4 +50,4 @@ specs/
   - [ADR-0004](adrs/0004-scripting-formulas-and-mobile-efficiency.md) — QuickJS-ng, Sandbox, Formel-DAG, `.d.ts` & Mobile-Effizienz
   - [ADR-0005](adrs/0005-views-reports-i18n-and-parsing.md) — Views, Widget-Linking, Find Mode, Typst-Reports, i18n & AI-Grenzen
 - **Markt- & Nutzerstudie:** [specs/research/00-synthesis.md](research/00-synthesis.md) (5 Einzelstudien).
-- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0 abgeschlossen → nächster Schritt: Plan & Umsetzung **M1: Storage-Kern & Migrationen**).
+- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0 & **M1 Storage Core** abgeschlossen → nächster Schritt: **M2 Query Engine & Aggregates**).
