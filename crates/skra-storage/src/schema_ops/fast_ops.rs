@@ -36,10 +36,12 @@ pub(super) fn apply_fast_schema_op(
     backup_path: Option<&std::path::Path>,
     record_undo: bool,
     undo_flag_update: Option<(i64, i64)>,
+    record_sync: bool,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ts = now_ms();
     let op_json = serde_json::to_string(op)?;
+    let mut canonical_op: Option<SchemaOp> = None;
 
     let mut outcome = CommandOutcome {
         tx_id: None,
@@ -104,6 +106,24 @@ pub(super) fn apply_fast_schema_op(
             rebuild_readable_views(&tx)?;
 
             outcome.table_id = Some(tid);
+            canonical_op = Some(SchemaOp::CreateTable {
+                table_id: Some(tid),
+                api_name: api_name.clone(),
+                display_name: display_name.clone(),
+                description: description.clone(),
+                columns: col_defs
+                    .iter()
+                    .map(|c| ColumnSpec {
+                        column_id: Some(c.id),
+                        api_name: c.api_name.clone(),
+                        display_name: c.display_name.clone(),
+                        field_type: c.field_type,
+                        type_config: c.type_config.clone(),
+                        constraints: c.constraints.clone(),
+                        default_value: c.default_value.clone(),
+                    })
+                    .collect(),
+            });
             undo_pair = Some((
                 "schema.create_table".to_owned(),
                 vec![UndoAction::Schema(SchemaOp::RestoreTable { table_id: tid })],
@@ -345,6 +365,10 @@ pub(super) fn apply_fast_schema_op(
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(col_def.id);
+            canonical_op = Some(SchemaOp::AddColumn {
+                table_id: *table_id,
+                column: Box::new(effective_col_spec),
+            });
             undo_pair = Some((
                 "schema.add_column".to_owned(),
                 vec![UndoAction::Schema(SchemaOp::RestoreColumn {
@@ -901,6 +925,18 @@ pub(super) fn apply_fast_schema_op(
             outcome.table_id = Some(*source_table_id);
             outcome.column_id = Some(cid);
             outcome.relation_id = Some(rid);
+            canonical_op = Some(SchemaOp::CreateRelation {
+                relation_id: Some(rid),
+                source_column_id: Some(cid),
+                source_table_id: *source_table_id,
+                target_table_id: *target_table_id,
+                api_name: api_name.clone(),
+                display_name: display_name.clone(),
+                kind: *kind,
+                on_delete: *on_delete,
+                reverse_api_name: reverse_api_name.clone(),
+                reverse_display_name: reverse_display_name.clone(),
+            });
         }
         SchemaOp::UpdateRelationOnDelete {
             relation_id,
@@ -965,7 +1001,9 @@ pub(super) fn apply_fast_schema_op(
         | SchemaOp::UpdateScript { .. }
         | SchemaOp::SetScriptTrust { .. }
         | SchemaOp::ArchiveScript { .. } => {
-            outcome.table_id = apply_script_schema_op(&tx, op, ts)?;
+            let (tid, canon_script_op) = apply_script_schema_op(&tx, op, ts)?;
+            outcome.table_id = tid;
+            canonical_op = canon_script_op;
             // Fence Undo/Redo across non-undoable script mutations.
             tx.execute("DELETE FROM _skra_undo_log", [])?;
         }
@@ -980,14 +1018,17 @@ pub(super) fn apply_fast_schema_op(
 
     let next_ver = catalog::bump_schema_version(&tx)?;
     record_migration(&tx, next_ver.0, &op_json, preview, backup_path, ts)?;
-    catalog::record_sync_op(
-        &tx,
-        SyncOpKind::SchemaOp,
-        outcome.table_id,
-        None,
-        outcome.column_id,
-        &serde_json::to_value(op)?,
-    )?;
+    if record_sync {
+        let sync_op_ref = canonical_op.as_ref().unwrap_or(op);
+        catalog::record_sync_op(
+            &tx,
+            SyncOpKind::SchemaOp,
+            outcome.table_id,
+            None,
+            outcome.column_id,
+            &serde_json::to_value(sync_op_ref)?,
+        )?;
+    }
 
     if record_undo && let Some((label, fwd, inv)) = undo_pair {
         let tx_id = record_undo_tx(&tx, &label, &fwd, &inv)?;

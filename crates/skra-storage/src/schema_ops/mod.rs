@@ -45,6 +45,19 @@ pub(crate) fn apply_schema_op(
     record_undo: bool,
     undo_flag_update: Option<(i64, i64)>,
 ) -> Result<CommandOutcome, StorageError> {
+    apply_schema_op_with_sync_flag(conn, paths, op, record_undo, undo_flag_update, true)
+}
+
+/// Applies a [`SchemaOp`] with optional `_skra_oplog` recording (`record_sync = false` when
+/// replaying an already-logged remote sync op).
+pub(crate) fn apply_schema_op_with_sync_flag(
+    conn: &mut Connection,
+    paths: &BundlePaths,
+    op: &SchemaOp,
+    record_undo: bool,
+    undo_flag_update: Option<(i64, i64)>,
+    record_sync: bool,
+) -> Result<CommandOutcome, StorageError> {
     validate_schema_op_preconditions(conn, op)?;
     let preview = preview_schema_op(conn, op)?;
 
@@ -69,7 +82,7 @@ pub(crate) fn apply_schema_op(
     };
 
     if preview.requires_table_rebuild || matches!(op, SchemaOp::PurgeTable { .. }) {
-        return apply_rebuild_schema_op(conn, op, preview, backup_path.as_deref());
+        return apply_rebuild_schema_op(conn, op, preview, backup_path.as_deref(), record_sync);
     }
 
     apply_fast_schema_op(
@@ -79,6 +92,7 @@ pub(crate) fn apply_schema_op(
         backup_path.as_deref(),
         record_undo,
         undo_flag_update,
+        record_sync,
     )
 }
 

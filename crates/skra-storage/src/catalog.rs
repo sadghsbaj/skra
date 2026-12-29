@@ -307,6 +307,7 @@ pub(crate) fn append_oplog(conn: &Connection, op: &SyncOp) -> Result<(), Storage
             op.payload_json,
         ],
     )?;
+    crate::sync_bridge::schema_v4::record_local_watermark_from_op(conn, op)?;
     Ok(())
 }
 

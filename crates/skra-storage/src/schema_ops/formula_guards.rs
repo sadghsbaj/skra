@@ -316,12 +316,13 @@ fn validate_script_kind_and_table(
     Ok(())
 }
 
-/// Applies a script CRUD `SchemaOp` inside an active SQLite transaction.
+/// Applies a script CRUD `SchemaOp` inside an active SQLite transaction, returning
+/// `(table_id, canonical_op_with_resolved_id)`.
 pub(super) fn apply_script_schema_op(
     tx: &Connection,
     op: &SchemaOp,
     ts: i64,
-) -> Result<Option<TableId>, StorageError> {
+) -> Result<(Option<TableId>, Option<SchemaOp>), StorageError> {
     match op {
         SchemaOp::CreateScript {
             script_id,
@@ -354,7 +355,18 @@ pub(super) fn apply_script_schema_op(
                     ts,
                 ],
             )?;
-            Ok(*table_id)
+            let canon = SchemaOp::CreateScript {
+                script_id: Some(sid),
+                table_id: *table_id,
+                api_name: api_name.clone(),
+                display_name: display_name.clone(),
+                kind: *kind,
+                trigger_event: *trigger_event,
+                source: source.clone(),
+                trust_state: *trust_state,
+                enabled: *enabled,
+            };
+            Ok((*table_id, Some(canon)))
         }
         SchemaOp::UpdateScript {
             script_id,
@@ -377,7 +389,7 @@ pub(super) fn apply_script_schema_op(
                     script_id.as_bytes().as_slice(),
                 ],
             )?;
-            Ok(existing.table_id)
+            Ok((existing.table_id, None))
         }
         SchemaOp::SetScriptTrust {
             script_id,
@@ -388,7 +400,7 @@ pub(super) fn apply_script_schema_op(
                 "UPDATE _skra_scripts SET trust_state = ?1, updated_at = ?2 WHERE script_id = ?3",
                 params![trust_state.as_tag(), ts, script_id.as_bytes().as_slice(),],
             )?;
-            Ok(existing.table_id)
+            Ok((existing.table_id, None))
         }
         SchemaOp::ArchiveScript { script_id } => {
             let existing = catalog::load_script(tx, *script_id)?;
@@ -396,8 +408,8 @@ pub(super) fn apply_script_schema_op(
                 "UPDATE _skra_scripts SET archived_at = ?1, updated_at = ?1 WHERE script_id = ?2",
                 params![ts, script_id.as_bytes().as_slice()],
             )?;
-            Ok(existing.table_id)
+            Ok((existing.table_id, None))
         }
-        _ => Ok(None),
+        _ => Ok((None, None)),
     }
 }

@@ -2927,7 +2927,7 @@ fn m2b_formulas_dag_cross_table_actions_triggers_and_v2_to_v3_migration() -> Tes
         raw.execute_batch("DROP TABLE _skra_scripts; PRAGMA user_version = 2;")?;
     }
     let reopened = Database::open(&db_dir, StoragePolicy::default())?;
-    assert_eq!(reopened.db.manifest().format_version, 3);
+    assert_eq!(reopened.db.manifest().format_version, 4);
     assert!(reopened.db.verify()?.ok);
 
     Ok(())

@@ -1,5 +1,7 @@
 //! Command-line interface for Skra (strict read-only diagnostics, queries, integrity checks, and backups).
 
+mod sync_cmd;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,6 +48,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         Some("query") => cmd_query(&args[1..]),
         Some("search") => cmd_search(&args[1..]),
         Some("schema") => cmd_schema(&args[1..]),
+        Some("sync") => sync_cmd::cmd_sync(&args[1..]),
         Some("--version" | "-V") => {
             println!("skra {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -723,5 +726,6 @@ fn print_usage() {
     println!(
         "  skra schema types <dir> [--out <file>]          Emit deterministic TypeScript .d.ts"
     );
+    println!("  skra sync <keygen|status|conflicts|folder>      Manage multi-device E2EE sync");
     println!("  skra --version                                  Print version");
 }

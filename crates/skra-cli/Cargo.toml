@@ -17,6 +17,7 @@ skra-model.workspace = true
 skra-query.workspace = true
 skra-script.workspace = true
 skra-storage.workspace = true
+skra-sync.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -33,17 +33,26 @@ skra-model = { path = "crates/skra-model" }
 skra-storage = { path = "crates/skra-storage" }
 skra-query = { path = "crates/skra-query" }
 skra-script = { path = "crates/skra-script" }
+skra-sync = { path = "crates/skra-sync" }
+argon2 = "0.5"
+base64 = "0.22"
 blake3 = "1"
+chacha20poly1305 = "0.10"
 criterion = "0.5"
+fips203 = "0.4"
 proptest = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1"
 rquickjs = { version = "0.15", features = ["classes", "properties"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup", "blob", "limits", "hooks", "functions", "collation"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

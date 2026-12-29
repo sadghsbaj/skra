@@ -27,14 +27,16 @@ specs/
 ├── architecture/          # Technische System-, Datenmodell-, Security- & Schnittstellen-Specs
 │   ├── 01-storage-core.md
 │   ├── 02-query-engine.md
-│   └── 03-scripting-and-formulas.md
+│   ├── 03-scripting-and-formulas.md
+│   └── 04-sync-and-encryption.md
 ├── roadmap/               # Phasen & Milestones
 │   └── roadmap.md
 └── plans/                 # Konkrete, ausführbare Umsetzungspläne pro Milestone/Feature
     ├── 0001-base-scaffold.md
     ├── 0002-m1-storage-core.md
     ├── 0003-m2-query-engine.md
-    └── 0004-m2b-scripting-and-formulas.md
+    ├── 0004-m2b-scripting-and-formulas.md
+    └── 0005-m3-sync-and-encryption.md
 ```
 
 ## Rollenverteilung & Arbeitsweise
@@ -54,4 +56,4 @@ specs/
   - [ADR-0004](adrs/0004-scripting-formulas-and-mobile-efficiency.md) — QuickJS-ng, Sandbox, Formel-DAG, `.d.ts` & Mobile-Effizienz
   - [ADR-0005](adrs/0005-views-reports-i18n-and-parsing.md) — Views, Widget-Linking, Find Mode, Typst-Reports, i18n & AI-Grenzen
 - **Markt- & Nutzerstudie:** [specs/research/00-synthesis.md](research/00-synthesis.md) (5 Einzelstudien).
-- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0, **M1 Storage Core** & **M2a Query Engine, Rollups, FTS5 & Find Mode** abgeschlossen → nächster Schritt: **M2b QuickJS-ng Sandbox, Formel-DAG & `.d.ts`** — [Plan 0004](plans/0004-m2b-scripting-and-formulas.md)).
+- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0, **M1 Storage Core**, **M2a Query Engine**, **M2b QuickJS-ng Sandbox, Formel-DAG & `.d.ts`** & **M3 Sync-Engine, HLC-CRDT & Post-Quantum-E2EE** abgeschlossen → nächster Milestone: **M4 FFI / Desktop / Android Clients**).

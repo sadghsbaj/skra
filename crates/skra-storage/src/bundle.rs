@@ -20,7 +20,7 @@ use crate::fts;
 pub const SKRA_APPLICATION_ID: i32 = 0x534B_5241;
 
 /// Current on-disk Skra catalog / engine format version stored in `PRAGMA user_version`.
-pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(3);
+pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(4);
 
 /// Safety-first SQLite runtime policy for opening a Skra database bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct CreateConfig {
     pub name: String,
     /// Default locale tag (`"en"` or `"de"`).
     pub default_locale: String,
+    /// Optional explicit database ID (used when joining an existing paired database).
+    pub db_id: Option<DatabaseId>,
     /// Optional explicit replica `NodeId` (generated when omitted).
     pub local_node_id: Option<NodeId>,
     /// Runtime safety policy.
@@ -63,6 +65,7 @@ impl CreateConfig {
         Self {
             name: name.into(),
             default_locale: "en".to_owned(),
+            db_id: None,
             local_node_id: None,
             policy: StoragePolicy::default(),
         }
@@ -465,7 +468,7 @@ pub(crate) fn bootstrap_new_database(
     let staged_sqlite = paths
         .tmp
         .join(format!("bootstrap-{}.sqlite", Uuid::now_v7()));
-    let db_id = DatabaseId::new_v7();
+    let db_id = config.db_id.unwrap_or_else(DatabaseId::new_v7);
     let created_at = now_ms();
     let node_id = if let Some(n) = &config.local_node_id {
         n.clone()
@@ -486,6 +489,7 @@ pub(crate) fn bootstrap_new_database(
             catalog::create_catalog_v1(&tx)?;
             fts::create_fts_v2(&tx)?;
             catalog::create_scripts_v3(&tx)?;
+            crate::sync_bridge::schema_v4::create_sync_v4(&tx)?;
             catalog::write_initial_meta(
                 &tx,
                 db_id,
@@ -720,6 +724,26 @@ fn run_engine_migrations(
                     mid.as_bytes().as_slice(),
                     3i64,
                     "{\"engine_migration\":\"v2_to_v3_scripts_and_formulas\"}",
+                    "{}",
+                    backup_path.to_string_lossy().into_owned(),
+                    ts,
+                ],
+            )?;
+        }
+        if locked_ver < 4 {
+            let ts = now_ms();
+            crate::sync_bridge::schema_v4::create_sync_v4(&tx)?;
+            crate::sync_bridge::schema_v4::backfill_sync_v4(&tx)?;
+            tx.pragma_update(None, "user_version", 4u32)?;
+            let mid = skra_model::MigrationId::new_v7();
+            tx.execute(
+                "INSERT INTO _skra_migrations(
+                    migration_id, kind, schema_version, op_json, impact_json, backup_path, applied_at
+                 ) VALUES (?1, 'engine', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    mid.as_bytes().as_slice(),
+                    4i64,
+                    "{\"engine_migration\":\"v3_to_v4_sync_crdt\"}",
                     "{}",
                     backup_path.to_string_lossy().into_owned(),
                     ts,

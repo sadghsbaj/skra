@@ -14,8 +14,9 @@ pub mod schema;
 pub mod value;
 
 pub use command::{
-    CellIssue, ColumnSpec, Command, CommandOutcome, IssueKind, IssueSeverity, PreviewIssue,
-    SchemaImpactReport, SchemaOp, SyncOp, SyncOpKind,
+    CellIssue, ColumnSpec, Command, CommandOutcome, ConflictKind, IssueKind, IssueSeverity,
+    PreviewIssue, SchemaImpactReport, SchemaOp, SyncConflict, SyncOp, SyncOpKind, SyncShieldAlert,
+    SyncStatusSummary,
 };
 pub use decimal::{Decimal, DecimalError, MAX_DECIMAL_SCALE};
 pub use error::{ModelError, ValidationCode, ValidationIssue};

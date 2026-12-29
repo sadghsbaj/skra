@@ -12,6 +12,7 @@ pub mod fts;
 pub mod records;
 mod schema_ops;
 mod script_host;
+pub mod sync_bridge;
 mod undo;
 pub mod verify;
 
@@ -87,6 +88,7 @@ pub use bundle::{
 };
 pub use error::StorageError;
 pub use skra_model::Record;
+pub use sync_bridge::{ConflictResolution, RemoteApplyOutcome, SyncBlobEntry};
 pub use verify::{DatabaseStats, VerificationReport, VerifyIssue};
 
 use bundle::BundlePaths;
@@ -441,6 +443,6 @@ mod tests {
         assert!(policy.wal_mode);
         assert!(policy.enforce_foreign_keys);
         assert!(policy.verify_on_open);
-        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(3));
+        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(4));
     }
 }

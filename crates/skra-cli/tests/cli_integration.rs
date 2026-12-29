@@ -327,6 +327,85 @@ fn cli_wave2_query_hint_exit_code_and_backup_readonly() -> TestResult {
         .output()?;
     assert!(dts_file_cmd.status.success());
     assert_eq!(std::fs::read_to_string(&out_file)?, dts_str);
+    Ok(())
+}
+
+#[test]
+fn cli_sync_keygen_status_conflicts_and_folder() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("sync_cli_db");
+    let bin = env!("CARGO_BIN_EXE_skra");
+
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy(), "--name", "SyncCliDb"])
+        .output()?;
+    assert!(init.status.success());
+
+    // Put a sentinel file in tmp_trash to verify read-only sync commands do not mutate bundle.
+    let sentinel = db_dir.join("tmp_trash").join("sentinel.tmp");
+    std::fs::create_dir_all(db_dir.join("tmp_trash"))?;
+    std::fs::write(&sentinel, b"keep-me")?;
+
+    let keygen = Command::new(bin).args(["sync", "keygen"]).output()?;
+    assert!(keygen.status.success());
+    let key_b64 = String::from_utf8(keygen.stdout)?.trim().to_owned();
+    let key_file = tmp.path().join("sync.key");
+    std::fs::write(&key_file, &key_b64)?;
+
+    let sync_status = Command::new(bin)
+        .args(["sync", "status", &db_dir.to_string_lossy(), "--json"])
+        .output()?;
+    assert!(sync_status.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&sync_status.stdout)?;
+    assert_eq!(status_json["open_conflicts"], 0);
+    assert!(
+        sentinel.exists(),
+        "skra sync status must stay strictly read-only"
+    );
+
+    let sync_conflicts = Command::new(bin)
+        .args(["sync", "conflicts", &db_dir.to_string_lossy(), "--json"])
+        .output()?;
+    assert!(sync_conflicts.status.success());
+    assert!(
+        sentinel.exists(),
+        "skra sync conflicts must stay strictly read-only"
+    );
+
+    // Add a table via storage so there is at least 1 op to push.
+    {
+        let db = skra_storage::Database::open(&db_dir, skra_storage::StoragePolicy::default())?.db;
+        db.execute(skra_model::Command::Schema(Box::new(
+            skra_model::SchemaOp::CreateTable {
+                table_id: None,
+                api_name: skra_model::ApiName::new("items")?,
+                display_name: skra_model::DisplayName::new("Items")?,
+                description: String::new(),
+                columns: vec![],
+            },
+        )))?;
+    }
+
+    let sync_folder = tmp.path().join("sync_store");
+    let sync_run = Command::new(bin)
+        .args([
+            "sync",
+            "folder",
+            &db_dir.to_string_lossy(),
+            "--sync-dir",
+            &sync_folder.to_string_lossy(),
+            "--key-file",
+            &key_file.to_string_lossy(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        sync_run.status.success(),
+        "skra sync folder failed: {}",
+        String::from_utf8_lossy(&sync_run.stderr)
+    );
+    let sync_json: serde_json::Value = serde_json::from_slice(&sync_run.stdout)?;
+    assert!(sync_json["batches_pushed"].as_u64().unwrap_or(0) >= 1);
 
     Ok(())
 }

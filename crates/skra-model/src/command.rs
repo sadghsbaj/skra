@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ColumnId, HlcTimestamp, IssueId, OpId, RecordId, RelationId, ScriptId, TableId, TxId,
+    ColumnId, ConflictId, HlcTimestamp, IssueId, NodeId, OpId, RecordId, RelationId, ScriptId,
+    TableId, TxId,
 };
 use crate::names::{ApiName, DisplayName};
 use crate::schema::{
@@ -528,6 +529,21 @@ impl SyncOpKind {
             Self::SchemaOp => "schema_op",
         }
     }
+
+    /// Parses a [`SyncOpKind`] from its persisted catalog tag.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "cell_set" => Some(Self::CellSet),
+            "record_insert" => Some(Self::RecordInsert),
+            "record_tombstone" => Some(Self::RecordTombstone),
+            "record_restore" => Some(Self::RecordRestore),
+            "relation_link" => Some(Self::RelationLink),
+            "relation_unlink" => Some(Self::RelationUnlink),
+            "schema_op" => Some(Self::SchemaOp),
+            _ => None,
+        }
+    }
 }
 
 /// Atomic operation-log entry recorded alongside every local mutation.
@@ -547,4 +563,114 @@ pub struct SyncOp {
     pub target_column: Option<ColumnId>,
     /// Canonical JSON payload describing the operation.
     pub payload_json: String,
+}
+
+/// Classification of a persisted sync conflict preserved in `_skra_conflicts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    /// Concurrent edits to the same cell on different devices (HLC LWW).
+    CellLww,
+    /// Concurrent offline cell edit vs. record soft-delete.
+    UpdateVsDelete,
+    /// Schema-vs.-data mismatch (e.g., concurrent type change + incompatible remote edit).
+    Schema,
+}
+
+impl ConflictKind {
+    /// Returns the persisted catalog tag.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::CellLww => "cell_lww",
+            Self::UpdateVsDelete => "update_vs_delete",
+            Self::Schema => "schema",
+        }
+    }
+
+    /// Parses a [`ConflictKind`] from its persisted catalog tag.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "cell_lww" => Some(Self::CellLww),
+            "update_vs_delete" => Some(Self::UpdateVsDelete),
+            "schema" => Some(Self::Schema),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted conflict record preserving superseded remote/local data for 1-click audit & recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConflict {
+    /// Stable conflict identifier.
+    pub id: ConflictId,
+    /// Affected table.
+    pub table_id: TableId,
+    /// Affected record.
+    pub record_id: RecordId,
+    /// Affected column (`None` for record-level delete conflicts).
+    pub column_id: Option<ColumnId>,
+    /// Conflict classification.
+    pub kind: ConflictKind,
+    /// Operation that won deterministic HLC ordering.
+    pub winner_op_id: OpId,
+    /// Superseded operation whose data is preserved below.
+    pub loser_op_id: OpId,
+    /// Preserved superseded value serialized as JSON.
+    pub loser_value_json: String,
+    /// Preserved superseded HLC timestamp.
+    pub loser_hlc: HlcTimestamp,
+    /// UTC ms when resolved (`None` while open).
+    pub resolved_at: Option<i64>,
+    /// UTC ms when detected.
+    pub created_at: i64,
+}
+
+/// User-facing safety shield alert emitted before applying potentially destructive sync state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "shield", rename_all = "snake_case")]
+pub enum SyncShieldAlert {
+    /// Incoming sync batch would soft-delete more records than the configured safety threshold.
+    MassDeletion {
+        /// Table exceeding the deletion threshold.
+        table_id: TableId,
+        /// Number of active records that would be deleted.
+        delete_count: u64,
+        /// Total active records currently in `table_id`.
+        active_count: u64,
+    },
+    /// Remote peer HLC clock drifts dangerously far ahead of local wall clock.
+    ClockSkew {
+        /// Peer node reporting the drifted timestamp.
+        peer_node_id: NodeId,
+        /// Observed forward drift in milliseconds.
+        drift_ms: u64,
+        /// Maximum permitted drift in milliseconds.
+        max_drift_ms: u64,
+    },
+    /// Empty local database attempted to push when remote storage already contains peer batches.
+    StartFreshPullRequired {
+        /// Number of existing remote op batches detected.
+        remote_batch_count: u64,
+    },
+}
+
+/// Read-only status snapshot of a database's local sync state (for UI badges & CLI diagnostics).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusSummary {
+    /// Local device replica identifier.
+    pub local_node_id: NodeId,
+    /// Number of local operations not yet pushed to a remote batch.
+    pub pending_local_ops: u64,
+    /// Number of deferred remote operations awaiting missing schema/parent dependencies.
+    pub pending_remote_ops: u64,
+    /// Number of open unresolved entries in `_skra_conflicts`.
+    pub open_conflicts: u64,
+    /// Number of known remote peers tracked in `_skra_sync_peers`.
+    pub known_peers: u64,
+    /// Number of remote blobs available for lazy on-demand download (not yet stored locally).
+    pub lazy_remote_blobs: u64,
+    /// Whether `data.sqlite` appears to live inside a third-party cloud-synced folder.
+    pub cloud_folder_warning: bool,
 }

@@ -62,8 +62,9 @@ Alle Daten-, Schema- und Artefakt-Änderungen laufen über typisierte, atomare O
   - 256-bit symmetrische Verschlüsselung und 256-bit Hashes bieten auch gegen Grover-Angriffe 128-bit Post-Quantum-Sicherheit (NIST-konform). Es findet beim Cloud-Sync kein klassischer asymmetrischer Schlüsselaustausch statt.
   - Authentifizierungstag (Poly1305) schützt gleichzeitig vor halb geschriebenen Dateien (z. B. abgebrochener Upload auf WebDAV/Syncthing): ungültige Chunks werden sauber verworfen und nie auf SQLite angewandt.
 - **Data-in-Transit (LAN-P2P & Cloud-HTTPS — Hybrid Post-Quantum Forward Secrecy):**
-  - Sowohl Cloud-HTTPS als auch LAN-P2P nutzen **TLS 1.3 mit Hybrid Post-Quantum Key Exchange (`X25519MLKEM768`, NIST FIPS 203 / RFC 10024)** über **`rustls` (`prefer-post-quantum`)** statt selbstgebauter Krypto-Protokolle.
-  - Im LAN authentifizieren sich gepairte Geräte gegenseitig über beim Pairing ausgetauschte Zertifikate bzw. an den `SyncKey` gebundene Channel-Authentifizierung; `mdns-sd` kündigt im WLAN ausschließlich einen blinden, anonymen Hash an (keine DB-Namen im Klartext).
+  - Cloud-HTTPS nutzt **TLS 1.3 mit Hybrid Post-Quantum Key Exchange (`X25519MLKEM768`, NIST FIPS 203 / RFC 10024)** über **`rustls` (`prefer-post-quantum`)**.
+  - Für **LAN-P2P** setzt `skra-sync` (`SKLP v2`) auf ein 100 % pure-Rust (`#![forbid(unsafe_code)]`, keine C/CMake/NASM-Abhängigkeit für Android-NDK) authentifiziertes Hybrid-PQ-Protokoll (`x25519-dalek` + NIST FIPS 203 `fips203::ml_kem_768` + Pre-KEM `SyncKey`-Authenticator + direktionales `XChaCha20-Poly1305` mit streng monotonem Frame-Counter). Weder `db_id` noch `node_id` werden im Klartext übertragen; `ClientHello` trägt ausschließlich einen stündlich rotierenden blinden Tag + MAC (kein `db_id`-Oracle, kein Pre-Auth-KEM-DoS), und `node_id` wird erst im verschlüsselten Kanal ausgetauscht.
+  - `mdns-sd` kündigt im WLAN ausschließlich einen blinden, stündlich rotierenden Hash an (keine DB-Namen im Klartext).
 - **Crypto-Agility (Envelope-Versionierung von Tag 1):**
   - Jeder verschlüsselte Chunk und Blob beginnt mit einem festen, versionierten Header (`magic | format_version | crypto_suite_id | nonce | ciphertext+tag`), sodass künftige Algorithmen nahtlos rotiert werden können.
 

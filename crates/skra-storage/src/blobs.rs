@@ -345,11 +345,22 @@ pub(crate) fn gc_blobs(
             }
         }
 
+        let has_sync_blobs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_sync_blobs')",
+            [],
+            |r| r.get(0),
+        )?;
         for (hash, _, size) in &candidates {
             tx.execute(
                 "DELETE FROM _skra_blobs WHERE blake3_hash = ?1",
                 params![hash.as_bytes().as_slice()],
             )?;
+            if has_sync_blobs {
+                let _ = tx.execute(
+                    "UPDATE _skra_sync_blobs SET local_present = 0 WHERE blake3_hash = ?1",
+                    params![hash.as_bytes().as_slice()],
+                )?;
+            }
             report.removed_catalog_entries = report.removed_catalog_entries.saturating_add(1);
             report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(*size);
         }
@@ -529,6 +540,21 @@ fn collect_referenced_blob_hashes(conn: &Connection) -> Result<HashSet<BlobHash>
     while let Some(r) = conf_rows.next()? {
         let loser: String = r.get(0)?;
         scan_text_for_hex_hashes(&loser, &mut referenced);
+    }
+
+    // 7. Deferred out-of-order sync ops (`_skra_sync_pending`, Engine v4+).
+    let has_pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_sync_pending')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_pending {
+        let mut pend_stmt = conn.prepare("SELECT op_json FROM _skra_sync_pending")?;
+        let mut pend_rows = pend_stmt.query([])?;
+        while let Some(r) = pend_rows.next()? {
+            let raw: String = r.get(0)?;
+            scan_text_for_hex_hashes(&raw, &mut referenced);
+        }
     }
 
     Ok(referenced)

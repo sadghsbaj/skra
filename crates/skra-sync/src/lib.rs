@@ -1,8 +1,33 @@
-//! Transport-independent sync engine using cell-level operations and HLC conflict resolution.
+//! Transport-independent multi-device sync engine using cell-level HLC CRDTs, conflict
+//! preservation, 4 mandatory safety shields, post-quantum-safe E2EE envelopes
+//! (`XChaCha20-Poly1305` + `BLAKE3-KDF` + `Argon2id`), and Hybrid `X25519 + ML-KEM-768` LAN-P2P.
+
+pub mod backend;
+pub mod crypto;
+pub mod engine;
+pub mod error;
+pub mod lan;
 
 use skra_model::{HlcTimestamp, RecordId};
 
-/// A single atomic mutation targeting one cell of a record.
+pub use backend::{
+    LocalFolderBackend, MemoryBackend, SyncBackend, checkpoint_path, op_batch_path,
+    parse_op_batch_path, parse_sync_blob_path, sync_blob_path, validate_sync_path,
+};
+pub use crypto::{
+    AEAD_TAG_LEN, Argon2Params, CryptoSuite, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_VERSION,
+    EnvelopeKind, PairingPayload, SyncKey, blind_discovery_tag, blind_discovery_tags_window,
+    decrypt_envelope, decrypt_recovery_envelope, encrypt_envelope, encrypt_recovery_envelope,
+};
+pub use engine::{BlobManifestRef, SyncEngine, SyncReport};
+pub use error::{
+    BlobSyncMode, DEFAULT_MAX_BATCH_OPS, DEFAULT_MAX_CLOCK_SKEW_MS, MAX_SYNC_OBJECT_BYTES,
+    SyncApproval, SyncError, SyncPolicy,
+};
+pub use lan::{LanSyncReport, PqLanChannel, sync_lan_initiator, sync_lan_responder};
+pub use skra_storage::{ConflictResolution, RemoteApplyOutcome, SyncBlobEntry};
+
+/// A single atomic mutation targeting one cell of a record (lightweight LWW helper).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellOp {
     /// Causal timestamp used for deterministic merge ordering.

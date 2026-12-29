@@ -74,6 +74,7 @@ pub(super) fn apply_rebuild_schema_op(
     op: &SchemaOp,
     mut preview: SchemaImpactReport,
     backup_path: Option<&std::path::Path>,
+    record_sync: bool,
 ) -> Result<CommandOutcome, StorageError> {
     let ts = now_ms();
     let op_json = serde_json::to_string(op)?;
@@ -235,14 +236,16 @@ pub(super) fn apply_rebuild_schema_op(
 
     let next_ver = catalog::bump_schema_version(&tx)?;
     record_migration(&tx, next_ver.0, &op_json, &preview, backup_path, ts)?;
-    catalog::record_sync_op(
-        &tx,
-        SyncOpKind::SchemaOp,
-        target_table_id,
-        None,
-        target_column_id,
-        &serde_json::to_value(op)?,
-    )?;
+    if record_sync {
+        catalog::record_sync_op(
+            &tx,
+            SyncOpKind::SchemaOp,
+            target_table_id,
+            None,
+            target_column_id,
+            &serde_json::to_value(op)?,
+        )?;
+    }
 
     tx.commit()?;
     Ok(CommandOutcome {

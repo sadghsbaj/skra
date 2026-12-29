@@ -1,6 +1,6 @@
 [package]
 name = "skra-sync"
-description = "Transport-independent CRDT operation log and conflict resolution engine for Skra."
+description = "Transport-independent CRDT operation log, conflict resolution, and post-quantum E2EE sync engine for Skra."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,30 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+argon2.workspace = true
+base64.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+fips203.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 skra-model.workspace = true
+skra-storage.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "sync_benchmarks"
+harness = false
 
 [lints]
 workspace = true

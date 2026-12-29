@@ -335,6 +335,24 @@ pub(crate) fn verify_database(
     // 6. Verify every blob's size and BLAKE3 checksum (both inline and external).
     let mut blobs_checked = 0usize;
     let mut known_blob_hashes: HashSet<BlobHash> = HashSet::new();
+    // In Lazy sync mode (Engine v4+), remote-present blobs tracked in `_skra_sync_blobs`
+    // are valid attachment references even before on-demand local download.
+    if user_version >= 4 {
+        let has_sync_blobs: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_sync_blobs')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_sync_blobs {
+            let mut sb_stmt =
+                conn.prepare("SELECT blake3_hash FROM _skra_sync_blobs WHERE remote_present = 1")?;
+            let mut sb_rows = sb_stmt.query([])?;
+            while let Some(r) = sb_rows.next()? {
+                let hb: Vec<u8> = r.get(0)?;
+                known_blob_hashes.insert(BlobHash::from_slice(&hb)?);
+            }
+        }
+    }
     let mut blob_stmt =
         conn.prepare("SELECT blake3_hash, storage_tier, size_bytes, inline_data FROM _skra_blobs")?;
     let mut blob_rows = blob_stmt.query([])?;
