@@ -1,12 +1,18 @@
-//! Command-line interface for Skra (strict read-only diagnostics, integrity checks, and backups).
+//! Command-line interface for Skra (strict read-only diagnostics, queries, integrity checks, and backups).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use skra_query::MAX_PAGE_SIZE;
+use skra_model::{
+    CatalogSnapshot, CellValue, ColumnRef, CountMode, FilterExpr, IsoDate, Locale, NullsOrder,
+    PaginationSpec, QueryContext, QuerySpec, SortClause, SortDirection, SystemColumn, TableDef,
+};
+use skra_query::{MAX_PAGE_SIZE, QueryEngine, QueryOptions, parse_quick_filter};
 use skra_script::ScriptLimits;
 use skra_storage::{
     CATALOG_SCHEMA_VERSION, CreateConfig, Database, INLINE_BLOB_THRESHOLD_BYTES, StoragePolicy,
+    read_manifest,
 };
 
 fn main() -> ExitCode {
@@ -37,6 +43,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         Some("inspect") => cmd_inspect(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("backup") => cmd_backup(&args[1..]),
+        Some("query") => cmd_query(&args[1..]),
+        Some("search") => cmd_search(&args[1..]),
         Some("--version" | "-V") => {
             println!("skra {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -245,6 +253,384 @@ fn cmd_backup(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[allow(clippy::too_many_lines)]
+fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
+    const USAGE: &str = "skra query <dir> <table> [--filter <expr>] [--sort <col>:<asc|desc>] [--limit <n>] [--locale <en|de>] [--today <YYYY-MM-DD>] [--json]";
+
+    let mut positional: Vec<String> = Vec::new();
+    let mut filter_texts: Vec<String> = Vec::new();
+    let mut sort_specs: Vec<String> = Vec::new();
+    let mut limit: u16 = 50;
+    let mut locale_override: Option<Locale> = None;
+    let mut today_override: Option<IsoDate> = None;
+    let mut as_json = false;
+    let mut end_of_opts = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_opts {
+            match arg {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    println!("Usage: {USAGE}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--filter" => {
+                    let val = args.get(i + 1).ok_or("--filter requires a value")?;
+                    filter_texts.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+                "--sort" => {
+                    let val = args.get(i + 1).ok_or("--sort requires a value")?;
+                    sort_specs.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+                "--limit" => {
+                    let val = args.get(i + 1).ok_or("--limit requires a value")?;
+                    limit = val.parse::<u16>().map_err(|_| {
+                        format!("invalid --limit `{val}` (expected 1..={MAX_PAGE_SIZE})")
+                    })?;
+                    if limit == 0 || limit > MAX_PAGE_SIZE {
+                        return Err(format!("--limit must be between 1 and {MAX_PAGE_SIZE}"));
+                    }
+                    i += 2;
+                    continue;
+                }
+                "--locale" => {
+                    let val = args.get(i + 1).ok_or("--locale requires a value")?;
+                    locale_override = Some(parse_locale(val)?);
+                    i += 2;
+                    continue;
+                }
+                "--today" => {
+                    let val = args.get(i + 1).ok_or("--today requires YYYY-MM-DD")?;
+                    today_override = Some(
+                        val.parse::<IsoDate>()
+                            .map_err(|e| format!("invalid --today `{val}`: {e}"))?,
+                    );
+                    i += 2;
+                    continue;
+                }
+                flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+                _ => {}
+            }
+        }
+        positional.push(arg.to_owned());
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err(format!("usage: {USAGE}"));
+    }
+
+    let dir = &positional[0];
+    let table_selector = &positional[1];
+    let engine = QueryEngine::open_readonly(dir).map_err(|e| e.to_string())?;
+    let catalog = engine.catalog_snapshot().map_err(|e| e.to_string())?;
+    let table = resolve_table(&catalog, table_selector)?;
+
+    let locale = match locale_override {
+        Some(l) => l,
+        None => read_manifest(std::path::Path::new(dir))
+            .ok()
+            .and_then(|m| parse_locale(&m.default_locale).ok())
+            .unwrap_or(Locale::En),
+    };
+    let (now_ms, today) = current_utc_now_and_date(today_override)?;
+    let ctx = QueryContext::new(now_ms, today, 0, locale);
+
+    let mut filter_parts = Vec::new();
+    let mut hints = Vec::new();
+    for raw in &filter_texts {
+        let parsed = parse_quick_filter(&catalog, table.id, raw, &ctx);
+        if let Some(f) = parsed.filter {
+            filter_parts.push(f);
+        }
+        hints.extend(parsed.hints);
+    }
+    let filter = match filter_parts.len() {
+        0 => None,
+        1 => Some(filter_parts.remove(0)),
+        _ => Some(FilterExpr::And(filter_parts)),
+    };
+
+    let mut sort_clauses = Vec::with_capacity(sort_specs.len());
+    for raw_sort in &sort_specs {
+        sort_clauses.push(parse_sort_clause(&catalog, table, raw_sort)?);
+    }
+
+    let spec = QuerySpec {
+        table_id: table.id,
+        columns: None,
+        filter,
+        sort: sort_clauses,
+        pagination: PaginationSpec {
+            limit,
+            ..PaginationSpec::default()
+        },
+        include_deleted: false,
+        include_cell_issues: true,
+        count_mode: CountMode::Exact,
+    };
+
+    let page = engine
+        .query_page(&spec, &ctx, &QueryOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    if as_json {
+        let payload = serde_json::json!({
+            "table": table.api_name.as_str(),
+            "table_id": table.id,
+            "total_count": page.total_count,
+            "has_next": page.has_next,
+            "hints": hints,
+            "rows": page.rows,
+        });
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else {
+        for hint in &hints {
+            eprintln!("hint: {hint:?}");
+        }
+        let cols: Vec<_> = catalog
+            .columns
+            .iter()
+            .filter(|c| c.table_id == table.id && c.archived_at.is_none())
+            .collect();
+        let total_str = page
+            .total_count
+            .map_or_else(|| "?".to_owned(), |c| c.count.to_string());
+        println!(
+            "Table `{}` ({}) — {} row(s) shown (total: {total_str})",
+            table.display_name.as_str(),
+            table.api_name.as_str(),
+            page.rows.len()
+        );
+        for row in &page.rows {
+            let mut parts = vec![format!("id={}", row.record.id)];
+            for col in &cols {
+                if let Some(val) = row.record.values.get(&col.id) {
+                    parts.push(format!("{}={}", col.api_name.as_str(), format_cell(val)));
+                } else if let Some(agg) = row.rollups.get(&col.id) {
+                    parts.push(format!("{}={agg:?}", col.api_name.as_str()));
+                }
+            }
+            println!("  {}", parts.join(" | "));
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_search(args: &[String]) -> Result<ExitCode, String> {
+    const USAGE: &str = "skra search <dir> <query> [--limit <n>] [--json]";
+
+    let mut positional: Vec<String> = Vec::new();
+    let mut limit: u16 = 25;
+    let mut as_json = false;
+    let mut end_of_opts = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_opts {
+            match arg {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    println!("Usage: {USAGE}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "--json" => {
+                    as_json = true;
+                    i += 1;
+                    continue;
+                }
+                "--limit" => {
+                    let val = args.get(i + 1).ok_or("--limit requires a value")?;
+                    limit = val.parse::<u16>().map_err(|_| {
+                        format!("invalid --limit `{val}` (expected 1..={MAX_PAGE_SIZE})")
+                    })?;
+                    if limit == 0 || limit > MAX_PAGE_SIZE {
+                        return Err(format!("--limit must be between 1 and {MAX_PAGE_SIZE}"));
+                    }
+                    i += 2;
+                    continue;
+                }
+                flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+                _ => {}
+            }
+        }
+        positional.push(arg.to_owned());
+        i += 1;
+    }
+
+    if positional.len() != 2 {
+        return Err(format!("usage: {USAGE}"));
+    }
+
+    let engine = QueryEngine::open_readonly(&positional[0]).map_err(|e| e.to_string())?;
+    let hits = engine
+        .search_global(&positional[1], limit, &QueryOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    if as_json {
+        let text = serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?;
+        println!("{text}");
+    } else if hits.is_empty() {
+        println!("No results.");
+    } else {
+        for hit in &hits {
+            println!(
+                "[{}] {} (rank={:.3}): {}",
+                hit.table_display_name, hit.record_id, hit.rank, hit.snippet
+            );
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse_locale(raw: &str) -> Result<Locale, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "de" || lower.starts_with("de-") || lower.starts_with("de_") {
+        Ok(Locale::De)
+    } else if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
+        Ok(Locale::En)
+    } else {
+        Err(format!(
+            "unsupported locale `{raw}` (expected `en` or `de`)"
+        ))
+    }
+}
+
+fn current_utc_now_and_date(today_override: Option<IsoDate>) -> Result<(i64, IsoDate), String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let today = if let Some(d) = today_override {
+        d
+    } else {
+        let days = i32::try_from(now_ms.div_euclid(86_400_000)).unwrap_or(0);
+        IsoDate::from_days_since_epoch(days).map_err(|e| e.to_string())?
+    };
+    Ok((now_ms, today))
+}
+
+fn resolve_table<'a>(catalog: &'a CatalogSnapshot, selector: &str) -> Result<&'a TableDef, String> {
+    let lower = selector.to_lowercase();
+    catalog
+        .tables
+        .iter()
+        .filter(|t| t.archived_at.is_none())
+        .find(|t| {
+            t.api_name.as_str().to_lowercase() == lower
+                || t.display_name.as_str().to_lowercase() == lower
+                || t.id.to_string() == selector
+        })
+        .ok_or_else(|| format!("table not found: `{selector}`"))
+}
+
+fn resolve_sort_column(
+    catalog: &CatalogSnapshot,
+    table: &TableDef,
+    col_part: &str,
+) -> Option<ColumnRef> {
+    let lower = col_part.to_lowercase();
+    match lower.as_str() {
+        "id" | "_id" => Some(ColumnRef::System(SystemColumn::Id)),
+        "created_at" | "_created_at" => Some(ColumnRef::System(SystemColumn::CreatedAt)),
+        "updated_at" | "_updated_at" => Some(ColumnRef::System(SystemColumn::UpdatedAt)),
+        _ => catalog
+            .columns
+            .iter()
+            .filter(|c| c.table_id == table.id && c.archived_at.is_none())
+            .find(|c| {
+                c.api_name.as_str().to_lowercase() == lower
+                    || c.display_name.as_str().to_lowercase() == lower
+                    || c.id.to_string() == col_part
+            })
+            .map(|c| ColumnRef::User(c.id)),
+    }
+}
+
+fn parse_sort_clause(
+    catalog: &CatalogSnapshot,
+    table: &TableDef,
+    raw: &str,
+) -> Result<SortClause, String> {
+    // Allow column display names containing `:` when passed verbatim without `:asc`/`:desc`.
+    if let Some(column) = resolve_sort_column(catalog, table, raw) {
+        return Ok(SortClause {
+            column,
+            direction: SortDirection::Asc,
+            nulls: NullsOrder::Last,
+            case_insensitive: false,
+        });
+    }
+
+    let (col_part, dir_part) = match raw.rsplit_once(':') {
+        Some((c, d)) => (c, Some(d)),
+        None => (raw, None),
+    };
+    let direction = match dir_part.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("asc") => SortDirection::Asc,
+        Some("desc") => SortDirection::Desc,
+        Some(other) => {
+            return Err(format!(
+                "invalid sort direction `{other}` in `{raw}` (expected `asc` or `desc`)"
+            ));
+        }
+    };
+
+    let column = resolve_sort_column(catalog, table, col_part).ok_or_else(|| {
+        format!(
+            "column `{col_part}` not found on table `{}`",
+            table.api_name.as_str()
+        )
+    })?;
+
+    Ok(SortClause {
+        column,
+        direction,
+        nulls: NullsOrder::Last,
+        case_insensitive: false,
+    })
+}
+
+fn format_cell(val: &CellValue) -> String {
+    match val {
+        CellValue::Null => "NULL".to_owned(),
+        CellValue::Text(s) | CellValue::SingleSelect(s) => s.clone(),
+        CellValue::Integer(n) => n.to_string(),
+        CellValue::Decimal(d) => d.to_string(),
+        CellValue::Float(f) => f.to_string(),
+        CellValue::Boolean(b) => b.to_string(),
+        CellValue::Date(d) => d.to_string(),
+        CellValue::DateTime(ms) => ms.to_string(),
+        CellValue::Duration(ms) => format!("{ms}ms"),
+        CellValue::MultiSelect(items) => format!("[{}]", items.join(",")),
+        CellValue::Relation(rid) => rid.to_string(),
+        CellValue::Attachments(hashes) => format!("{} blob(s)", hashes.len()),
+        CellValue::Json(v) => v.to_string(),
+    }
+}
+
 fn print_info() {
     let policy = StoragePolicy::default();
     let limits = ScriptLimits::default();
@@ -269,5 +655,9 @@ fn print_usage() {
     println!("  skra inspect <dir> [--json]                     Show catalog and record stats");
     println!("  skra verify <dir> [--json]                      Verify SQLite, views, and blobs");
     println!("  skra backup <dir> <target.sqlite>               Create consistent SQLite backup");
+    println!("  skra query <dir> <table> [options]              Run a read-only table query");
+    println!(
+        "  skra search <dir> <query> [--limit N] [--json]  Run a read-only global FTS5 search"
+    );
     println!("  skra --version                                  Print version");
 }

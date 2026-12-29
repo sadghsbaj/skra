@@ -117,3 +117,115 @@ fn cli_verify_readonly_reports_manifest_corruption_as_json_without_mutating_bund
 
     Ok(())
 }
+
+#[test]
+fn cli_query_and_search_execute_readonly_with_filter_and_sort() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use skra_model::{
+        ApiName, CellValue, ColumnConstraints, ColumnId, ColumnSpec, Command as SkraCommand,
+        Decimal, DisplayName, FieldType, SchemaOp, TableId, TypeConfig,
+    };
+    use skra_storage::{CreateConfig, Database};
+
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("query_cli_db");
+
+    let mut cfg = CreateConfig::new("QueryCLI");
+    cfg.default_locale = "de".to_owned();
+    let db = Database::create(&db_dir, &cfg)?;
+
+    let tid = TableId::new_v7();
+    let c_title = ColumnId::new_v7();
+    let c_amount = ColumnId::new_v7();
+
+    db.execute(SkraCommand::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("invoices")?,
+        display_name: DisplayName::new("Rechnungen")?,
+        description: String::new(),
+        columns: vec![
+            ColumnSpec {
+                column_id: Some(c_title),
+                api_name: ApiName::new("title")?,
+                display_name: DisplayName::new("Titel")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            },
+            ColumnSpec {
+                column_id: Some(c_amount),
+                api_name: ApiName::new("amount")?,
+                display_name: DisplayName::new("Betrag")?,
+                field_type: FieldType::Decimal,
+                type_config: TypeConfig {
+                    decimal_scale: 2,
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            },
+        ],
+    })))?;
+
+    let mut r1 = BTreeMap::new();
+    r1.insert(c_title, CellValue::Text("Müller Beratung GmbH".to_owned()));
+    r1.insert(c_amount, CellValue::Decimal("1500.50".parse::<Decimal>()?));
+    db.execute(SkraCommand::InsertRecord {
+        table_id: tid,
+        record_id: None,
+        values: r1,
+    })?;
+
+    let mut r2 = BTreeMap::new();
+    r2.insert(c_title, CellValue::Text("Kleinkram".to_owned()));
+    r2.insert(c_amount, CellValue::Decimal("25.00".parse::<Decimal>()?));
+    db.execute(SkraCommand::InsertRecord {
+        table_id: tid,
+        record_id: None,
+        values: r2,
+    })?;
+    drop(db);
+
+    // Plant a file in tmp/ to prove `skra query` and `skra search` are strictly read-only.
+    let sentinel = db_dir.join("tmp").join("do_not_touch.tmp");
+    std::fs::write(&sentinel, b"ro")?;
+
+    let q_out = Command::new(bin)
+        .args([
+            "query",
+            &db_dir.to_string_lossy(),
+            "invoices",
+            "--filter",
+            "betrag:>1.000,00",
+            "--sort",
+            "amount:desc",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        q_out.status.success(),
+        "query failed: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
+    let qjson: serde_json::Value = serde_json::from_slice(&q_out.stdout)?;
+    assert_eq!(qjson["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(qjson["total_count"]["count"], 1);
+
+    let s_out = Command::new(bin)
+        .args(["search", &db_dir.to_string_lossy(), "Muller", "--json"])
+        .output()?;
+    assert!(
+        s_out.status.success(),
+        "search failed: {}",
+        String::from_utf8_lossy(&s_out.stderr)
+    );
+    let sjson: serde_json::Value = serde_json::from_slice(&s_out.stdout)?;
+    assert_eq!(sjson.as_array().map(Vec::len), Some(1));
+    assert_eq!(sjson[0]["table_display_name"], "Rechnungen");
+
+    assert!(sentinel.exists(), "CLI query/search must stay read-only");
+    Ok(())
+}

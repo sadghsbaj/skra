@@ -52,4 +52,4 @@ specs/
   - [ADR-0004](adrs/0004-scripting-formulas-and-mobile-efficiency.md) — QuickJS-ng, Sandbox, Formel-DAG, `.d.ts` & Mobile-Effizienz
   - [ADR-0005](adrs/0005-views-reports-i18n-and-parsing.md) — Views, Widget-Linking, Find Mode, Typst-Reports, i18n & AI-Grenzen
 - **Markt- & Nutzerstudie:** [specs/research/00-synthesis.md](research/00-synthesis.md) (5 Einzelstudien).
-- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0 & **M1 Storage Core** abgeschlossen → nächster Schritt: **M2 Query Engine & Aggregates**).
+- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0, **M1 Storage Core** & **M2a Query Engine, Rollups, FTS5 & Find Mode** abgeschlossen → nächster Schritt: **M2b Import/Export** oder **M3 QuickJS Formulas & Scripting**).

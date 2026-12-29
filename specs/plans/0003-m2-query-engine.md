@@ -1,6 +1,6 @@
 # Plan 0003: M2 — Query Engine, Rollups, FTS5 & Find Mode
 
-- **Status:** Proposed (wartet auf Go von Colin nach M1-Red-Team-Abschluss)
+- **Status:** Completed (implementiert, per 3-Agenten-Red-Team gehärtet und mit Tier-2-Checks verifiziert)
 - **Datum:** 2026-12-29
 - **Technische Spezifikation:** [02-query-engine.md](../architecture/02-query-engine.md)
 - **Roadmap-Bezug:** Milestone M2 (Teil A: Query Engine) in [roadmap.md](../roadmap/roadmap.md)
