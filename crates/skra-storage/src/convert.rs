@@ -22,9 +22,9 @@ pub(crate) enum ConversionResult {
 /// Encodes a [`CellValue`] into an SQLite [`SqlValue`] matching `field_type` and `config`.
 ///
 /// # Errors
-/// Returns [`StorageError::ValidationFailed`] (wrapped by caller) or [`StorageError::Model`]
-/// if the value does not match `field_type` or violates decimal/float bounds.
-pub(crate) fn encode_cell_value(
+/// Returns a structured [`ValidationCode`] if the value does not match `field_type`
+/// or violates decimal/float bounds.
+pub fn encode_cell_value(
     value: &CellValue,
     field_type: FieldType,
     config: &TypeConfig,
@@ -81,7 +81,10 @@ pub(crate) fn encode_cell_value(
 }
 
 /// Decodes a stored SQLite [`SqlValue`] into a typed [`CellValue`].
-pub(crate) fn decode_sql_value(
+///
+/// # Errors
+/// Returns [`StorageError`] if the SQLite value does not match `field_type` or fails decoding.
+pub fn decode_sql_value(
     sql_val: SqlValue,
     field_type: FieldType,
     config: &TypeConfig,

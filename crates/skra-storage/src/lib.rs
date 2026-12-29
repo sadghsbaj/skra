@@ -7,10 +7,53 @@ mod catalog;
 mod convert;
 mod ddl;
 pub mod error;
+pub mod fts;
 pub mod records;
 mod schema_ops;
 mod undo;
 pub mod verify;
+
+/// Low-level SQLite codec and catalog helpers shared with `skra-query`.
+pub mod codec {
+    pub use crate::convert::{decode_sql_value, encode_cell_value};
+    pub use crate::ddl::quote_ident;
+    pub use crate::fts::{FTS_MAP_TABLE_NAME, FTS_TABLE_NAME, table_fts_token};
+
+    use rusqlite::Connection;
+    use skra_model::{CatalogSnapshot, SchemaVersion};
+
+    use crate::error::StorageError;
+
+    /// Reads the current logical [`SchemaVersion`] from `_skra_meta` on an existing connection.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `_skra_meta.schema_version` cannot be read or parsed.
+    pub fn read_schema_version(conn: &Connection) -> Result<SchemaVersion, StorageError> {
+        crate::catalog::read_schema_version(conn)
+    }
+
+    /// Loads a full [`CatalogSnapshot`] from an existing SQLite connection.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if catalog rows cannot be read or decoded.
+    pub fn load_catalog(conn: &Connection) -> Result<CatalogSnapshot, StorageError> {
+        crate::catalog::load_catalog(conn)
+    }
+
+    /// Validates a Skra bundle's SQLite header strictly read-only and returns an open
+    /// read-only SQLite connection without mutating any files in the bundle directory.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the bundle is missing, not a Skra database, newer than
+    /// this engine supports, or cannot be opened read-only.
+    pub fn open_readonly_validated(
+        root: impl AsRef<std::path::Path>,
+    ) -> Result<Connection, StorageError> {
+        let paths = crate::bundle::BundlePaths::new(root.as_ref());
+        let (conn, _ver) = crate::bundle::validate_header_readonly(&paths.sqlite)?;
+        Ok(conn)
+    }
+}
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -27,10 +70,12 @@ pub use bundle::{
     StoragePolicy, detect_cloud_sync_folder, read_manifest,
 };
 pub use error::StorageError;
-pub use records::Record;
+pub use skra_model::Record;
 pub use verify::{DatabaseStats, VerificationReport, VerifyIssue};
 
 use bundle::BundlePaths;
+
+const MAX_POOLED_READERS: usize = 4;
 
 /// Result of opening an existing database bundle, including non-fatal safety warnings.
 pub struct OpenOutcome {
@@ -48,6 +93,7 @@ pub struct Database {
     paths: BundlePaths,
     manifest: BundleManifest,
     writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
 }
 
 impl Database {
@@ -66,6 +112,7 @@ impl Database {
             paths,
             manifest,
             writer: Mutex::new(conn),
+            readers: Mutex::new(Vec::new()),
         })
     }
 
@@ -86,6 +133,7 @@ impl Database {
                 paths,
                 manifest,
                 writer: Mutex::new(conn),
+                readers: Mutex::new(Vec::new()),
             },
             warnings,
         })
@@ -110,6 +158,29 @@ impl Database {
     /// Returns [`StorageError::Sqlite`] if the read-only connection cannot be opened.
     pub fn open_reader(&self) -> Result<Connection, StorageError> {
         bundle::open_readonly_connection(&self.paths.sqlite)
+    }
+
+    /// Executes `f` using a pooled read-only SQLite connection (reusing page & statement caches).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if opening a reader fails or `f` returns an error.
+    pub fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let pooled = self.readers.lock().ok().and_then(|mut pool| pool.pop());
+        let conn = match pooled {
+            Some(c) => c,
+            None => self.open_reader()?,
+        };
+        let result = f(&conn);
+        if conn.is_autocommit()
+            && let Ok(mut pool) = self.readers.lock()
+            && pool.len() < MAX_POOLED_READERS
+        {
+            pool.push(conn);
+        }
+        result
     }
 
     /// Simulates a [`SchemaOp`] without modifying persistent database state.
@@ -323,6 +394,6 @@ mod tests {
         assert!(policy.wal_mode);
         assert!(policy.enforce_foreign_keys);
         assert!(policy.verify_on_open);
-        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(1));
+        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(2));
     }
 }

@@ -12,8 +12,8 @@ use skra_model::{
 
 use crate::blobs::external_blob_path;
 use crate::bundle::{
-    BundleManifest, BundlePaths, CATALOG_SCHEMA_VERSION, OpenWarning, detect_cloud_sync_folder,
-    open_readonly_connection, read_manifest, run_integrity_check, validate_header_readonly,
+    BundleManifest, BundlePaths, OpenWarning, detect_cloud_sync_folder, open_readonly_connection,
+    read_manifest, run_integrity_check, validate_header_readonly,
 };
 use crate::catalog;
 use crate::ddl::quote_ident;
@@ -111,8 +111,11 @@ pub(crate) fn verify_bundle_readonly(
     };
 
     let mut pre_issues = Vec::new();
-    match validate_header_readonly(&paths.sqlite) {
-        Ok((ro, _)) => drop(ro),
+    let user_version = match validate_header_readonly(&paths.sqlite) {
+        Ok((ro, ver)) => {
+            drop(ro);
+            ver
+        }
         Err(err) => {
             pre_issues.push(VerifyIssue {
                 category: "sqlite_integrity".to_owned(),
@@ -126,7 +129,7 @@ pub(crate) fn verify_bundle_readonly(
                 issues: pre_issues,
             });
         }
-    }
+    };
 
     let mut report = match verify_database(&conn, paths) {
         Ok(r) => r,
@@ -142,9 +145,8 @@ pub(crate) fn verify_bundle_readonly(
         },
     };
 
-    // Check manifest.json parity without mutating it.
-    if let Ok(expected_manifest) = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)
-    {
+    // Check manifest.json parity against the bundle's actual `user_version` without mutating it.
+    if let Ok(expected_manifest) = catalog::read_manifest_from_meta(&conn, user_version) {
         match read_manifest(&paths.root) {
             Ok(disk_manifest) if disk_manifest == expected_manifest => {}
             Ok(_) => {
@@ -170,7 +172,7 @@ pub(crate) fn verify_bundle_readonly(
 pub(crate) fn inspect_bundle_readonly(
     paths: &BundlePaths,
 ) -> Result<(BundleManifest, DatabaseStats, Vec<OpenWarning>), StorageError> {
-    let (conn, _ver) = validate_header_readonly(&paths.sqlite)?;
+    let (conn, user_version) = validate_header_readonly(&paths.sqlite)?;
     let _snap = ReadSnapshotGuard::enter(&conn)?;
 
     let mut warnings = Vec::new();
@@ -180,7 +182,7 @@ pub(crate) fn inspect_bundle_readonly(
         });
     }
 
-    let authoritative_manifest = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)?;
+    let authoritative_manifest = catalog::read_manifest_from_meta(&conn, user_version)?;
     let disk_manifest = read_manifest(&paths.root).ok();
     if disk_manifest.as_ref() != Some(&authoritative_manifest) {
         warnings.push(OpenWarning::ManifestRegenerated);
@@ -324,7 +326,13 @@ pub(crate) fn verify_database(
         }
     }
 
-    // 5. Verify every blob's size and BLAKE3 checksum (both inline and external).
+    // 5. Verify FTS5 index parity (for engine format v2+ bundles).
+    let user_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if user_version >= 2 {
+        verify_fts_parity(conn, &sqlite_tables, &tables, &mut issues)?;
+    }
+
+    // 6. Verify every blob's size and BLAKE3 checksum (both inline and external).
     let mut blobs_checked = 0usize;
     let mut known_blob_hashes: HashSet<BlobHash> = HashSet::new();
     let mut blob_stmt =
@@ -483,6 +491,112 @@ fn verify_meta_table(conn: &Connection, issues: &mut Vec<VerifyIssue>) {
             });
         }
     }
+}
+
+fn verify_fts_parity(
+    conn: &Connection,
+    sqlite_tables: &HashSet<String>,
+    tables: &[skra_model::TableDef],
+    issues: &mut Vec<VerifyIssue>,
+) -> Result<(), StorageError> {
+    if !sqlite_tables.contains(crate::fts::FTS_MAP_TABLE_NAME)
+        || !sqlite_tables.contains(crate::fts::FTS_TABLE_NAME)
+    {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: "missing FTS5 tables `_skra_fts_map` or `_skra_fts`".to_owned(),
+        });
+        return Ok(());
+    }
+
+    // 1. Check that `_skra_fts_map` has no entries belonging to archived or unknown tables.
+    let stale_table_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM _skra_fts_map AS m
+         WHERE NOT EXISTS (
+             SELECT 1 FROM _skra_tables AS t
+             WHERE t.table_id = m.table_id AND t.archived_at IS NULL
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    if stale_table_rows > 0 {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!(
+                "FTS5 map contains {stale_table_rows} stale row(s) for archived or unknown tables"
+            ),
+        });
+    }
+
+    // 2. Per-table bidirectional parity between active records and `_skra_fts_map` + `table_tok`.
+    let mut expected_active: i64 = 0;
+    for tbl in tables.iter().filter(|t| t.archived_at.is_none()) {
+        if !sqlite_tables.contains(&tbl.physical_name) {
+            continue;
+        }
+        let q = quote_ident(&tbl.physical_name);
+        let cnt: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM {q} WHERE _deleted_at IS NULL"),
+            [],
+            |r| r.get(0),
+        )?;
+        expected_active = expected_active.saturating_add(cnt);
+
+        let missing_in_fts: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM {q} AS p
+                 WHERE p._deleted_at IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM _skra_fts_map AS m
+                       WHERE m.table_id = ?1 AND m.record_id = p._id
+                   )"
+            ),
+            rusqlite::params![tbl.id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?;
+        let extra_in_fts: i64 = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM _skra_fts_map AS m
+                 WHERE m.table_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM {q} AS p
+                       WHERE p._id = m.record_id AND p._deleted_at IS NULL
+                   )"
+            ),
+            rusqlite::params![tbl.id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?;
+        let expected_tok = crate::fts::table_fts_token(tbl.id);
+        let bad_tok_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM _skra_fts_map AS m
+             LEFT JOIN _skra_fts AS f ON f.rowid = m.fts_rowid
+             WHERE m.table_id = ?1 AND (f.rowid IS NULL OR f.table_tok != ?2)",
+            rusqlite::params![tbl.id.as_bytes().as_slice(), expected_tok],
+            |r| r.get(0),
+        )?;
+        if missing_in_fts > 0 || extra_in_fts > 0 || bad_tok_rows > 0 {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!(
+                    "FTS5 desync on table {}: missing={missing_in_fts}, extra={extra_in_fts}, mismatched_fts_rowid_or_tok={bad_tok_rows}",
+                    tbl.id
+                ),
+            });
+        }
+    }
+
+    // 3. Global 1:1 count parity between `_skra_fts_map` and `_skra_fts` (detects orphan FTS rows).
+    let map_count: i64 = conn.query_row("SELECT COUNT(*) FROM _skra_fts_map", [], |r| r.get(0))?;
+    let fts_count: i64 = conn.query_row("SELECT COUNT(*) FROM _skra_fts", [], |r| r.get(0))?;
+    if map_count != expected_active || fts_count != expected_active {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!(
+                "FTS5 parity mismatch: active_records={expected_active}, fts_map={map_count}, fts={fts_count}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn verify_join_table_structure(

@@ -9,8 +9,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use skra_model::{
     CellValue, ColumnConstraints, ColumnDef, ColumnId, ColumnSpec, CommandOutcome, Decimal,
     DecimalError, Enforcement, FieldType, IsoDate, IssueKind, IssueSeverity, MAX_DECIMAL_SCALE,
-    MigrationId, PreviewIssue, RecordId, RelationId, RelationKind, SchemaImpactReport, SchemaOp,
-    SyncOpKind, TableDef, TableId, TypeConfig, ValidationCode, ValidationIssue,
+    MigrationId, PreviewIssue, RecordId, RelationDirection, RelationId, RelationKind, RollupAgg,
+    SchemaImpactReport, SchemaOp, SyncOpKind, TableDef, TableId, TypeConfig, ValidationCode,
+    ValidationIssue,
 };
 
 use crate::bundle::{BundlePaths, create_online_backup};
@@ -22,6 +23,7 @@ use crate::ddl::{
     sync_column_unique_index,
 };
 use crate::error::StorageError;
+use crate::fts;
 use crate::records::{SoftWarning, record_constraint_violation, validate_value_constraints};
 use crate::undo::{UndoAction, record_undo_tx};
 
@@ -103,6 +105,8 @@ pub(crate) fn preview_schema_op(
                 });
             }
             validate_type_config(*new_type, new_config)?;
+            validate_rollup_type_config(conn, *table_id, *new_type, new_config)?;
+            ensure_rollups_compatible_with_type_change(conn, *table_id, *column_id, *new_type)?;
 
             report.requires_table_rebuild = true;
             report.will_create_backup = true;
@@ -135,6 +139,7 @@ pub(crate) fn preview_schema_op(
                 });
             }
             validate_type_config(col.field_type, new_config)?;
+            validate_rollup_type_config(conn, *table_id, col.field_type, new_config)?;
             if is_relation_field(col.field_type)
                 && (new_config.target_table_id != col.type_config.target_table_id
                     || new_config.relation_id != col.type_config.relation_id)
@@ -211,7 +216,7 @@ pub(crate) fn preview_schema_op(
                     code: "table_is_archived",
                 });
             }
-            validate_column_spec(conn, column)?;
+            validate_column_spec(conn, Some(*table_id), column)?;
             let tbl_q = quote_ident(&table.physical_name);
             let mut stmt = conn.prepare(&format!(
                 "SELECT _id FROM {tbl_q} WHERE _deleted_at IS NULL ORDER BY _id ASC"
@@ -503,7 +508,7 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
     match op {
         SchemaOp::CreateTable { columns, .. } => {
             for spec in columns {
-                validate_column_spec(conn, spec)?;
+                validate_column_spec(conn, None, spec)?;
             }
         }
         SchemaOp::AddColumn { table_id, column } => {
@@ -513,7 +518,7 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
                     code: "table_is_archived",
                 });
             }
-            validate_column_spec(conn, column)?;
+            validate_column_spec(conn, Some(*table_id), column)?;
         }
         SchemaOp::PurgeTable {
             table_id,
@@ -577,6 +582,8 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
                 });
             }
             validate_type_config(*new_type, new_config)?;
+            validate_rollup_type_config(conn, *table_id, *new_type, new_config)?;
+            ensure_rollups_compatible_with_type_change(conn, *table_id, *column_id, *new_type)?;
         }
         SchemaOp::UpdateColumnConfig {
             table_id,
@@ -596,6 +603,7 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
                 });
             }
             validate_type_config(col.field_type, new_config)?;
+            validate_rollup_type_config(conn, *table_id, col.field_type, new_config)?;
             if is_relation_field(col.field_type)
                 && (new_config.target_table_id != col.type_config.target_table_id
                     || new_config.relation_id != col.type_config.relation_id)
@@ -647,6 +655,28 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
                     code: "relation_already_archived",
                 });
             }
+            ensure_no_active_rollup_depends_on_relation(conn, *relation_id)?;
+        }
+        SchemaOp::ArchiveTable { table_id } => {
+            let tbl = catalog::load_table(conn, *table_id)?;
+            if tbl.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_already_archived",
+                });
+            }
+            ensure_no_active_rollup_depends_on_table(conn, *table_id)?;
+        }
+        SchemaOp::ArchiveColumn {
+            table_id,
+            column_id,
+        } => {
+            let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_already_archived",
+                });
+            }
+            ensure_no_active_rollup_depends_on_column(conn, *table_id, *column_id)?;
         }
         _ => {}
     }
@@ -687,7 +717,7 @@ fn apply_fast_schema_op(
             columns,
         } => {
             for spec in columns {
-                validate_column_spec(&tx, spec)?;
+                validate_column_spec(&tx, *table_id, spec)?;
             }
             let tid = table_id.unwrap_or_else(TableId::new_v7);
             let phys = tid.physical_name();
@@ -791,6 +821,7 @@ fn apply_fast_schema_op(
                 "UPDATE _skra_tables SET archived_at = ?1, updated_at = ?1 WHERE table_id = ?2",
                 params![ts, table_id.as_bytes().as_slice()],
             )?;
+            fts::delete_table_fts(&tx, *table_id)?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             undo_pair = Some((
@@ -819,6 +850,12 @@ fn apply_fast_schema_op(
                 params![ts, table_id.as_bytes().as_slice()],
             )
             .map_err(|e| map_unique_err(e, tbl.display_name.as_str()))?;
+            for col in catalog::load_table_columns(&tx, *table_id)? {
+                if col.archived_at.is_none() && col.field_type == FieldType::Rollup {
+                    validate_rollup_type_config(&tx, *table_id, col.field_type, &col.type_config)?;
+                }
+            }
+            fts::rebuild_table_fts(&tx, *table_id)?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             undo_pair = Some((
@@ -838,7 +875,7 @@ fn apply_fast_schema_op(
                     code: "table_is_archived",
                 });
             }
-            validate_column_spec(&tx, column)?;
+            validate_column_spec(&tx, Some(*table_id), column)?;
             let sort_order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM _skra_columns WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
@@ -891,6 +928,9 @@ fn apply_fast_schema_op(
                 }
 
                 sync_column_unique_index(&tx, &tbl.physical_name, &col_def)?;
+                if col_def.default_value.as_ref().is_some_and(|v| !v.is_null()) {
+                    fts::rebuild_table_fts(&tx, *table_id)?;
+                }
             }
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
@@ -1001,6 +1041,12 @@ fn apply_fast_schema_op(
                     column_id.as_bytes().as_slice(),
                 ],
             )?;
+            if matches!(
+                old.field_type,
+                FieldType::SingleSelect | FieldType::MultiSelect
+            ) {
+                fts::rebuild_table_fts(&tx, *table_id)?;
+            }
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
@@ -1171,6 +1217,7 @@ fn apply_fast_schema_op(
             )?;
             let archived_col = load_column(&tx, *table_id, *column_id)?;
             sync_column_unique_index(&tx, &tbl.physical_name, &archived_col)?;
+            fts::rebuild_table_fts(&tx, *table_id)?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
@@ -1197,6 +1244,9 @@ fn apply_fast_schema_op(
 
             // If this column backs a relation, verify target table is active and references are live!
             validate_column_relation_on_restore(&tx, &tbl, &col, ts)?;
+            if col.field_type == FieldType::Rollup {
+                validate_rollup_type_config(&tx, *table_id, col.field_type, &col.type_config)?;
+            }
 
             tx.execute(
                 "UPDATE _skra_columns SET archived_at = NULL, updated_at = ?1
@@ -1248,6 +1298,7 @@ fn apply_fast_schema_op(
             }
             sync_column_unique_index(&tx, &tbl.physical_name, &restored_col)?;
             sync_column_fk_index(&tx, &tbl.physical_name, &restored_col)?;
+            fts::rebuild_table_fts(&tx, *table_id)?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
@@ -1581,6 +1632,7 @@ fn apply_rebuild_schema_op(
                 "DELETE FROM _skra_tables WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
             )?;
+            fts::delete_table_fts(&tx, *table_id)?;
             drop_all_readable_views(&tx)?;
             let phys_q = quote_ident(&tbl.physical_name);
             tx.execute_batch(&format!("DROP TABLE IF EXISTS {phys_q};"))?;
@@ -1662,6 +1714,7 @@ fn rebuild_for_type_change(
         });
     }
     validate_type_config(new_type, new_config)?;
+    validate_rollup_type_config(tx, table_id, new_type, new_config)?;
 
     // Load prior quarantine values BEFORE clearing `_skra_cell_issues` so chained
     // `ChangeColumnType` / `UpdateColumnConfig` never lose quarantined user data!
@@ -1859,6 +1912,7 @@ fn rebuild_for_type_change(
     }
 
     create_table_indexes(tx, &table.physical_name, &new_cols)?;
+    fts::rebuild_table_fts(tx, table_id)?;
     Ok(soft_count)
 }
 
@@ -1893,7 +1947,9 @@ fn rebuild_for_purge_column(
         ],
     )?;
 
-    rebuild_table_preserve_rows(tx, table_id)
+    rebuild_table_preserve_rows(tx, table_id)?;
+    fts::rebuild_table_fts(tx, table_id)?;
+    Ok(())
 }
 
 fn rebuild_table_preserve_rows(tx: &Connection, table_id: TableId) -> Result<(), StorageError> {
@@ -2080,13 +2136,24 @@ fn is_relation_field(ft: FieldType) -> bool {
     matches!(ft, FieldType::Relation1ToN | FieldType::RelationManyToMany)
 }
 
-fn validate_column_spec(conn: &Connection, spec: &ColumnSpec) -> Result<(), StorageError> {
+fn validate_column_spec(
+    conn: &Connection,
+    table_id: Option<TableId>,
+    spec: &ColumnSpec,
+) -> Result<(), StorageError> {
     if is_relation_field(spec.field_type) {
         return Err(StorageError::InvalidState {
             code: "use_relation_ops_for_relations",
         });
     }
     validate_type_config(spec.field_type, &spec.type_config)?;
+    if let Some(tid) = table_id {
+        validate_rollup_type_config(conn, tid, spec.field_type, &spec.type_config)?;
+    } else if spec.field_type == FieldType::Rollup || spec.type_config.rollup.is_some() {
+        return Err(StorageError::InvalidState {
+            code: "invalid_rollup_config",
+        });
+    }
     validate_constraints(spec.field_type, &spec.constraints)?;
     if let Some(default_val) = &spec.default_value
         && !default_val.is_null()
@@ -2160,6 +2227,227 @@ fn validate_default_select_membership(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validate_rollup_type_config(
+    conn: &Connection,
+    table_id: TableId,
+    field_type: FieldType,
+    config: &TypeConfig,
+) -> Result<(), StorageError> {
+    let Some(rc) = &config.rollup else {
+        if field_type == FieldType::Rollup {
+            return Err(StorageError::InvalidState {
+                code: "rollup_missing_config",
+            });
+        }
+        return Ok(());
+    };
+    if field_type != FieldType::Rollup {
+        return Err(StorageError::InvalidState {
+            code: "rollup_config_only_valid_on_rollup_column",
+        });
+    }
+    let rel = catalog::load_relation(conn, rc.relation_id)?;
+    if rel.archived_at.is_some() {
+        return Err(StorageError::InvalidState {
+            code: "relation_is_archived",
+        });
+    }
+    let remote_table_id = match rc.direction {
+        RelationDirection::Forward => {
+            if rel.source_table_id != table_id {
+                return Err(StorageError::InvalidState {
+                    code: "invalid_rollup_direction",
+                });
+            }
+            rel.target_table_id
+        }
+        RelationDirection::Reverse => {
+            if rel.target_table_id != table_id {
+                return Err(StorageError::InvalidState {
+                    code: "invalid_rollup_direction",
+                });
+            }
+            rel.source_table_id
+        }
+    };
+    let remote_table = catalog::load_table(conn, remote_table_id)?;
+    if remote_table.archived_at.is_some() {
+        return Err(StorageError::InvalidState {
+            code: "table_is_archived",
+        });
+    }
+    if rc.agg != RollupAgg::Count {
+        let tcid = rc.target_column_id.ok_or(StorageError::InvalidState {
+            code: "rollup_requires_target_column",
+        })?;
+        let tc = load_column(conn, remote_table_id, tcid)?;
+        if tc.archived_at.is_some() {
+            return Err(StorageError::InvalidState {
+                code: "column_is_archived",
+            });
+        }
+        if !tc.field_type.has_physical_column()
+            || matches!(tc.field_type, FieldType::Rollup | FieldType::Formula)
+        {
+            return Err(StorageError::InvalidState {
+                code: "invalid_rollup_target_type",
+            });
+        }
+        if matches!(rc.agg, RollupAgg::Sum | RollupAgg::Avg)
+            && !matches!(
+                tc.field_type,
+                FieldType::Integer | FieldType::Decimal | FieldType::Float | FieldType::Duration
+            )
+        {
+            return Err(StorageError::InvalidState {
+                code: "invalid_rollup_numeric_target",
+            });
+        }
+        if matches!(rc.agg, RollupAgg::Min | RollupAgg::Max)
+            && tc.field_type == FieldType::Relation1ToN
+        {
+            return Err(StorageError::InvalidState {
+                code: "invalid_rollup_target_type",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn active_rollup_columns(conn: &Connection) -> Result<Vec<ColumnDef>, StorageError> {
+    let tables = catalog::load_all_tables(conn)?;
+    let active_tables: HashSet<TableId> = tables
+        .iter()
+        .filter(|t| t.archived_at.is_none())
+        .map(|t| t.id)
+        .collect();
+    let cols = catalog::load_all_columns(conn)?;
+    Ok(cols
+        .into_iter()
+        .filter(|c| {
+            c.archived_at.is_none()
+                && c.field_type == FieldType::Rollup
+                && active_tables.contains(&c.table_id)
+        })
+        .collect())
+}
+
+fn ensure_no_active_rollup_depends_on_relation(
+    conn: &Connection,
+    relation_id: RelationId,
+) -> Result<(), StorageError> {
+    for col in active_rollup_columns(conn)? {
+        if col
+            .type_config
+            .rollup
+            .as_ref()
+            .is_some_and(|rc| rc.relation_id == relation_id)
+        {
+            return Err(StorageError::InvalidState {
+                code: "relation_referenced_by_rollup",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_active_rollup_depends_on_table(
+    conn: &Connection,
+    table_id: TableId,
+) -> Result<(), StorageError> {
+    let rels = catalog::load_all_relations(conn)?;
+    for col in active_rollup_columns(conn)? {
+        if col.table_id == table_id {
+            continue;
+        }
+        if let Some(rc) = &col.type_config.rollup
+            && let Some(rel) = rels.iter().find(|r| r.id == rc.relation_id)
+        {
+            let remote = match rc.direction {
+                RelationDirection::Forward => rel.target_table_id,
+                RelationDirection::Reverse => rel.source_table_id,
+            };
+            if remote == table_id {
+                return Err(StorageError::InvalidState {
+                    code: "table_referenced_by_rollup",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_active_rollup_depends_on_column(
+    conn: &Connection,
+    table_id: TableId,
+    column_id: ColumnId,
+) -> Result<(), StorageError> {
+    let rels = catalog::load_all_relations(conn)?;
+    // If this column backs a relation, check rollups depending on that relation too.
+    for rel in &rels {
+        if rel.source_table_id == table_id && rel.source_column_id == column_id {
+            ensure_no_active_rollup_depends_on_relation(conn, rel.id)?;
+        }
+    }
+    for col in active_rollup_columns(conn)? {
+        if let Some(rc) = &col.type_config.rollup
+            && rc.target_column_id == Some(column_id)
+            && let Some(rel) = rels.iter().find(|r| r.id == rc.relation_id)
+        {
+            let remote = match rc.direction {
+                RelationDirection::Forward => rel.target_table_id,
+                RelationDirection::Reverse => rel.source_table_id,
+            };
+            if remote == table_id {
+                return Err(StorageError::InvalidState {
+                    code: "column_referenced_by_rollup",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_rollups_compatible_with_type_change(
+    conn: &Connection,
+    table_id: TableId,
+    column_id: ColumnId,
+    new_type: FieldType,
+) -> Result<(), StorageError> {
+    let rels = catalog::load_all_relations(conn)?;
+    for col in active_rollup_columns(conn)? {
+        if let Some(rc) = &col.type_config.rollup
+            && rc.target_column_id == Some(column_id)
+            && let Some(rel) = rels.iter().find(|r| r.id == rc.relation_id)
+        {
+            let remote = match rc.direction {
+                RelationDirection::Forward => rel.target_table_id,
+                RelationDirection::Reverse => rel.source_table_id,
+            };
+            if remote == table_id {
+                let incompatible = !new_type.has_physical_column()
+                    || matches!(new_type, FieldType::Rollup | FieldType::Formula)
+                    || (matches!(rc.agg, RollupAgg::Sum | RollupAgg::Avg)
+                        && !matches!(
+                            new_type,
+                            FieldType::Integer
+                                | FieldType::Decimal
+                                | FieldType::Float
+                                | FieldType::Duration
+                        ))
+                    || (matches!(rc.agg, RollupAgg::Min | RollupAgg::Max)
+                        && new_type == FieldType::Relation1ToN);
+                if incompatible {
+                    return Err(StorageError::InvalidState {
+                        code: "column_referenced_by_rollup",
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }

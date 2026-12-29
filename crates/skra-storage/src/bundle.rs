@@ -14,12 +14,13 @@ use uuid::Uuid;
 
 use crate::catalog::{self, now_ms};
 use crate::error::StorageError;
+use crate::fts;
 
 /// SQLite `PRAGMA application_id` identifying Skra databases (ASCII `"SKRA"`).
 pub const SKRA_APPLICATION_ID: i32 = 0x534B_5241;
 
 /// Current on-disk Skra catalog / engine format version stored in `PRAGMA user_version`.
-pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(1);
+pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(2);
 
 /// Safety-first SQLite runtime policy for opening a Skra database bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,15 +320,61 @@ pub(crate) fn configure_writer_connection(
     Ok(())
 }
 
-/// Opens a read-only SQLite connection against `data.sqlite`.
+/// Opens a read-only SQLite connection against `data.sqlite`, falling back to `immutable=1`
+/// on read-only media when no uncheckpointed WAL file is present.
 pub(crate) fn open_readonly_connection(sqlite_path: &Path) -> Result<Connection, StorageError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(sqlite_path, flags)?;
-    conn.busy_timeout(Duration::from_millis(5_000))?;
-    conn.pragma_update(None, "query_only", "ON")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
-    Ok(conn)
+    let try_normal = || -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(sqlite_path, flags)?;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        // Probe schema read so WAL `-shm` permission errors on read-only media surface here.
+        let _: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
+        Ok(conn)
+    };
+
+    match try_normal() {
+        Ok(conn) => Ok(conn),
+        Err(orig_err) => {
+            // Only fall back to `immutable=1` if there is NO non-empty `-wal` file,
+            // so uncheckpointed WAL transactions are never silently ignored.
+            let mut wal_os = sqlite_path.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            let wal_path = PathBuf::from(wal_os);
+            let has_active_wal = wal_path.metadata().is_ok_and(|m| m.len() > 0);
+            if has_active_wal {
+                return Err(StorageError::Sqlite(orig_err));
+            }
+            let uri = format!(
+                "file:{}?mode=ro&immutable=1",
+                percent_encode_sqlite_uri_path(&sqlite_path.to_string_lossy())
+            );
+            let uri_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = Connection::open_with_flags(&uri, uri_flags)
+                .map_err(|_| StorageError::Sqlite(orig_err))?;
+            conn.pragma_update(None, "query_only", "ON")?;
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            conn.pragma_update(None, "temp_store", "MEMORY")?;
+            Ok(conn)
+        }
+    }
+}
+
+fn percent_encode_sqlite_uri_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'?' => out.push_str("%3F"),
+            b'#' => out.push_str("%23"),
+            b'%' => out.push_str("%25"),
+            _ => out.push(char::from(b)),
+        }
+    }
+    out
 }
 
 /// Executes `PRAGMA quick_check(1)` or full `PRAGMA integrity_check`.
@@ -435,6 +482,7 @@ pub(crate) fn bootstrap_new_database(
             tx.pragma_update(None, "application_id", SKRA_APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", CATALOG_SCHEMA_VERSION.0)?;
             catalog::create_catalog_v1(&tx)?;
+            fts::create_fts_v2(&tx)?;
             catalog::write_initial_meta(
                 &tx,
                 db_id,
@@ -532,12 +580,15 @@ pub(crate) fn open_existing_database(
         });
     }
 
-    let conn = Connection::open(&paths.sqlite)?;
+    let mut conn = Connection::open(&paths.sqlite)?;
     configure_writer_connection(&conn, policy)?;
 
-    if user_version < CATALOG_SCHEMA_VERSION.0 {
-        run_engine_migrations(&conn, paths, user_version)?;
-    }
+    let upgraded_from = if user_version < CATALOG_SCHEMA_VERSION.0 {
+        run_engine_migrations(&mut conn, paths, user_version)?;
+        Some(user_version)
+    } else {
+        None
+    };
 
     if policy.verify_on_open {
         run_integrity_check(&conn, false)?;
@@ -546,20 +597,69 @@ pub(crate) fn open_existing_database(
     let authoritative_manifest = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)?;
     let disk_manifest = read_manifest(&paths.root).ok();
     if disk_manifest.as_ref() != Some(&authoritative_manifest) {
+        let was_expected_pre_upgrade = upgraded_from.is_some_and(|old_v| {
+            catalog::read_manifest_from_meta(&conn, old_v).ok().as_ref() == disk_manifest.as_ref()
+        });
         write_manifest(paths, &authoritative_manifest)?;
-        warnings.push(OpenWarning::ManifestRegenerated);
+        if !was_expected_pre_upgrade {
+            warnings.push(OpenWarning::ManifestRegenerated);
+        }
     }
 
     Ok((conn, authoritative_manifest, warnings))
 }
 
-/// Runs forward engine catalog migrations with mandatory pre-migration Online Backup
-/// and before/after `PRAGMA integrity_check`.
+struct MigrationSyncGuard<'a> {
+    conn: &'a mut Connection,
+    restore_normal: bool,
+}
+
+impl<'a> MigrationSyncGuard<'a> {
+    fn enter(conn: &'a mut Connection) -> Result<Self, StorageError> {
+        let prev_sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Self {
+            conn,
+            restore_normal: prev_sync == 1,
+        })
+    }
+
+    fn conn_mut(&mut self) -> &mut Connection {
+        self.conn
+    }
+}
+
+impl Drop for MigrationSyncGuard<'_> {
+    fn drop(&mut self) {
+        let mode = if self.restore_normal {
+            "NORMAL"
+        } else {
+            "FULL"
+        };
+        let _ = self.conn.pragma_update(None, "synchronous", mode);
+    }
+}
+
+/// Runs forward engine catalog migrations with mandatory pre-migration Online Backup,
+/// `PRAGMA synchronous = FULL` durability, idempotent `user_version` re-check inside
+/// `BEGIN IMMEDIATE`, and before/after `PRAGMA integrity_check`.
 fn run_engine_migrations(
-    conn: &Connection,
+    conn: &mut Connection,
     paths: &BundlePaths,
     from_version: u32,
 ) -> Result<(), StorageError> {
+    if from_version == 0 {
+        return Err(StorageError::CorruptedCatalog(
+            "unexpected user_version 0 on Skra database".to_owned(),
+        ));
+    }
+
+    // Re-check current version before taking a backup in case another handle already upgraded.
+    let pre_ver: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if u32::try_from(pre_ver).unwrap_or(0) >= CATALOG_SCHEMA_VERSION.0 {
+        return Ok(());
+    }
+
     run_integrity_check(conn, true)?;
     let backup_path = paths.backups.join(format!(
         "pre-engine-v{from_version}-{}-{}.sqlite",
@@ -568,10 +668,42 @@ fn run_engine_migrations(
     ));
     create_online_backup(conn, &paths.sqlite, &backup_path)?;
 
-    if from_version == 0 {
-        return Err(StorageError::CorruptedCatalog(
-            "unexpected user_version 0 on Skra database".to_owned(),
-        ));
+    {
+        let mut sync_guard = MigrationSyncGuard::enter(conn)?;
+        let tx = sync_guard
+            .conn_mut()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        // Authoritative re-check under the write lock prevents concurrent double-migration.
+        let locked_ver_i32: i32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let locked_ver = u32::try_from(locked_ver_i32).unwrap_or(0);
+        if locked_ver >= CATALOG_SCHEMA_VERSION.0 {
+            tx.rollback()?;
+            let _ = fs::remove_file(&backup_path);
+            return Ok(());
+        }
+
+        if locked_ver < 2 {
+            let ts = now_ms();
+            fts::create_fts_v2(&tx)?;
+            fts::rebuild_all_fts(&tx)?;
+            tx.pragma_update(None, "user_version", 2u32)?;
+            let mid = skra_model::MigrationId::new_v7();
+            tx.execute(
+                "INSERT INTO _skra_migrations(
+                    migration_id, kind, schema_version, op_json, impact_json, backup_path, applied_at
+                 ) VALUES (?1, 'engine', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    mid.as_bytes().as_slice(),
+                    2i64,
+                    "{\"engine_migration\":\"v1_to_v2_fts5\"}",
+                    "{}",
+                    backup_path.to_string_lossy().into_owned(),
+                    ts,
+                ],
+            )?;
+        }
+        tx.commit()?;
     }
 
     run_integrity_check(conn, true)?;

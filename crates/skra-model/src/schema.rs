@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::decimal::DEFAULT_DECIMAL_SCALE;
 use crate::ids::{ColumnId, RelationId, SchemaVersion, TableId};
 use crate::names::{ApiName, DisplayName};
+use crate::query::RollupConfig;
 use crate::value::CellValue;
 
 /// Semantic field type of a logical Skra column.
@@ -152,7 +153,7 @@ pub struct SelectOption {
 }
 
 /// Field-type-specific configuration serialized into `_skra_columns.type_config_json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TypeConfig {
     /// Semantic subtype for `Text` columns.
     #[serde(default)]
@@ -178,6 +179,9 @@ pub struct TypeConfig {
     /// Expression source for `Formula` columns (evaluated in M3).
     #[serde(default)]
     pub formula_source: Option<String>,
+    /// Rollup configuration for `Rollup` columns (evaluated in M2).
+    #[serde(default)]
+    pub rollup: Option<RollupConfig>,
 }
 
 const fn default_decimal_scale() -> u8 {
@@ -195,6 +199,7 @@ impl Default for TypeConfig {
             target_table_id: None,
             relation_id: None,
             formula_source: None,
+            rollup: None,
         }
     }
 }

@@ -11,7 +11,7 @@ use crate::error::StorageError;
 
 /// Safely double-quotes an SQLite identifier, escaping internal `"` characters.
 #[must_use]
-pub(crate) fn quote_ident(ident: &str) -> String {
+pub fn quote_ident(ident: &str) -> String {
     let mut out = String::with_capacity(ident.len() + 2);
     out.push('"');
     for ch in ident.chars() {

@@ -6,35 +6,20 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use skra_model::{
     CellValue, ColumnConstraints, ColumnDef, ColumnId, CommandOutcome, Decimal, Enforcement,
     IsoDate, IssueKind, IssueSeverity, OnDeletePolicy, RecordId, RelationDef, RelationId,
     RelationKind, SyncOpKind, TableDef, TableId, ValidationCode, ValidationIssue,
 };
 
+pub use skra_model::Record;
+
 use crate::catalog::{self, now_ms};
 use crate::convert::{decode_sql_value, encode_cell_value};
 use crate::ddl::quote_ident;
 use crate::error::StorageError;
+use crate::fts;
 use crate::undo::{SavedCellIssue, UndoAction, record_undo_tx};
-
-/// Decoded user record read from a physical table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Record {
-    /// Stable 128-bit UUIDv7 primary key.
-    pub id: RecordId,
-    /// Owning logical table.
-    pub table_id: TableId,
-    /// Creation timestamp (UTC ms).
-    pub created_at: i64,
-    /// Last modification timestamp (UTC ms).
-    pub updated_at: i64,
-    /// Soft-delete timestamp (`None` when active).
-    pub deleted_at: Option<i64>,
-    /// Active column values keyed by [`ColumnId`].
-    pub values: BTreeMap<ColumnId, CellValue>,
-}
 
 /// Canonicalizes a [`CellValue`] before persisting to `_skra_oplog` or `_skra_undo_log`
 /// (e.g., sorting & deduplicating `MultiSelect` option IDs to match SQLite storage).
@@ -300,6 +285,7 @@ pub(crate) fn insert_record(
     ];
 
     let tx_id = record_undo_tx(&tx, "record.insert", &forward, &inverse)?;
+    fts::upsert_record_fts(&tx, table_id, rid)?;
 
     tx.commit()?;
     Ok(CommandOutcome {
@@ -474,6 +460,7 @@ pub(crate) fn update_record(
     }
 
     let tx_id = record_undo_tx(&tx, "record.update", &forward_actions, &inverse_actions)?;
+    fts::upsert_record_fts(&tx, table_id, record_id)?;
 
     tx.commit()?;
     Ok(CommandOutcome {
@@ -1186,6 +1173,7 @@ pub(crate) fn apply_soft_delete_raw(
         None,
         &serde_json::json!({ "deleted_at": ts }),
     )?;
+    fts::delete_record_fts(tx, table_id, record_id)?;
     Ok(())
 }
 
@@ -1215,6 +1203,7 @@ pub(crate) fn apply_restore_raw(
         None,
         &serde_json::json!({ "restored_at": ts }),
     )?;
+    fts::upsert_record_fts(tx, table_id, record_id)?;
     Ok(())
 }
 
@@ -1282,6 +1271,7 @@ pub(crate) fn apply_patch_raw(
             &serde_json::to_value(&canon)?,
         )?;
     }
+    fts::upsert_record_fts(tx, table_id, record_id)?;
     Ok(())
 }
 

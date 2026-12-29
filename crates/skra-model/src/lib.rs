@@ -1,5 +1,5 @@
 //! Core domain types, identifiers, Hybrid Logical Clocks (HLC), exact decimals,
-//! schema definitions, commands, and structured i18n-ready validation errors for Skra.
+//! schema definitions, commands, Query IR, and structured i18n-ready validation errors for Skra.
 //!
 //! This crate is the innermost ring of the Skra workspace: it has zero UI, FFI,
 //! or database-driver dependencies.
@@ -9,6 +9,7 @@ pub mod decimal;
 pub mod error;
 pub mod ids;
 pub mod names;
+pub mod query;
 pub mod schema;
 pub mod value;
 
@@ -23,8 +24,15 @@ pub use ids::{
     NodeId, OpId, RecordId, RelationId, SchemaVersion, TableId, TxId,
 };
 pub use names::{ApiName, DisplayName};
+pub use query::{
+    AggregateClause, AggregateFunc, AggregateSortClause, AggregateSortTarget, AggregateSpec,
+    AggregateValue, CmpOp, ColumnRef, CountMode, DateBucket, FilterExpr, FilterValue,
+    FindFormRequest, FindFormRow, GroupByClause, Locale, MAX_PAGE_SIZE, NullsOrder, OpaqueCursor,
+    PageDirection, PaginationSpec, Predicate, QueryContext, QuerySpec, RelationDirection,
+    RelativeDateSpec, RollupAgg, RollupConfig, SortClause, SortDirection, SystemColumn,
+};
 pub use schema::{
     CatalogSnapshot, ColumnConstraints, ColumnDef, Enforcement, FieldType, OnDeletePolicy,
     RelationDef, RelationKind, SelectOption, TableDef, TextSubtype, TypeConfig,
 };
-pub use value::{CellValue, IsoDate};
+pub use value::{CellValue, IsoDate, Record, Weekday};
