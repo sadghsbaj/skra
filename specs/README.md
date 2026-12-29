@@ -25,12 +25,14 @@ specs/
 │   ├── 0004-scripting-formulas-and-mobile-efficiency.md
 │   └── 0005-views-reports-i18n-and-parsing.md
 ├── architecture/          # Technische System-, Datenmodell-, Security- & Schnittstellen-Specs
-│   └── 01-storage-core.md
+│   ├── 01-storage-core.md
+│   └── 02-query-engine.md
 ├── roadmap/               # Phasen & Milestones
 │   └── roadmap.md
 └── plans/                 # Konkrete, ausführbare Umsetzungspläne pro Milestone/Feature
     ├── 0001-base-scaffold.md
-    └── 0002-m1-storage-core.md
+    ├── 0002-m1-storage-core.md
+    └── 0003-m2-query-engine.md
 ```
 
 ## Rollenverteilung & Arbeitsweise
