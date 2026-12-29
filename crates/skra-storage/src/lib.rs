@@ -266,10 +266,10 @@ impl Database {
     /// Creates a consistent SQLite backup at `dest_path` using the SQLite Online Backup API.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on I/O or SQLite backup failure.
+    /// Returns [`StorageError`] on I/O, invalid target, or SQLite backup failure.
     pub fn create_backup(&self, dest_path: impl AsRef<Path>) -> Result<(), StorageError> {
         let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
-        bundle::create_online_backup(&conn, &self.paths.tmp, dest_path.as_ref())
+        bundle::create_online_backup(&conn, &self.paths.sqlite, dest_path.as_ref())
     }
 
     /// Runs full verification (`integrity_check`, `foreign_key_check`, catalog parity, blob checksums).
@@ -279,6 +279,28 @@ impl Database {
     pub fn verify(&self) -> Result<VerificationReport, StorageError> {
         let reader = self.open_reader()?;
         verify::verify_database(&reader, &self.paths)
+    }
+
+    /// Runs full read-only verification on `bundle_dir` without mutating any files or directories.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::NotFound`] if `data.sqlite` does not exist.
+    pub fn verify_readonly(
+        bundle_dir: impl AsRef<Path>,
+    ) -> Result<VerificationReport, StorageError> {
+        let paths = BundlePaths::new(bundle_dir.as_ref());
+        verify::verify_bundle_readonly(&paths)
+    }
+
+    /// Inspects `bundle_dir` strictly read-only without mutating `tmp/` or `manifest.json`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the database cannot be opened or has an invalid header/version.
+    pub fn inspect_readonly(
+        bundle_dir: impl AsRef<Path>,
+    ) -> Result<(BundleManifest, DatabaseStats, Vec<OpenWarning>), StorageError> {
+        let paths = BundlePaths::new(bundle_dir.as_ref());
+        verify::inspect_bundle_readonly(&paths)
     }
 
     /// Collects high-level inspection statistics for `skra inspect`.

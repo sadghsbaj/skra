@@ -606,12 +606,24 @@ pub(crate) fn clear_cell_issues(
     Ok(())
 }
 
-/// Lists persisted cell issues (optionally scoped to a single table).
+/// Lists persisted cell issues for active (non-deleted) records (optionally scoped to a table).
+///
+/// Quarantined values on soft-deleted records stay safely persisted in `_skra_cell_issues`
+/// until `RestoreRecord` or `PurgeTable`, and are filtered out of active issue listings.
 pub(crate) fn list_cell_issues(
     conn: &Connection,
     table_id: Option<TableId>,
 ) -> Result<Vec<CellIssue>, StorageError> {
-    let mut out = Vec::new();
+    let tables = load_all_tables(conn)?;
+    let mut active_table_phys: std::collections::HashMap<TableId, String> =
+        std::collections::HashMap::new();
+    for t in tables {
+        if t.archived_at.is_none() {
+            active_table_phys.insert(t.id, t.physical_name);
+        }
+    }
+
+    let mut raw_issues = Vec::new();
     let decode = |r: &rusqlite::Row<'_>| -> Result<CellIssue, StorageError> {
         let id_b: Vec<u8> = r.get(0)?;
         let tbl_b: Vec<u8> = r.get(1)?;
@@ -646,7 +658,7 @@ pub(crate) fn list_cell_issues(
         )?;
         let mut rows = stmt.query(params![tid.as_bytes().as_slice()])?;
         while let Some(r) = rows.next()? {
-            out.push(decode(r)?);
+            raw_issues.push(decode(r)?);
         }
     } else {
         let mut stmt = conn.prepare(
@@ -657,7 +669,23 @@ pub(crate) fn list_cell_issues(
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            out.push(decode(r)?);
+            raw_issues.push(decode(r)?);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_issues.len());
+    for issue in raw_issues {
+        let Some(phys) = active_table_phys.get(&issue.table_id) else {
+            continue;
+        };
+        let tbl_q = crate::ddl::quote_ident(phys);
+        let is_active: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {tbl_q} WHERE _id = ?1 AND _deleted_at IS NULL)"),
+            params![issue.record_id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?;
+        if is_active {
+            out.push(issue);
         }
     }
 

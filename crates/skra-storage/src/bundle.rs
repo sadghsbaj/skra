@@ -1,9 +1,9 @@
-//! On-disk database bundle management, atomic file writes, SQLite PRAGMA bootstrap,
+//! On-disk database bundle management, crash-atomic file writes, SQLite PRAGMA bootstrap,
 //! engine format migrations, Online Backup API, and active cloud-sync folder detection.
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
@@ -83,7 +83,7 @@ pub struct BundleManifest {
     pub default_locale: String,
 }
 
-/// Non-fatal warnings surfaced when opening a database bundle.
+/// Non-fatal warnings surfaced when opening or inspecting a database bundle.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum OpenWarning {
@@ -93,7 +93,7 @@ pub enum OpenWarning {
         /// Detected provider or tool name (e.g., `"Syncthing"`, `"Dropbox"`, `"iCloud"`).
         detected_provider: String,
     },
-    /// `manifest.json` was missing or corrupted and was regenerated from `data.sqlite`.
+    /// `manifest.json` was missing or corrupted and was regenerated (or differed on read-only inspect).
     ManifestRegenerated,
 }
 
@@ -135,7 +135,10 @@ impl BundlePaths {
         for entry in fs::read_dir(&self.tmp).map_err(|e| StorageError::io(&self.tmp, e))? {
             let entry = entry.map_err(|e| StorageError::io(&self.tmp, e))?;
             let path = entry.path();
-            if path.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_file() {
                 fs::remove_file(&path).map_err(|e| StorageError::io(&path, e))?;
             }
         }
@@ -143,31 +146,53 @@ impl BundlePaths {
     }
 }
 
-/// Atomically writes `bytes` to `target` via staging inside `tmp_dir` + `sync_all` + `rename`.
+/// Atomically writes `bytes` to `target` via staging inside `tmp_dir` + `sync_all` + `rename`,
+/// syncing both parent and grandparent directories (e.g., `blobs/<ab>` and `blobs/`).
 pub(crate) fn atomic_write(
     tmp_dir: &Path,
     target: &Path,
     bytes: &[u8],
 ) -> Result<(), StorageError> {
-    if let Some(parent) = target.parent() {
+    let parent_created = if let Some(parent) = target.parent() {
+        let existed = parent.exists();
         fs::create_dir_all(parent).map_err(|e| StorageError::io(parent, e))?;
-    }
+        !existed
+    } else {
+        false
+    };
     fs::create_dir_all(tmp_dir).map_err(|e| StorageError::io(tmp_dir, e))?;
 
     let staged = tmp_dir.join(format!("{}.tmp", Uuid::now_v7()));
-    {
+    let write_res = (|| -> Result<(), StorageError> {
         let mut file = File::create(&staged).map_err(|e| StorageError::io(&staged, e))?;
         file.write_all(bytes)
             .map_err(|e| StorageError::io(&staged, e))?;
         file.sync_all().map_err(|e| StorageError::io(&staged, e))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
     }
-    fs::rename(&staged, target).map_err(|e| StorageError::io(target, e))?;
-    if let Some(parent) = target.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+
+    if let Err(err) = fs::rename(&staged, target) {
+        let _ = fs::remove_file(&staged);
+        return Err(StorageError::io(target, err));
+    }
+
+    if let Some(parent) = target.parent() {
+        sync_dir(parent);
+        if parent_created && let Some(grandparent) = parent.parent() {
+            sync_dir(grandparent);
+        }
     }
     Ok(())
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
 }
 
 /// Writes `manifest.json` atomically into the bundle root.
@@ -190,17 +215,56 @@ pub fn read_manifest(bundle_dir: &Path) -> Result<BundleManifest, StorageError> 
     Ok(serde_json::from_slice(&raw)?)
 }
 
-/// Heuristic detector warning when a live Skra bundle is placed inside a third-party
-/// file-sync folder (Syncthing, Dropbox, iCloud, OneDrive, Google Drive, Nextcloud).
-#[must_use]
-pub fn detect_cloud_sync_folder(path: &Path) -> Option<String> {
-    let resolved = if path.is_absolute() {
+/// Resolves symlinks on the deepest existing ancestor and collapses lexical `.`/`..` segments.
+fn resolve_normalized_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
     };
+
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+
+    // Collapse lexical `.` / `..` first, then canonicalize the deepest existing ancestor.
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        match cursor.parent() {
+            Some(p) if p != cursor => cursor = p,
+            _ => return normalized,
+        }
+    }
+
+    let mut base = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+/// Heuristic detector warning when a live Skra bundle is placed inside a third-party
+/// file-sync folder (Syncthing, Dropbox, iCloud, OneDrive, Google Drive, Nextcloud).
+#[must_use]
+pub fn detect_cloud_sync_folder(path: &Path) -> Option<String> {
+    let resolved = resolve_normalized_path(path);
 
     // Check ancestor directories for marker files like Syncthing's `.stfolder`.
     for ancestor in resolved.ancestors() {
@@ -212,22 +276,22 @@ pub fn detect_cloud_sync_folder(path: &Path) -> Option<String> {
         }
     }
 
-    // Check path component names case-insensitively.
+    // Check path component names case-insensitively (including macOS File Provider prefixes).
     for component in resolved.components() {
         let seg = component.as_os_str().to_string_lossy().to_ascii_lowercase();
         if seg.contains("icloud") || seg == "mobile documents" {
             return Some("iCloud".to_owned());
         }
-        if seg == "dropbox" {
+        if seg == "dropbox" || seg.starts_with("dropbox-") || seg.starts_with("dropbox ") {
             return Some("Dropbox".to_owned());
         }
         if seg.contains("onedrive") {
             return Some("OneDrive".to_owned());
         }
-        if seg.contains("google drive") || seg == "googledrive" {
+        if seg.contains("google drive") || seg.starts_with("googledrive") {
             return Some("Google Drive".to_owned());
         }
-        if seg == "nextcloud" {
+        if seg == "nextcloud" || seg.starts_with("nextcloud-") || seg.starts_with("nextcloud ") {
             return Some("Nextcloud".to_owned());
         }
     }
@@ -243,8 +307,11 @@ pub(crate) fn configure_writer_connection(
     conn.busy_timeout(Duration::from_millis(5_000))?;
     if policy.wal_mode {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+    } else {
+        // In non-WAL (DELETE) journal mode, FULL synchronous is required for power-loss safety.
+        conn.pragma_update(None, "synchronous", "FULL")?;
     }
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     if policy.enforce_foreign_keys {
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -285,19 +352,29 @@ pub(crate) fn run_integrity_check(conn: &Connection, full: bool) -> Result<(), S
 
 /// Creates a consistent, crash-safe point-in-time backup using the SQLite Online Backup API.
 ///
-/// Stages the backup inside `tmp_dir`, flushes it via `sync_all`, and atomically renames it
-/// to `dest_path` so an interrupted backup never leaves a corrupted `.sqlite` file behind.
+/// Stages the backup inside `dest_path`'s own parent directory (preventing cross-filesystem
+/// `EXDEV` rename errors), guards against overwriting the live `data.sqlite`, flushes via
+/// `sync_all`, and atomically renames into place.
 pub(crate) fn create_online_backup(
     src: &Connection,
-    tmp_dir: &Path,
+    live_sqlite_path: &Path,
     dest_path: &Path,
 ) -> Result<(), StorageError> {
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| StorageError::io(parent, e))?;
+    let resolved_live = resolve_normalized_path(live_sqlite_path);
+    let resolved_dest = resolve_normalized_path(dest_path);
+    if resolved_dest == resolved_live {
+        return Err(StorageError::InvalidState {
+            code: "backup_target_is_live_database",
+        });
     }
-    fs::create_dir_all(tmp_dir).map_err(|e| StorageError::io(tmp_dir, e))?;
 
-    let staged = tmp_dir.join(format!("backup-{}.tmp", Uuid::now_v7()));
+    let parent_dir = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent_dir).map_err(|e| StorageError::io(parent_dir, e))?;
+
+    let staged = parent_dir.join(format!(".skra-backup-{}.tmp", Uuid::now_v7()));
     let backup_res = (|| -> Result<(), StorageError> {
         let mut dst = Connection::open(&staged)?;
         {
@@ -315,16 +392,18 @@ pub(crate) fn create_online_backup(
         return Err(err);
     }
 
-    fs::rename(&staged, dest_path).map_err(|e| StorageError::io(dest_path, e))?;
-    if let Some(parent) = dest_path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Err(err) = fs::rename(&staged, dest_path) {
+        let _ = fs::remove_file(&staged);
+        return Err(StorageError::io(dest_path, err));
     }
+
+    sync_dir(parent_dir);
     Ok(())
 }
 
-/// Initializes a brand-new `data.sqlite` file with Skra headers, catalog v1, and metadata.
+/// Initializes a brand-new `data.sqlite` crash-atomically: builds the complete v1 catalog
+/// inside `tmp/bootstrap-<uuid>.sqlite`, syncs it to disk, and atomically renames it into
+/// `data.sqlite` so a mid-init kill can never leave a half-initialized `application_id = 0` file.
 pub(crate) fn bootstrap_new_database(
     paths: &BundlePaths,
     config: &CreateConfig,
@@ -334,22 +413,23 @@ pub(crate) fn bootstrap_new_database(
     }
     paths.ensure_dirs()?;
 
-    let init_res = (|| -> Result<(Connection, BundleManifest), StorageError> {
-        let mut conn = Connection::open(&paths.sqlite)?;
-        configure_writer_connection(&conn, config.policy)?;
+    let staged_sqlite = paths
+        .tmp
+        .join(format!("bootstrap-{}.sqlite", Uuid::now_v7()));
+    let db_id = DatabaseId::new_v7();
+    let created_at = now_ms();
+    let node_id = if let Some(n) = &config.local_node_id {
+        n.clone()
+    } else {
+        let fallback = format!("node-{}", Uuid::now_v7().simple());
+        NodeId::new(fallback)
+            .ok_or_else(|| StorageError::CorruptedCatalog("failed to generate node id".into()))?
+    };
+
+    let stage_res = (|| -> Result<(), StorageError> {
+        let mut conn = Connection::open(&staged_sqlite)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-
-        let db_id = DatabaseId::new_v7();
-        let created_at = now_ms();
-        let node_id = if let Some(n) = &config.local_node_id {
-            n.clone()
-        } else {
-            let fallback = format!("node-{}", Uuid::now_v7().simple());
-            NodeId::new(fallback).ok_or_else(|| {
-                StorageError::CorruptedCatalog("failed to generate node id".into())
-            })?
-        };
-
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.pragma_update(None, "application_id", SKRA_APPLICATION_ID)?;
@@ -365,27 +445,69 @@ pub(crate) fn bootstrap_new_database(
             )?;
             tx.commit()?;
         }
-
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-
-        let manifest = BundleManifest {
-            format_version: CATALOG_SCHEMA_VERSION.0,
-            db_id,
-            name: config.name.clone(),
-            created_at_ms: created_at,
-            default_locale: config.default_locale.clone(),
-        };
-        write_manifest(paths, &manifest)?;
-
-        Ok((conn, manifest))
+        drop(conn);
+        let f = File::open(&staged_sqlite).map_err(|e| StorageError::io(&staged_sqlite, e))?;
+        f.sync_all()
+            .map_err(|e| StorageError::io(&staged_sqlite, e))?;
+        Ok(())
     })();
 
-    if init_res.is_err() {
-        let _ = fs::remove_file(&paths.sqlite);
-        let _ = fs::remove_file(paths.root.join("data.sqlite-wal"));
-        let _ = fs::remove_file(paths.root.join("data.sqlite-shm"));
+    if let Err(err) = stage_res {
+        let _ = fs::remove_file(&staged_sqlite);
+        return Err(err);
     }
-    init_res
+
+    if let Err(err) = fs::rename(&staged_sqlite, &paths.sqlite) {
+        let _ = fs::remove_file(&staged_sqlite);
+        return Err(StorageError::io(&paths.sqlite, err));
+    }
+    sync_dir(&paths.root);
+
+    let conn = Connection::open(&paths.sqlite)?;
+    configure_writer_connection(&conn, config.policy)?;
+
+    let manifest = BundleManifest {
+        format_version: CATALOG_SCHEMA_VERSION.0,
+        db_id,
+        name: config.name.clone(),
+        created_at_ms: created_at,
+        default_locale: config.default_locale.clone(),
+    };
+    write_manifest(paths, &manifest)?;
+
+    Ok((conn, manifest))
+}
+
+/// Validates SQLite header (`application_id`) and `user_version` strictly read-only.
+pub(crate) fn validate_header_readonly(
+    sqlite_path: &Path,
+) -> Result<(Connection, u32), StorageError> {
+    if !sqlite_path.exists() {
+        return Err(StorageError::NotFound(
+            sqlite_path.parent().unwrap_or(sqlite_path).to_path_buf(),
+        ));
+    }
+    let ro = open_readonly_connection(sqlite_path)?;
+    let app_id: i32 = ro.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if app_id != SKRA_APPLICATION_ID {
+        return Err(StorageError::NotASkraDatabase {
+            actual: u32::from_ne_bytes(app_id.to_ne_bytes()),
+        });
+    }
+    let ver_i32: i32 = ro.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if ver_i32 <= 0 {
+        return Err(StorageError::CorruptedCatalog(format!(
+            "invalid user_version {ver_i32} on Skra database"
+        )));
+    }
+    let ver = u32::try_from(ver_i32).unwrap_or(0);
+    if ver > CATALOG_SCHEMA_VERSION.0 {
+        return Err(StorageError::UnsupportedNewerFormat {
+            found: ver,
+            supported: CATALOG_SCHEMA_VERSION.0,
+        });
+    }
+    Ok((ro, ver))
 }
 
 /// Validates headers read-only first, runs engine migrations if needed, and opens an existing DB.
@@ -393,26 +515,10 @@ pub(crate) fn open_existing_database(
     paths: &BundlePaths,
     policy: StoragePolicy,
 ) -> Result<(Connection, BundleManifest, Vec<OpenWarning>), StorageError> {
-    if !paths.sqlite.exists() {
-        return Err(StorageError::NotFound(paths.root.clone()));
-    }
-
     // Validate header and format version strictly READ-ONLY before mutating any file/directory.
-    let user_version: u32 = {
-        let ro = open_readonly_connection(&paths.sqlite)?;
-        let app_id: i32 = ro.pragma_query_value(None, "application_id", |r| r.get(0))?;
-        if app_id != SKRA_APPLICATION_ID {
-            return Err(StorageError::NotASkraDatabase {
-                actual: u32::from_ne_bytes(app_id.to_ne_bytes()),
-            });
-        }
-        let ver: u32 = ro.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if ver > CATALOG_SCHEMA_VERSION.0 {
-            return Err(StorageError::UnsupportedNewerFormat {
-                found: ver,
-                supported: CATALOG_SCHEMA_VERSION.0,
-            });
-        }
+    let user_version = {
+        let (ro, ver) = validate_header_readonly(&paths.sqlite)?;
+        drop(ro);
         ver
     };
 
@@ -460,9 +566,8 @@ fn run_engine_migrations(
         now_ms(),
         Uuid::now_v7()
     ));
-    create_online_backup(conn, &paths.tmp, &backup_path)?;
+    create_online_backup(conn, &paths.sqlite, &backup_path)?;
 
-    // Currently engine format v1 is the initial format; future v1 -> v2 steps plug in here.
     if from_version == 0 {
         return Err(StorageError::CorruptedCatalog(
             "unexpected user_version 0 on Skra database".to_owned(),

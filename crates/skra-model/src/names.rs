@@ -13,7 +13,9 @@ pub const MAX_API_NAME_LEN: usize = 64;
 pub const MAX_DISPLAY_NAME_LEN: usize = 128;
 
 const RESERVED_API_NAMES: &[&str] = &[
-    // JS / TS reserved & hazardous object properties
+    // JS / TS reserved, strict-mode keywords & hazardous object properties
+    "arguments",
+    "await",
     "break",
     "case",
     "catch",
@@ -27,6 +29,7 @@ const RESERVED_API_NAMES: &[&str] = &[
     "do",
     "else",
     "enum",
+    "eval",
     "export",
     "extends",
     "false",
@@ -34,14 +37,21 @@ const RESERVED_API_NAMES: &[&str] = &[
     "for",
     "function",
     "if",
+    "implements",
     "import",
     "in",
     "instanceof",
+    "interface",
     "let",
     "new",
     "null",
+    "package",
+    "private",
+    "protected",
     "prototype",
+    "public",
     "return",
+    "static",
     "super",
     "switch",
     "this",
@@ -172,12 +182,16 @@ fn is_reserved_physical_name(name: &str) -> bool {
     ) {
         return true;
     }
-    if lower.starts_with("sqlite_") || lower.starts_with("_skra_") {
+    if lower.starts_with("sqlite_")
+        || lower.starts_with("_skra_")
+        || lower.starts_with("idx_")
+        || lower.ends_with("__rebuild")
+    {
         return true;
     }
-    if (lower.starts_with("t_") || lower.starts_with("r_"))
-        && lower.len() == 34
-        && lower.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+    if (lower.starts_with("t_") || lower.starts_with("r_") || lower.starts_with("c_"))
+        && lower.len() >= 34
+        && lower.as_bytes()[2..34].iter().all(u8::is_ascii_hexdigit)
     {
         return true;
     }
@@ -198,6 +212,9 @@ mod tests {
         assert!(ApiName::new("a-b").is_err());
         assert!(ApiName::new("class").is_err());
         assert!(ApiName::new("constructor").is_err());
+        assert!(ApiName::new("await").is_err());
+        assert!(ApiName::new("eval").is_err());
+        assert!(ApiName::new("static").is_err());
         assert!(ApiName::new("_id").is_err());
     }
 
@@ -212,7 +229,10 @@ mod tests {
         assert!(DisplayName::new("_skra_meta").is_err());
         assert!(DisplayName::new("SQLITE_master").is_err());
         assert!(DisplayName::new("t_0123456789abcdef0123456789abcdef").is_err());
+        assert!(DisplayName::new("t_0123456789abcdef0123456789abcdef__rebuild").is_err());
         assert!(DisplayName::new("r_0123456789abcdef0123456789abcdef").is_err());
+        assert!(DisplayName::new("idx_skra_oplog_hlc").is_err());
+        assert!(DisplayName::new("foo__rebuild").is_err());
         assert!(DisplayName::new("_id").is_err());
         assert!(DisplayName::new("_ID").is_err());
         assert!(DisplayName::new("_created_at").is_err());

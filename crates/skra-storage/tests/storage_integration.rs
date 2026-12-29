@@ -1794,3 +1794,550 @@ fn link_upsert_undo_restores_sort_order_and_foreign_open_does_not_mutate_fs() ->
     assert!(db.verify()?.ok);
     Ok(())
 }
+
+#[test]
+fn quarantine_survives_soft_delete_and_restore_record() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("qtrash"), &CreateConfig::new("QTrash"))?;
+
+    let c_val = ColumnId::new_v7();
+    let tid = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("items")?,
+            display_name: disp("Items")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_val),
+                api_name: api("val")?,
+                display_name: disp("Val")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("tid")?;
+
+    // Path A: quarantined while active -> SoftDeleteRecord -> RestoreRecord preserves quarantine.
+    let mut v1 = BTreeMap::new();
+    v1.insert(c_val, CellValue::Text("keep-me-a".to_owned()));
+    let r1 = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: v1,
+        })?
+        .record_id
+        .ok_or("r1")?;
+
+    // Path B: soft-deleted BEFORE ChangeColumnType -> quarantined in trash -> RestoreRecord preserves it.
+    let mut v2 = BTreeMap::new();
+    v2.insert(c_val, CellValue::Text("keep-me-b".to_owned()));
+    let r2 = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: v2,
+        })?
+        .record_id
+        .ok_or("r2")?;
+    db.execute(Command::SoftDeleteRecord {
+        table_id: tid,
+        record_id: r2,
+    })?;
+
+    db.execute(Command::Schema(Box::new(SchemaOp::ChangeColumnType {
+        table_id: tid,
+        column_id: c_val,
+        new_type: FieldType::Integer,
+        new_config: TypeConfig::default(),
+    })))?;
+
+    // Only active r1 appears in active issue listing; r2's quarantine stays safely hidden in trash.
+    let active_issues = db.list_cell_issues(Some(tid))?;
+    assert_eq!(active_issues.len(), 1);
+    assert_eq!(active_issues[0].record_id, r1);
+
+    // Trash r1 and restore both r1 and r2: BOTH quarantine entries MUST survive!
+    db.execute(Command::SoftDeleteRecord {
+        table_id: tid,
+        record_id: r1,
+    })?;
+    assert_eq!(db.list_cell_issues(Some(tid))?, Vec::new());
+
+    db.execute(Command::RestoreRecord {
+        table_id: tid,
+        record_id: r1,
+    })?;
+    db.execute(Command::RestoreRecord {
+        table_id: tid,
+        record_id: r2,
+    })?;
+
+    let restored_issues = db.list_cell_issues(Some(tid))?;
+    assert_eq!(restored_issues.len(), 2);
+    assert!(
+        restored_issues
+            .iter()
+            .any(|i| i.record_id == r1 && i.raw_value_json.contains("keep-me-a"))
+    );
+    assert!(
+        restored_issues
+            .iter()
+            .any(|i| i.record_id == r2 && i.raw_value_json.contains("keep-me-b"))
+    );
+    assert!(db.verify()?.ok);
+    Ok(())
+}
+
+#[test]
+fn gc_blobs_preserves_escaped_undo_quarantine_and_put_blob_heals_corruption() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("blob_rt");
+    let db = Database::create(&db_dir, &CreateConfig::new("BlobRT"))?;
+
+    let payload = vec![0xABu8; INLINE_BLOB_THRESHOLD_BYTES + 64];
+    let blob = db.put_blob("application/pdf", Some("a.pdf"), &payload, None)?;
+
+    let c_att = ColumnId::new_v7();
+    let tid = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("docs")?,
+            display_name: disp("Docs")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_att),
+                api_name: api("file")?,
+                display_name: disp("File")?,
+                field_type: FieldType::Attachment,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("tid")?;
+
+    let mut v = BTreeMap::new();
+    v.insert(c_att, CellValue::Attachments(vec![blob.hash]));
+    let rid = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: v,
+        })?
+        .record_id
+        .ok_or("rid")?;
+
+    // Attachment -> Integer quarantines the attachment hash in `_skra_cell_issues`.
+    db.execute(Command::Schema(Box::new(SchemaOp::ChangeColumnType {
+        table_id: tid,
+        column_id: c_att,
+        new_type: FieldType::Integer,
+        new_config: TypeConfig::default(),
+    })))?;
+
+    // Mark oplog synced so ONLY `_skra_undo_log` (escaped JSON inside SavedCellIssue!) references blob.hash.
+    {
+        let conn = Connection::open(db_dir.join("data.sqlite"))?;
+        conn.execute("UPDATE _skra_oplog SET synced_batch = 1", [])?;
+    }
+
+    // Overwrite cell -> clears quarantine from `_skra_cell_issues`, moves escaped hash into `_skra_undo_log`.
+    let mut patch = BTreeMap::new();
+    patch.insert(c_att, CellValue::Integer(42));
+    db.execute(Command::UpdateRecord {
+        table_id: tid,
+        record_id: rid,
+        patch,
+    })?;
+
+    // GC MUST NOT delete `blob.hash` despite escaped `\"<hash>\"` inside `_skra_undo_log`!
+    let gc = db.gc_blobs(0)?;
+    assert_eq!(gc.removed_catalog_entries, 0);
+    assert!(db.get_blob(blob.hash).is_ok());
+
+    // Corrupt external file on disk, then re-upload valid bytes: `put_blob` self-heals!
+    let ext_path = db_dir
+        .join("blobs")
+        .join(blob.hash.shard_prefix())
+        .join(blob.hash.to_hex());
+    fs::write(&ext_path, b"corrupted")?;
+    assert!(db.get_blob(blob.hash).is_err());
+    db.put_blob("application/pdf", Some("a.pdf"), &payload, None)?;
+    assert_eq!(db.get_blob(blob.hash)?.1, payload);
+
+    assert!(db.verify()?.ok);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn purge_self_ref_restrict_table_and_restore_fk_liveness_and_diamond_cascade() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("rel_rt"), &CreateConfig::new("RelRT"))?;
+
+    // 1. Self-referencing RESTRICT table can be archived and purged even with linked rows!
+    let t_nodes = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("nodes")?,
+            display_name: disp("Nodes")?,
+            description: String::new(),
+            columns: vec![],
+        })))?
+        .table_id
+        .ok_or("nodes")?;
+    let c_parent = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: None,
+        source_column_id: Some(c_parent),
+        source_table_id: t_nodes,
+        target_table_id: t_nodes,
+        api_name: api("parent")?,
+        display_name: disp("Parent")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Restrict,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+    let n1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_nodes,
+            record_id: None,
+            values: BTreeMap::new(),
+        })?
+        .record_id
+        .ok_or("n1")?;
+
+    // Verify readable view projects NULL 1:N FK as SQL NULL (NOT empty string '').
+    {
+        let reader = db.open_reader()?;
+        let parent_val: Option<String> =
+            reader.query_row("SELECT \"Parent\" FROM \"Nodes\"", [], |r| r.get(0))?;
+        assert_eq!(parent_val, None);
+    }
+
+    // Self-referencing row can be soft-deleted AND restored via RestoreRecord!
+    let mut self_patch = BTreeMap::new();
+    self_patch.insert(c_parent, CellValue::Relation(n1));
+    db.execute(Command::UpdateRecord {
+        table_id: t_nodes,
+        record_id: n1,
+        patch: self_patch,
+    })?;
+    db.execute(Command::SoftDeleteRecord {
+        table_id: t_nodes,
+        record_id: n1,
+    })?;
+    db.execute(Command::RestoreRecord {
+        table_id: t_nodes,
+        record_id: n1,
+    })?;
+
+    // Archive + PurgeTable on self-referencing RESTRICT table succeeds cleanly.
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveTable {
+        table_id: t_nodes,
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::PurgeTable {
+        table_id: t_nodes,
+        confirm_irreversible: true,
+    })))?;
+
+    // 2. Diamond Cascade + Restrict succeeds regardless of relation creation order!
+    let t_a = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("da")?,
+            display_name: disp("DA")?,
+            description: String::new(),
+            columns: vec![],
+        })))?
+        .table_id
+        .ok_or("da")?;
+    let t_b = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("db")?,
+            display_name: disp("DB")?,
+            description: String::new(),
+            columns: vec![],
+        })))?
+        .table_id
+        .ok_or("db")?;
+    let t_c = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("dc")?,
+            display_name: disp("DC")?,
+            description: String::new(),
+            columns: vec![],
+        })))?
+        .table_id
+        .ok_or("dc")?;
+
+    let mid_to_root = ColumnId::new_v7();
+    let leaf_to_root = ColumnId::new_v7();
+    let leaf_to_mid = ColumnId::new_v7();
+    // Created in the adversarial order: B->A (Cascade) BEFORE C->A (Cascade), plus C->B (Restrict).
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: None,
+        source_column_id: Some(mid_to_root),
+        source_table_id: t_b,
+        target_table_id: t_a,
+        api_name: api("a_ref")?,
+        display_name: disp("ARef")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Cascade,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: None,
+        source_column_id: Some(leaf_to_root),
+        source_table_id: t_c,
+        target_table_id: t_a,
+        api_name: api("a_ref")?,
+        display_name: disp("ARef")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Cascade,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: None,
+        source_column_id: Some(leaf_to_mid),
+        source_table_id: t_c,
+        target_table_id: t_b,
+        api_name: api("b_ref")?,
+        display_name: disp("BRef")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Restrict,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+
+    let a1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_a,
+            record_id: None,
+            values: BTreeMap::new(),
+        })?
+        .record_id
+        .ok_or("a1")?;
+    let mut bv = BTreeMap::new();
+    bv.insert(mid_to_root, CellValue::Relation(a1));
+    let b1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_b,
+            record_id: None,
+            values: bv,
+        })?
+        .record_id
+        .ok_or("b1")?;
+    let mut cv = BTreeMap::new();
+    cv.insert(leaf_to_root, CellValue::Relation(a1));
+    cv.insert(leaf_to_mid, CellValue::Relation(b1));
+    let c1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_c,
+            record_id: None,
+            values: cv,
+        })?
+        .record_id
+        .ok_or("c1")?;
+
+    db.execute(Command::SoftDeleteRecord {
+        table_id: t_a,
+        record_id: a1,
+    })?;
+    assert!(db.get_record(t_b, b1, false)?.is_none());
+    assert!(db.get_record(t_c, c1, false)?.is_none());
+
+    // 3. ArchiveColumn -> SoftDelete parent -> RestoreColumn MUST reject dangling 1:N FK!
+    db.execute(Command::Undo)?;
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveColumn {
+        table_id: t_c,
+        column_id: leaf_to_mid,
+    })))?;
+    db.execute(Command::SoftDeleteRecord {
+        table_id: t_b,
+        record_id: b1,
+    })?;
+    let bad_restore = db.execute(Command::Schema(Box::new(SchemaOp::RestoreColumn {
+        table_id: t_c,
+        column_id: leaf_to_mid,
+    })));
+    assert!(matches!(
+        bad_restore,
+        Err(StorageError::ValidationFailed(ref issues))
+        if issues.iter().any(|i| matches!(i.code, ValidationCode::BrokenRelationTarget { .. }))
+    ));
+
+    // 4. Backup targeting the live `data.sqlite` is rejected cleanly!
+    let live_sqlite = db.root_dir().join("data.sqlite");
+    assert!(matches!(
+        db.create_backup(&live_sqlite),
+        Err(StorageError::InvalidState {
+            code: "backup_target_is_live_database"
+        })
+    ));
+
+    assert!(db.verify()?.ok);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn select_readd_recovers_quarantine_and_undo_preserves_history_and_no_orphan_backups() -> TestResult
+{
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("sel_rt");
+    let db = Database::create(&db_dir, &CreateConfig::new("SelRT"))?;
+
+    let c_status = ColumnId::new_v7();
+    let c_req = ColumnId::new_v7();
+    let tid = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("t")?,
+            display_name: disp("T")?,
+            description: String::new(),
+            columns: vec![
+                ColumnSpec {
+                    column_id: Some(c_status),
+                    api_name: api("status")?,
+                    display_name: disp("Status")?,
+                    field_type: FieldType::SingleSelect,
+                    type_config: TypeConfig {
+                        select_options: vec![SelectOption {
+                            id: "opt1".to_owned(),
+                            label: "One".to_owned(),
+                            color_token: None,
+                        }],
+                        ..TypeConfig::default()
+                    },
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_req),
+                    api_name: api("req")?,
+                    display_name: disp("Req")?,
+                    field_type: FieldType::Text,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints {
+                        required: Some(Enforcement::Hard),
+                        ..ColumnConstraints::default()
+                    },
+                    default_value: None,
+                },
+            ],
+        })))?
+        .table_id
+        .ok_or("tid")?;
+
+    // Add opt2 -> insert row with opt2 -> Undo insert -> Undo UpdateColumnConfig:
+    // Undo MUST stay on fast path and MUST NOT wipe Undo history!
+    db.execute(Command::Schema(Box::new(SchemaOp::UpdateColumnConfig {
+        table_id: tid,
+        column_id: c_status,
+        new_config: TypeConfig {
+            select_options: vec![
+                SelectOption {
+                    id: "opt1".to_owned(),
+                    label: "One".to_owned(),
+                    color_token: None,
+                },
+                SelectOption {
+                    id: "opt2".to_owned(),
+                    label: "Two".to_owned(),
+                    color_token: None,
+                },
+            ],
+            ..TypeConfig::default()
+        },
+    })))?;
+    let mut v = BTreeMap::new();
+    v.insert(c_status, CellValue::SingleSelect("opt2".to_owned()));
+    v.insert(c_req, CellValue::Text("abc".to_owned()));
+    let rid = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: v,
+        })?
+        .record_id
+        .ok_or("rid")?;
+
+    db.execute(Command::Undo)?; // undo insert (soft-deletes rid)
+    db.execute(Command::Undo)?; // undo UpdateColumnConfig (fast path!)
+    // Redo both MUST succeed cleanly because undo history was NOT wiped!
+    db.execute(Command::Redo)?;
+    db.execute(Command::Redo)?;
+    assert_eq!(
+        db.get_record(tid, rid, false)?
+            .and_then(|r| r.values.get(&c_status).cloned()),
+        Some(CellValue::SingleSelect("opt2".to_owned()))
+    );
+
+    // Rejected rebuild (Hard Required text "abc" -> Integer) leaks ZERO backups!
+    let backups_before = fs::read_dir(db_dir.join("backups"))?.count();
+    let bad_conv = db.execute(Command::Schema(Box::new(SchemaOp::ChangeColumnType {
+        table_id: tid,
+        column_id: c_req,
+        new_type: FieldType::Integer,
+        new_config: TypeConfig::default(),
+    })));
+    assert!(matches!(bad_conv, Err(StorageError::ValidationFailed(_))));
+    assert_eq!(
+        fs::read_dir(db_dir.join("backups"))?.count(),
+        backups_before
+    );
+
+    // Removing active "opt2" quarantines it; re-adding "opt2" automatically recovers it!
+    db.execute(Command::Schema(Box::new(SchemaOp::UpdateColumnConfig {
+        table_id: tid,
+        column_id: c_status,
+        new_config: TypeConfig {
+            select_options: vec![SelectOption {
+                id: "opt1".to_owned(),
+                label: "One".to_owned(),
+                color_token: None,
+            }],
+            ..TypeConfig::default()
+        },
+    })))?;
+    assert_eq!(db.list_cell_issues(Some(tid))?.len(), 1);
+    db.execute(Command::Schema(Box::new(SchemaOp::UpdateColumnConfig {
+        table_id: tid,
+        column_id: c_status,
+        new_config: TypeConfig {
+            select_options: vec![
+                SelectOption {
+                    id: "opt1".to_owned(),
+                    label: "One".to_owned(),
+                    color_token: None,
+                },
+                SelectOption {
+                    id: "opt2".to_owned(),
+                    label: "Two".to_owned(),
+                    color_token: None,
+                },
+            ],
+            ..TypeConfig::default()
+        },
+    })))?;
+    assert_eq!(db.list_cell_issues(Some(tid))?, Vec::new());
+    assert_eq!(
+        db.get_record(tid, rid, false)?
+            .and_then(|r| r.values.get(&c_status).cloned()),
+        Some(CellValue::SingleSelect("opt2".to_owned()))
+    );
+
+    assert!(db.verify()?.ok);
+    Ok(())
+}

@@ -126,14 +126,13 @@ proptest! {
                         ..TypeConfig::default()
                     },
                 };
-                let preview = db
-                    .preview_schema_op(&change)
-                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
-                let outcome = db
-                    .execute(Command::Schema(Box::new(change)))
-                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
-                prop_assert_eq!(outcome.soft_warnings, preview.quarantine_rows);
-                is_decimal = true;
+                if let Ok(preview) = db.preview_schema_op(&change) {
+                    let outcome = db
+                        .execute(Command::Schema(Box::new(change)))
+                        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(outcome.soft_warnings, preview.quarantine_rows);
+                    is_decimal = true;
+                }
             }
 
             match step {

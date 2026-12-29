@@ -1,4 +1,4 @@
-//! Command-line interface for Skra (local diagnostics, integrity checks, and backups).
+//! Command-line interface for Skra (strict read-only diagnostics, integrity checks, and backups).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,33 +49,49 @@ fn cmd_init(args: &[String]) -> Result<ExitCode, String> {
     let mut dir: Option<PathBuf> = None;
     let mut name: Option<String> = None;
     let mut locale = "en".to_owned();
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                println!("Usage: skra init <dir> [--name <name>] [--locale <en|de>]");
-                return Ok(ExitCode::SUCCESS);
-            }
-            "--name" => {
-                let val = args.get(i + 1).ok_or("--name requires a value")?;
-                name = Some(val.clone());
-                i += 2;
-            }
-            "--locale" => {
-                let val = args.get(i + 1).ok_or("--locale requires a value")?;
-                locale.clone_from(val);
-                i += 2;
-            }
-            flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
-            positional => {
-                if dir.is_some() {
-                    return Err(format!("unexpected extra argument: {positional}"));
+        let arg = args[i].as_str();
+        if !end_of_opts {
+            match arg {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
                 }
-                dir = Some(PathBuf::from(positional));
-                i += 1;
+                "-h" | "--help" => {
+                    println!("Usage: skra init <dir> [--name <name>] [--locale <en|de>]");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "--name" => {
+                    let val = args.get(i + 1).ok_or("--name requires a value")?;
+                    if val.is_empty() {
+                        return Err("--name cannot be empty".to_owned());
+                    }
+                    name = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+                "--locale" => {
+                    let val = args.get(i + 1).ok_or("--locale requires a value")?;
+                    if val.is_empty() {
+                        return Err("--locale cannot be empty".to_owned());
+                    }
+                    locale.clone_from(val);
+                    i += 2;
+                    continue;
+                }
+                flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+                _ => {}
             }
         }
+        if dir.is_some() {
+            return Err(format!("unexpected extra argument: {arg}"));
+        }
+        dir = Some(PathBuf::from(arg));
+        i += 1;
     }
 
     let dir = dir.ok_or("usage: skra init <dir> [--name <name>] [--locale <en|de>]")?;
@@ -99,21 +115,30 @@ fn cmd_init(args: &[String]) -> Result<ExitCode, String> {
 fn parse_dir_and_json_flag(args: &[String], usage: &str) -> Result<Option<(String, bool)>, String> {
     let mut dir: Option<String> = None;
     let mut as_json = false;
+    let mut end_of_opts = false;
     for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!("Usage: {usage}");
-                return Ok(None);
-            }
-            "--json" => as_json = true,
-            flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
-            positional => {
-                if dir.is_some() {
-                    return Err(format!("unexpected extra argument: {positional}"));
+        if !end_of_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_of_opts = true;
+                    continue;
                 }
-                dir = Some(positional.to_owned());
+                "-h" | "--help" => {
+                    println!("Usage: {usage}");
+                    return Ok(None);
+                }
+                "--json" => {
+                    as_json = true;
+                    continue;
+                }
+                flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+                _ => {}
             }
         }
+        if dir.is_some() {
+            return Err(format!("unexpected extra argument: {arg}"));
+        }
+        dir = Some(arg.clone());
     }
     let dir = dir.ok_or_else(|| format!("usage: {usage}"))?;
     Ok(Some((dir, as_json)))
@@ -124,23 +149,22 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     else {
         return Ok(ExitCode::SUCCESS);
     };
-    let opened = Database::open(&dir_str, StoragePolicy::default()).map_err(|e| e.to_string())?;
-    let stats = opened.db.stats().map_err(|e| e.to_string())?;
+    let (manifest, stats, warnings) =
+        Database::inspect_readonly(&dir_str).map_err(|e| e.to_string())?;
 
     if as_json {
         let payload = serde_json::json!({
-            "manifest": opened.db.manifest(),
+            "manifest": manifest,
             "stats": stats,
-            "warnings": opened.warnings,
+            "warnings": warnings,
         });
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         println!("{text}");
     } else {
-        let m = opened.db.manifest();
-        println!("Database : {} ({})", m.name, m.db_id);
+        println!("Database : {} ({})", manifest.name, manifest.db_id);
         println!(
             "Format   : engine v{}, schema v{}",
-            m.format_version, stats.schema_version.0
+            manifest.format_version, stats.schema_version.0
         );
         println!(
             "Tables   : {} active, {} archived",
@@ -152,7 +176,7 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
         println!("Blobs    : {}", stats.total_blobs);
         println!("Issues   : {} open", stats.open_cell_issues);
         println!("OpLog    : {} entries", stats.oplog_entries);
-        for w in &opened.warnings {
+        for w in &warnings {
             eprintln!("warning: {w:?}");
         }
     }
@@ -164,8 +188,7 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
     else {
         return Ok(ExitCode::SUCCESS);
     };
-    let opened = Database::open(&dir_str, StoragePolicy::default()).map_err(|e| e.to_string())?;
-    let report = opened.db.verify().map_err(|e| e.to_string())?;
+    let report = Database::verify_readonly(&dir_str).map_err(|e| e.to_string())?;
 
     if as_json {
         let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -191,15 +214,23 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_backup(args: &[String]) -> Result<ExitCode, String> {
     let mut positional: Vec<String> = Vec::new();
+    let mut end_of_opts = false;
     for arg in args {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                println!("Usage: skra backup <dir> <target.sqlite>");
-                return Ok(ExitCode::SUCCESS);
+        if !end_of_opts {
+            match arg.as_str() {
+                "--" => {
+                    end_of_opts = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    println!("Usage: skra backup <dir> <target.sqlite>");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+                _ => {}
             }
-            flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
-            val => positional.push(val.to_owned()),
         }
+        positional.push(arg.clone());
     }
     if positional.len() != 2 {
         return Err("usage: skra backup <dir> <target.sqlite>".to_owned());

@@ -1,14 +1,20 @@
-//! Full database integrity verification (`skra verify`) and bundle inspection statistics.
+//! Full database integrity verification (`skra verify`) and bundle inspection statistics
+//! with WAL read-transaction snapshot isolation and zero-mutation read-only diagnostics.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use skra_model::{BlobHash, Enforcement, FieldType, RelationKind, SchemaVersion};
+use skra_model::{
+    BlobHash, DatabaseId, Enforcement, FieldType, NodeId, RelationKind, SchemaVersion,
+};
 
 use crate::blobs::external_blob_path;
-use crate::bundle::{BundlePaths, run_integrity_check};
+use crate::bundle::{
+    BundleManifest, BundlePaths, CATALOG_SCHEMA_VERSION, OpenWarning, detect_cloud_sync_folder,
+    open_readonly_connection, read_manifest, run_integrity_check, validate_header_readonly,
+};
 use crate::catalog;
 use crate::ddl::quote_ident;
 use crate::error::StorageError;
@@ -17,13 +23,13 @@ use crate::schema_ops::count_fk_violations;
 /// Single diagnostic issue discovered by [`verify_database`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyIssue {
-    /// Machine-readable check category (`"sqlite_integrity"`, `"foreign_key"`, `"catalog_parity"`, `"blob"`).
+    /// Machine-readable check category (`"sqlite_integrity"`, `"foreign_key"`, `"catalog_parity"`, `"blob"`, `"manifest"`).
     pub category: String,
     /// Technical diagnostic message.
     pub detail: String,
 }
 
-/// Complete verification result returned by `Database::verify`.
+/// Complete verification result returned by `Database::verify` and `Database::verify_readonly`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationReport {
     /// `true` iff every check succeeded with zero issues.
@@ -55,19 +61,144 @@ pub struct DatabaseStats {
     pub total_active_records: u64,
     /// Count of persisted blobs in `_skra_blobs`.
     pub total_blobs: u64,
-    /// Count of open cell issues (quarantine + soft warnings).
+    /// Count of open cell issues on active records (quarantine + soft warnings).
     pub open_cell_issues: u64,
     /// Count of operation-log entries in `_skra_oplog`.
     pub oplog_entries: u64,
 }
 
-/// Runs comprehensive verification across SQLite, catalog parity, physical columns/indexes/FKs,
-/// view compilation, attachment blob references, and BLAKE3 checksums.
+/// RAII read-transaction guard providing consistent point-in-time WAL snapshot isolation.
+struct ReadSnapshotGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> ReadSnapshotGuard<'a> {
+    fn enter(conn: &'a Connection) -> Result<Self, StorageError> {
+        conn.execute_batch("BEGIN DEFERRED;")?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for ReadSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch("ROLLBACK;");
+    }
+}
+
+/// Strict read-only bundle verification that NEVER mutates `tmp/`, `manifest.json`, or SQLite
+/// and reports SQLite / header / manifest corruption inside [`VerificationReport`].
+pub(crate) fn verify_bundle_readonly(
+    paths: &BundlePaths,
+) -> Result<VerificationReport, StorageError> {
+    if !paths.sqlite.exists() {
+        return Err(StorageError::NotFound(paths.root.clone()));
+    }
+
+    let conn = match open_readonly_connection(&paths.sqlite) {
+        Ok(c) => c,
+        Err(err) => {
+            return Ok(VerificationReport {
+                ok: false,
+                tables_checked: 0,
+                views_checked: 0,
+                blobs_checked: 0,
+                issues: vec![VerifyIssue {
+                    category: "sqlite_integrity".to_owned(),
+                    detail: err.to_string(),
+                }],
+            });
+        }
+    };
+
+    let mut pre_issues = Vec::new();
+    match validate_header_readonly(&paths.sqlite) {
+        Ok((ro, _)) => drop(ro),
+        Err(err) => {
+            pre_issues.push(VerifyIssue {
+                category: "sqlite_integrity".to_owned(),
+                detail: err.to_string(),
+            });
+            return Ok(VerificationReport {
+                ok: false,
+                tables_checked: 0,
+                views_checked: 0,
+                blobs_checked: 0,
+                issues: pre_issues,
+            });
+        }
+    }
+
+    let mut report = match verify_database(&conn, paths) {
+        Ok(r) => r,
+        Err(err) => VerificationReport {
+            ok: false,
+            tables_checked: 0,
+            views_checked: 0,
+            blobs_checked: 0,
+            issues: vec![VerifyIssue {
+                category: "sqlite_integrity".to_owned(),
+                detail: err.to_string(),
+            }],
+        },
+    };
+
+    // Check manifest.json parity without mutating it.
+    if let Ok(expected_manifest) = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)
+    {
+        match read_manifest(&paths.root) {
+            Ok(disk_manifest) if disk_manifest == expected_manifest => {}
+            Ok(_) => {
+                report.issues.push(VerifyIssue {
+                    category: "manifest".to_owned(),
+                    detail: "manifest.json differs from authoritative _skra_meta".to_owned(),
+                });
+            }
+            Err(err) => {
+                report.issues.push(VerifyIssue {
+                    category: "manifest".to_owned(),
+                    detail: format!("manifest.json unreadable or corrupt: {err}"),
+                });
+            }
+        }
+    }
+
+    report.ok = report.issues.is_empty();
+    Ok(report)
+}
+
+/// Strict read-only bundle inspection for `skra inspect` (zero writes to bundle).
+pub(crate) fn inspect_bundle_readonly(
+    paths: &BundlePaths,
+) -> Result<(BundleManifest, DatabaseStats, Vec<OpenWarning>), StorageError> {
+    let (conn, _ver) = validate_header_readonly(&paths.sqlite)?;
+    let _snap = ReadSnapshotGuard::enter(&conn)?;
+
+    let mut warnings = Vec::new();
+    if let Some(provider) = detect_cloud_sync_folder(&paths.root) {
+        warnings.push(OpenWarning::LiveDatabaseInCloudSyncFolder {
+            detected_provider: provider,
+        });
+    }
+
+    let authoritative_manifest = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)?;
+    let disk_manifest = read_manifest(&paths.root).ok();
+    if disk_manifest.as_ref() != Some(&authoritative_manifest) {
+        warnings.push(OpenWarning::ManifestRegenerated);
+    }
+
+    let stats = collect_stats_in_snapshot(&conn)?;
+    Ok((authoritative_manifest, stats, warnings))
+}
+
+/// Runs comprehensive verification across SQLite, `_skra_meta`, catalog parity, physical
+/// columns/indexes/FKs, join tables, view compilation, attachment blob references, and BLAKE3
+/// checksums inside a single consistent WAL read snapshot.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn verify_database(
     conn: &Connection,
     paths: &BundlePaths,
 ) -> Result<VerificationReport, StorageError> {
+    let _snap = ReadSnapshotGuard::enter(conn)?;
     let mut issues = Vec::new();
 
     // 1. SQLite full integrity check.
@@ -87,7 +218,10 @@ pub(crate) fn verify_database(
         });
     }
 
-    // 3. Catalog vs. sqlite_master parity (forward & reverse, columns, FKs, unique indexes, views).
+    // 3. Validate required `_skra_meta` invariants.
+    verify_meta_table(conn, &mut issues);
+
+    // 4. Catalog vs. sqlite_master parity (forward & reverse, columns, FKs, unique indexes, views).
     let sqlite_tables = load_sqlite_objects(conn, "table")?;
     let sqlite_views = load_sqlite_objects(conn, "view")?;
 
@@ -141,7 +275,9 @@ pub(crate) fn verify_database(
     {
         if let Some(jname) = &rel.join_table_name {
             expected_user_tables.insert(jname.clone());
-            if !sqlite_tables.contains(jname) {
+            if sqlite_tables.contains(jname) {
+                verify_join_table_structure(conn, jname, &mut issues)?;
+            } else {
                 issues.push(VerifyIssue {
                     category: "catalog_parity".to_owned(),
                     detail: format!(
@@ -150,6 +286,11 @@ pub(crate) fn verify_database(
                     ),
                 });
             }
+        } else {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!("M:N relation {} has NULL join_table_name", rel.id),
+            });
         }
     }
 
@@ -183,7 +324,7 @@ pub(crate) fn verify_database(
         }
     }
 
-    // 4. Verify every blob's size and BLAKE3 checksum (both inline and external).
+    // 5. Verify every blob's size and BLAKE3 checksum (both inline and external).
     let mut blobs_checked = 0usize;
     let mut known_blob_hashes: HashSet<BlobHash> = HashSet::new();
     let mut blob_stmt =
@@ -235,7 +376,7 @@ pub(crate) fn verify_database(
         }
     }
 
-    // 5. Verify active attachment cells only reference blobs present in `_skra_blobs`.
+    // 6. Verify ALL attachment cells (active & soft-deleted) only reference known blobs.
     for col in all_columns
         .iter()
         .filter(|c| c.field_type == FieldType::Attachment)
@@ -249,7 +390,7 @@ pub(crate) fn verify_database(
         let tbl_q = quote_ident(&tbl.physical_name);
         let col_q = quote_ident(&col.physical_name);
         let mut stmt = conn.prepare(&format!(
-            "SELECT {col_q} FROM {tbl_q} WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL"
+            "SELECT {col_q} FROM {tbl_q} WHERE {col_q} IS NOT NULL"
         ))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -303,6 +444,93 @@ pub(crate) fn verify_database(
     })
 }
 
+fn verify_meta_table(conn: &Connection, issues: &mut Vec<VerifyIssue>) {
+    if let Err(err) = catalog::get_meta(conn, "db_id").and_then(|s| Ok(s.parse::<DatabaseId>()?)) {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!("invalid _skra_meta.db_id: {err}"),
+        });
+    }
+    if let Err(err) = catalog::read_schema_version(conn) {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!("invalid _skra_meta.schema_version: {err}"),
+        });
+    }
+    match catalog::get_meta(conn, "local_node_id") {
+        Ok(raw) => {
+            if NodeId::new(raw).is_none() {
+                issues.push(VerifyIssue {
+                    category: "catalog_parity".to_owned(),
+                    detail: "invalid _skra_meta.local_node_id".to_owned(),
+                });
+            }
+        }
+        Err(err) => issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!("missing _skra_meta.local_node_id: {err}"),
+        }),
+    }
+    for key in ["last_hlc_phys_ms", "last_hlc_counter"] {
+        if catalog::get_meta(conn, key)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_none()
+        {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!("invalid or missing _skra_meta.{key}"),
+            });
+        }
+    }
+}
+
+fn verify_join_table_structure(
+    conn: &Connection,
+    join_table_name: &str,
+    issues: &mut Vec<VerifyIssue>,
+) -> Result<(), StorageError> {
+    let jq = quote_ident(join_table_name);
+    let mut cols: HashSet<String> = HashSet::new();
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({jq})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        cols.insert(r.get::<_, String>(1)?);
+    }
+    for req in [
+        "_source_id",
+        "_target_id",
+        "_sort_order",
+        "_created_at",
+        "_deleted_at",
+    ] {
+        if !cols.contains(req) {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!("join table `{join_table_name}` missing column `{req}`"),
+            });
+        }
+    }
+
+    let expected_idx = format!("idx_{join_table_name}_target");
+    let mut has_rev_idx = false;
+    let mut idx_stmt = conn.prepare(&format!("PRAGMA index_list({jq})"))?;
+    let mut idx_rows = idx_stmt.query([])?;
+    while let Some(r) = idx_rows.next()? {
+        if r.get::<_, String>(1)? == expected_idx {
+            has_rev_idx = true;
+        }
+    }
+    if !has_rev_idx {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!("join table `{join_table_name}` missing index `{expected_idx}`"),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn verify_physical_table_structure(
     conn: &Connection,
     tbl: &skra_model::TableDef,
@@ -361,7 +589,7 @@ fn verify_physical_table_structure(
         }
     }
 
-    // Foreign-key parity via PRAGMA foreign_key_list.
+    // Foreign-key parity via PRAGMA foreign_key_list + soft-delete target liveness check.
     let mut fks: HashSet<(String, String)> = HashSet::new();
     let mut fk_stmt = conn.prepare(&format!("PRAGMA foreign_key_list({tbl_q})"))?;
     let mut fk_rows = fk_stmt.query([])?;
@@ -375,11 +603,27 @@ fn verify_physical_table_structure(
         .iter()
         .filter(|r| r.source_table_id == tbl.id && r.kind != RelationKind::ManyToMany)
     {
-        if let (Some(col), Some(target_tbl)) = (
-            table_cols.iter().find(|c| c.id == rel.source_column_id),
-            table_by_id.get(&rel.target_table_id),
-        ) && !fks.contains(&(col.physical_name.clone(), target_tbl.physical_name.clone()))
-        {
+        let Some(col) = table_cols.iter().find(|c| c.id == rel.source_column_id) else {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!(
+                    "relation {} references missing source column {}",
+                    rel.id, rel.source_column_id
+                ),
+            });
+            continue;
+        };
+        let Some(target_tbl) = table_by_id.get(&rel.target_table_id) else {
+            issues.push(VerifyIssue {
+                category: "catalog_parity".to_owned(),
+                detail: format!(
+                    "relation {} references missing target table {}",
+                    rel.id, rel.target_table_id
+                ),
+            });
+            continue;
+        };
+        if !fks.contains(&(col.physical_name.clone(), target_tbl.physical_name.clone())) {
             issues.push(VerifyIssue {
                 category: "catalog_parity".to_owned(),
                 detail: format!(
@@ -387,6 +631,33 @@ fn verify_physical_table_structure(
                     tbl.physical_name, col.physical_name, target_tbl.physical_name
                 ),
             });
+        }
+
+        // For active tables & active relations, verify no active child points to a soft-deleted parent.
+        if tbl.archived_at.is_none()
+            && rel.archived_at.is_none()
+            && target_tbl.archived_at.is_none()
+        {
+            let col_q = quote_ident(&col.physical_name);
+            let dst_q = quote_ident(&target_tbl.physical_name);
+            let dangling: i64 = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {tbl_q} AS s
+                     JOIN {dst_q} AS d ON s.{col_q} = d._id
+                     WHERE s._deleted_at IS NULL AND d._deleted_at IS NOT NULL"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            if dangling > 0 {
+                issues.push(VerifyIssue {
+                    category: "foreign_key".to_owned(),
+                    detail: format!(
+                        "{dangling} active row(s) in {}.{} reference soft-deleted target(s) in {}",
+                        tbl.physical_name, col.physical_name, target_tbl.physical_name
+                    ),
+                });
+            }
         }
     }
 
@@ -420,8 +691,13 @@ fn verify_physical_table_structure(
     Ok(())
 }
 
-/// Computes high-level inspection statistics for a database.
+/// Computes high-level inspection statistics inside a single WAL read snapshot.
 pub(crate) fn collect_stats(conn: &Connection) -> Result<DatabaseStats, StorageError> {
+    let _snap = ReadSnapshotGuard::enter(conn)?;
+    collect_stats_in_snapshot(conn)
+}
+
+fn collect_stats_in_snapshot(conn: &Connection) -> Result<DatabaseStats, StorageError> {
     let snapshot = catalog::load_catalog(conn)?;
     let active_tables: Vec<_> = snapshot
         .tables
@@ -453,8 +729,7 @@ pub(crate) fn collect_stats(conn: &Connection) -> Result<DatabaseStats, StorageE
     }
 
     let total_blobs: i64 = conn.query_row("SELECT COUNT(*) FROM _skra_blobs", [], |r| r.get(0))?;
-    let open_cell_issues: i64 =
-        conn.query_row("SELECT COUNT(*) FROM _skra_cell_issues", [], |r| r.get(0))?;
+    let open_cell_issues = u64::try_from(catalog::list_cell_issues(conn, None)?.len()).unwrap_or(0);
     let oplog_entries: i64 =
         conn.query_row("SELECT COUNT(*) FROM _skra_oplog", [], |r| r.get(0))?;
 
@@ -466,7 +741,7 @@ pub(crate) fn collect_stats(conn: &Connection) -> Result<DatabaseStats, StorageE
         active_relations,
         total_active_records,
         total_blobs: u64::try_from(total_blobs).unwrap_or(0),
-        open_cell_issues: u64::try_from(open_cell_issues).unwrap_or(0),
+        open_cell_issues,
         oplog_entries: u64::try_from(oplog_entries).unwrap_or(0),
     })
 }

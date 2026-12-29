@@ -18,7 +18,8 @@ use crate::catalog::{self, now_ms};
 use crate::convert::{ConversionResult, convert_cell_value, decode_sql_value, encode_cell_value};
 use crate::ddl::{
     column_ddl_clause, create_join_table, create_physical_table, create_table_indexes,
-    drop_all_readable_views, quote_ident, rebuild_readable_views, sync_column_unique_index,
+    drop_all_readable_views, quote_ident, rebuild_readable_views, sync_column_fk_index,
+    sync_column_unique_index,
 };
 use crate::error::StorageError;
 use crate::records::{SoftWarning, record_constraint_violation, validate_value_constraints};
@@ -27,14 +28,19 @@ use crate::undo::{UndoAction, record_undo_tx};
 const MAX_PREVIEW_SAMPLES: usize = 25;
 
 /// RAII guard guaranteeing `PRAGMA foreign_keys = ON` and `synchronous = NORMAL` are restored
-/// immediately after a 12-step table rebuild completes or rolls back.
+/// immediately after a 12-step table rebuild or `PurgeTable` completes or rolls back.
 struct RebuildPragmaGuard<'a> {
     conn: &'a mut Connection,
+    restore_normal: bool,
 }
 
 impl<'a> RebuildPragmaGuard<'a> {
     fn enter(conn: &'a mut Connection) -> Result<Self, StorageError> {
-        let guard = Self { conn };
+        let prev_sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        let guard = Self {
+            conn,
+            restore_normal: prev_sync == 1,
+        };
         guard.conn.execute_batch(
             "PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = OFF;
@@ -53,9 +59,14 @@ impl Drop for RebuildPragmaGuard<'_> {
         if !self.conn.is_autocommit() {
             let _ = self.conn.execute_batch("ROLLBACK;");
         }
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;");
+        let sync_mode = if self.restore_normal {
+            "NORMAL"
+        } else {
+            "FULL"
+        };
+        let _ = self.conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = {sync_mode};"
+        ));
     }
 }
 
@@ -75,7 +86,17 @@ pub(crate) fn preview_schema_op(
             new_config,
         } => {
             let table = catalog::load_table(conn, *table_id)?;
+            if table.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
             let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_is_archived",
+                });
+            }
             if is_relation_field(col.field_type) || is_relation_field(*new_type) {
                 return Err(StorageError::InvalidState {
                     code: "use_relation_ops_for_relations",
@@ -86,7 +107,7 @@ pub(crate) fn preview_schema_op(
             report.requires_table_rebuild = true;
             report.will_create_backup = true;
             let eff_constraints = effective_constraints_for_type(&col.constraints, *new_type);
-            inspect_column_conversion(
+            let _ = inspect_column_conversion(
                 conn,
                 &table,
                 &col,
@@ -102,7 +123,17 @@ pub(crate) fn preview_schema_op(
             new_config,
         } => {
             let table = catalog::load_table(conn, *table_id)?;
+            if table.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
             let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_is_archived",
+                });
+            }
             validate_type_config(col.field_type, new_config)?;
             if is_relation_field(col.field_type)
                 && (new_config.target_table_id != col.type_config.target_table_id
@@ -120,7 +151,7 @@ pub(crate) fn preview_schema_op(
             if needs_decimal_rebuild || needs_select_rebuild {
                 report.requires_table_rebuild = true;
                 report.will_create_backup = true;
-                inspect_column_conversion(
+                let _ = inspect_column_conversion(
                     conn,
                     &table,
                     &col,
@@ -137,7 +168,17 @@ pub(crate) fn preview_schema_op(
             new_constraints,
         } => {
             let table = catalog::load_table(conn, *table_id)?;
+            if table.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
             let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_is_archived",
+                });
+            }
             validate_constraints(col.field_type, new_constraints)?;
             if col.field_type.has_physical_column() {
                 let (total, hard_errors, _) =
@@ -145,48 +186,76 @@ pub(crate) fn preview_schema_op(
                 report.total_rows = total;
                 report.hard_constraint_violations =
                     u64::try_from(hard_errors.len()).unwrap_or(u64::MAX);
-                for err in hard_errors.into_iter().take(MAX_PREVIEW_SAMPLES) {
-                    if let Some(record_id) = err.record_id {
-                        report.sample_issues.push(PreviewIssue {
-                            record_id,
-                            column_id: err.column_id,
-                            raw_value_json: serde_json::to_string(&err.code)?,
-                            issue_kind: validation_code_to_issue_kind(&err.code),
-                        });
-                    }
-                }
+                push_preview_hard_samples(&mut report, hard_errors)?;
+            }
+        }
+        SchemaOp::RestoreColumn {
+            table_id,
+            column_id,
+        } => {
+            let table = catalog::load_table(conn, *table_id)?;
+            let col = load_column(conn, *table_id, *column_id)?;
+            if col.field_type.has_physical_column() {
+                let (total, hard_errors, _) =
+                    evaluate_column_constraints(conn, &table, &col, &col.constraints)?;
+                report.total_rows = total;
+                report.hard_constraint_violations =
+                    u64::try_from(hard_errors.len()).unwrap_or(u64::MAX);
+                push_preview_hard_samples(&mut report, hard_errors)?;
             }
         }
         SchemaOp::AddColumn { table_id, column } => {
             let table = catalog::load_table(conn, *table_id)?;
-            validate_column_spec(column)?;
+            if table.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
+            validate_column_spec(conn, column)?;
             let tbl_q = quote_ident(&table.physical_name);
-            let active_count: i64 = conn.query_row(
-                &format!("SELECT COUNT(*) FROM {tbl_q} WHERE _deleted_at IS NULL"),
-                [],
-                |r| r.get(0),
-            )?;
-            let active_u64 = u64::try_from(active_count).unwrap_or(0);
-            report.total_rows = active_u64;
-            if active_u64 > 0 {
-                let eff_val = column.default_value.as_ref().unwrap_or(&CellValue::Null);
-                let is_empty = match eff_val {
-                    CellValue::Null => true,
-                    CellValue::Text(s) => s.is_empty(),
-                    _ => false,
-                };
-                if column.constraints.required == Some(Enforcement::Hard) && is_empty {
-                    report.hard_constraint_violations = active_u64;
-                }
-                if column.constraints.unique == Some(Enforcement::Hard)
-                    && !eff_val.is_null()
-                    && active_u64 > 1
-                {
-                    report.hard_constraint_violations = report
-                        .hard_constraint_violations
-                        .saturating_add(active_u64.saturating_sub(1));
+            let mut stmt = conn.prepare(&format!(
+                "SELECT _id FROM {tbl_q} WHERE _deleted_at IS NULL ORDER BY _id ASC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            let eff_val = column.default_value.as_ref().unwrap_or(&CellValue::Null);
+            let col_id = column
+                .column_id
+                .unwrap_or_else(|| ColumnId::from_bytes([0u8; 16]));
+
+            let mut hard_errors = Vec::new();
+            let mut soft_dummy = Vec::new();
+            let mut first_rid: Option<RecordId> = None;
+            while let Some(r) = rows.next()? {
+                report.total_rows = report.total_rows.saturating_add(1);
+                let id_bytes: Vec<u8> = r.get(0)?;
+                let rid = RecordId::from_slice(&id_bytes)?;
+                validate_value_constraints(
+                    *table_id,
+                    rid,
+                    col_id,
+                    &column.constraints,
+                    eff_val,
+                    &mut hard_errors,
+                    &mut soft_dummy,
+                )?;
+                if !eff_val.is_null() && column.constraints.unique == Some(Enforcement::Hard) {
+                    if let Some(existing) = first_rid {
+                        hard_errors.push(ValidationIssue {
+                            table_id: *table_id,
+                            record_id: Some(rid),
+                            column_id: col_id,
+                            code: ValidationCode::UniqueViolation {
+                                existing_record_id: Some(existing),
+                            },
+                        });
+                    } else {
+                        first_rid = Some(rid);
+                    }
                 }
             }
+            report.hard_constraint_violations =
+                u64::try_from(hard_errors.len()).unwrap_or(u64::MAX);
+            push_preview_hard_samples(&mut report, hard_errors)?;
         }
         SchemaOp::PurgeColumn {
             table_id,
@@ -215,15 +284,37 @@ pub(crate) fn preview_schema_op(
                 .collect();
         }
         SchemaOp::UpdateRelationOnDelete { relation_id, .. } => {
-            let _ = catalog::load_relation(conn, *relation_id)?;
-            report.requires_table_rebuild = true;
-            report.will_create_backup = true;
+            let rel = catalog::load_relation(conn, *relation_id)?;
+            if rel.kind != RelationKind::ManyToMany {
+                report.requires_table_rebuild = true;
+                report.will_create_backup = true;
+            }
             report.affected_relations.push(*relation_id);
         }
         _ => {}
     }
 
     Ok(report)
+}
+
+fn push_preview_hard_samples(
+    report: &mut SchemaImpactReport,
+    hard_errors: Vec<ValidationIssue>,
+) -> Result<(), StorageError> {
+    for err in hard_errors {
+        if report.sample_issues.len() >= MAX_PREVIEW_SAMPLES {
+            break;
+        }
+        if let Some(record_id) = err.record_id {
+            report.sample_issues.push(PreviewIssue {
+                record_id,
+                column_id: err.column_id,
+                raw_value_json: serde_json::to_string(&err.code)?,
+                issue_kind: validation_code_to_issue_kind(&err.code),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -235,9 +326,9 @@ fn inspect_column_conversion(
     target_config: &TypeConfig,
     target_constraints: &ColumnConstraints,
     report: &mut SchemaImpactReport,
-) -> Result<(), StorageError> {
+) -> Result<Vec<ValidationIssue>, StorageError> {
     if !col.field_type.has_physical_column() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let quarantine_map = load_column_quarantine_map(conn, table.id, col.id)?;
     let table_q = quote_ident(&table.physical_name);
@@ -317,25 +408,13 @@ fn inspect_column_conversion(
     }
 
     report.hard_constraint_violations = u64::try_from(hard_errors.len()).unwrap_or(u64::MAX);
-    for err in hard_errors {
-        if report.sample_issues.len() >= MAX_PREVIEW_SAMPLES {
-            break;
-        }
-        if let Some(record_id) = err.record_id {
-            report.sample_issues.push(PreviewIssue {
-                record_id,
-                column_id: err.column_id,
-                raw_value_json: serde_json::to_string(&err.code)?,
-                issue_kind: validation_code_to_issue_kind(&err.code),
-            });
-        }
-    }
+    push_preview_hard_samples(report, hard_errors.clone())?;
 
-    Ok(())
+    Ok(hard_errors)
 }
 
-/// Applies a [`SchemaOp`] atomically, validating preconditions BEFORE creating any backup,
-/// recording migration history, OpLog, and Undo where reversible.
+/// Applies a [`SchemaOp`] atomically, validating preconditions AND hard constraint checks
+/// BEFORE creating any backup, recording migration history, OpLog, and Undo where reversible.
 pub(crate) fn apply_schema_op(
     conn: &mut Connection,
     paths: &BundlePaths,
@@ -345,19 +424,28 @@ pub(crate) fn apply_schema_op(
 ) -> Result<CommandOutcome, StorageError> {
     validate_schema_op_preconditions(conn, op)?;
     let preview = preview_schema_op(conn, op)?;
+
+    // Reject rebuild migrations that will fail hard constraints BEFORE creating any backup!
+    if preview.will_create_backup && preview.hard_constraint_violations > 0 {
+        let issues = collect_preview_hard_errors(conn, op)?;
+        if !issues.is_empty() {
+            return Err(StorageError::ValidationFailed(issues));
+        }
+    }
+
     let backup_path = if preview.will_create_backup {
         let ver = catalog::read_schema_version(conn)?.0;
         let uid = MigrationId::new_v7();
         let path = paths
             .backups
             .join(format!("pre-schema-v{ver}-{}-{uid}.sqlite", now_ms()));
-        create_online_backup(conn, &paths.tmp, &path)?;
+        create_online_backup(conn, &paths.sqlite, &path)?;
         Some(path)
     } else {
         None
     };
 
-    if preview.requires_table_rebuild {
+    if preview.requires_table_rebuild || matches!(op, SchemaOp::PurgeTable { .. }) {
         return apply_rebuild_schema_op(conn, op, preview, backup_path.as_deref());
     }
 
@@ -371,13 +459,51 @@ pub(crate) fn apply_schema_op(
     )
 }
 
+fn collect_preview_hard_errors(
+    conn: &Connection,
+    op: &SchemaOp,
+) -> Result<Vec<ValidationIssue>, StorageError> {
+    let mut dummy = SchemaImpactReport::default();
+    match op {
+        SchemaOp::ChangeColumnType {
+            table_id,
+            column_id,
+            new_type,
+            new_config,
+        } => {
+            let table = catalog::load_table(conn, *table_id)?;
+            let col = load_column(conn, *table_id, *column_id)?;
+            let eff = effective_constraints_for_type(&col.constraints, *new_type);
+            inspect_column_conversion(conn, &table, &col, *new_type, new_config, &eff, &mut dummy)
+        }
+        SchemaOp::UpdateColumnConfig {
+            table_id,
+            column_id,
+            new_config,
+        } => {
+            let table = catalog::load_table(conn, *table_id)?;
+            let col = load_column(conn, *table_id, *column_id)?;
+            inspect_column_conversion(
+                conn,
+                &table,
+                &col,
+                col.field_type,
+                new_config,
+                &col.constraints,
+                &mut dummy,
+            )
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Validates structural preconditions up front so rejected ops never produce orphan backups.
 #[allow(clippy::too_many_lines)]
 fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<(), StorageError> {
     match op {
         SchemaOp::CreateTable { columns, .. } => {
             for spec in columns {
-                validate_column_spec(spec)?;
+                validate_column_spec(conn, spec)?;
             }
         }
         SchemaOp::AddColumn { table_id, column } => {
@@ -387,7 +513,7 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
                     code: "table_is_archived",
                 });
             }
-            validate_column_spec(column)?;
+            validate_column_spec(conn, column)?;
         }
         SchemaOp::PurgeTable {
             table_id,
@@ -433,7 +559,18 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
             new_type,
             new_config,
         } => {
+            let tbl = catalog::load_table(conn, *table_id)?;
+            if tbl.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
             let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_is_archived",
+                });
+            }
             if is_relation_field(col.field_type) || is_relation_field(*new_type) {
                 return Err(StorageError::InvalidState {
                     code: "use_relation_ops_for_relations",
@@ -446,7 +583,18 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
             column_id,
             new_config,
         } => {
+            let tbl = catalog::load_table(conn, *table_id)?;
+            if tbl.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
             let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_is_archived",
+                });
+            }
             validate_type_config(col.field_type, new_config)?;
             if is_relation_field(col.field_type)
                 && (new_config.target_table_id != col.type_config.target_table_id
@@ -462,7 +610,18 @@ fn validate_schema_op_preconditions(conn: &Connection, op: &SchemaOp) -> Result<
             column_id,
             new_constraints,
         } => {
+            let tbl = catalog::load_table(conn, *table_id)?;
+            if tbl.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "table_is_archived",
+                });
+            }
             let col = load_column(conn, *table_id, *column_id)?;
+            if col.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "column_is_archived",
+                });
+            }
             validate_constraints(col.field_type, new_constraints)?;
         }
         SchemaOp::CreateRelation {
@@ -528,7 +687,7 @@ fn apply_fast_schema_op(
             columns,
         } => {
             for spec in columns {
-                validate_column_spec(spec)?;
+                validate_column_spec(&tx, spec)?;
             }
             let tid = table_id.unwrap_or_else(TableId::new_v7);
             let phys = tid.physical_name();
@@ -651,6 +810,10 @@ fn apply_fast_schema_op(
                     code: "table_not_archived",
                 });
             }
+
+            // Re-validate active outgoing 1:N FKs and prune stale M:N links pointing to deleted rows.
+            validate_table_relations_on_restore(&tx, &tbl, ts)?;
+
             tx.execute(
                 "UPDATE _skra_tables SET archived_at = NULL, updated_at = ?1 WHERE table_id = ?2",
                 params![ts, table_id.as_bytes().as_slice()],
@@ -668,62 +831,6 @@ fn apply_fast_schema_op(
                 })],
             ));
         }
-        SchemaOp::PurgeTable {
-            table_id,
-            confirm_irreversible,
-        } => {
-            if !confirm_irreversible {
-                return Err(StorageError::ConfirmationRequired);
-            }
-            let tbl = catalog::load_table(&tx, *table_id)?;
-            if tbl.archived_at.is_none() {
-                return Err(StorageError::InvalidState {
-                    code: "must_archive_before_purge",
-                });
-            }
-            let rels = catalog::load_all_relations(&tx)?;
-            if rels
-                .iter()
-                .any(|r| r.source_table_id != *table_id && r.target_table_id == *table_id)
-            {
-                return Err(StorageError::InvalidState {
-                    code: "table_referenced_by_relation",
-                });
-            }
-            // Drop any M:N join tables owned by this table (including self-relations).
-            for r in rels
-                .iter()
-                .filter(|r| r.source_table_id == *table_id || r.target_table_id == *table_id)
-            {
-                if let Some(join_name) = &r.join_table_name {
-                    let q = quote_ident(join_name);
-                    tx.execute_batch(&format!("DROP TABLE IF EXISTS {q};"))?;
-                }
-            }
-            tx.execute(
-                "DELETE FROM _skra_cell_issues WHERE table_id = ?1",
-                params![table_id.as_bytes().as_slice()],
-            )?;
-            tx.execute(
-                "DELETE FROM _skra_relations WHERE source_table_id = ?1 OR target_table_id = ?1",
-                params![table_id.as_bytes().as_slice()],
-            )?;
-            tx.execute(
-                "DELETE FROM _skra_columns WHERE table_id = ?1",
-                params![table_id.as_bytes().as_slice()],
-            )?;
-            tx.execute(
-                "DELETE FROM _skra_tables WHERE table_id = ?1",
-                params![table_id.as_bytes().as_slice()],
-            )?;
-            // Fence Undo/Redo so no prior action references the dropped table.
-            tx.execute("DELETE FROM _skra_undo_log", [])?;
-            drop_all_readable_views(&tx)?;
-            let phys_q = quote_ident(&tbl.physical_name);
-            tx.execute_batch(&format!("DROP TABLE IF EXISTS {phys_q};"))?;
-            rebuild_readable_views(&tx)?;
-            outcome.table_id = Some(*table_id);
-        }
         SchemaOp::AddColumn { table_id, column } => {
             let tbl = catalog::load_table(&tx, *table_id)?;
             if tbl.archived_at.is_some() {
@@ -731,7 +838,7 @@ fn apply_fast_schema_op(
                     code: "table_is_archived",
                 });
             }
-            validate_column_spec(column)?;
+            validate_column_spec(&tx, column)?;
             let sort_order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM _skra_columns WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
@@ -876,6 +983,7 @@ fn apply_fast_schema_op(
             }
             let new_default =
                 reconcile_default_value(old.default_value.as_ref(), old.field_type, new_config)?;
+            let default_changed = new_default != old.default_value;
             let def_json = new_default
                 .as_ref()
                 .map(serde_json::to_string)
@@ -896,15 +1004,20 @@ fn apply_fast_schema_op(
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
-            undo_pair = Some((
-                "schema.update_column_config".to_owned(),
-                vec![UndoAction::Schema(op.clone())],
-                vec![UndoAction::Schema(SchemaOp::UpdateColumnConfig {
-                    table_id: *table_id,
-                    column_id: *column_id,
-                    new_config: old.type_config,
-                })],
-            ));
+            if default_changed {
+                // Fence undo if clearing an invalidated default value would otherwise be lossy.
+                tx.execute("DELETE FROM _skra_undo_log", [])?;
+            } else {
+                undo_pair = Some((
+                    "schema.update_column_config".to_owned(),
+                    vec![UndoAction::Schema(op.clone())],
+                    vec![UndoAction::Schema(SchemaOp::UpdateColumnConfig {
+                        table_id: *table_id,
+                        column_id: *column_id,
+                        new_config: old.type_config,
+                    })],
+                ));
+            }
         }
         SchemaOp::UpdateColumnConstraints {
             table_id,
@@ -1041,6 +1154,15 @@ fn apply_fast_schema_op(
                     column_id.as_bytes().as_slice()
                 ],
             )?;
+            // Clear soft constraint warnings for archived column (leaving Quarantine intact).
+            tx.execute(
+                "DELETE FROM _skra_cell_issues
+                 WHERE table_id = ?1 AND column_id = ?2 AND issue_kind != 'type_conversion'",
+                params![
+                    table_id.as_bytes().as_slice(),
+                    column_id.as_bytes().as_slice(),
+                ],
+            )?;
             // Keep owning relation in sync if this column backs a relation.
             tx.execute(
                 "UPDATE _skra_relations SET archived_at = ?1
@@ -1072,6 +1194,10 @@ fn apply_fast_schema_op(
                     code: "column_not_archived",
                 });
             }
+
+            // If this column backs a relation, verify target table is active and references are live!
+            validate_column_relation_on_restore(&tx, &tbl, &col, ts)?;
+
             tx.execute(
                 "UPDATE _skra_columns SET archived_at = NULL, updated_at = ?1
                  WHERE table_id = ?2 AND column_id = ?3",
@@ -1089,7 +1215,7 @@ fn apply_fast_schema_op(
             )?;
             let restored_col = load_column(&tx, *table_id, *column_id)?;
             if restored_col.field_type.has_physical_column() {
-                let (_, hard_errors, _) = evaluate_column_constraints(
+                let (_, hard_errors, soft_warnings) = evaluate_column_constraints(
                     &tx,
                     &tbl,
                     &restored_col,
@@ -1098,8 +1224,30 @@ fn apply_fast_schema_op(
                 if !hard_errors.is_empty() {
                     return Err(StorageError::ValidationFailed(hard_errors));
                 }
+                tx.execute(
+                    "DELETE FROM _skra_cell_issues
+                     WHERE table_id = ?1 AND column_id = ?2 AND issue_kind != 'type_conversion'",
+                    params![
+                        table_id.as_bytes().as_slice(),
+                        column_id.as_bytes().as_slice(),
+                    ],
+                )?;
+                outcome.soft_warnings = u64::try_from(soft_warnings.len()).unwrap_or(0);
+                for (rid, w) in soft_warnings {
+                    catalog::upsert_cell_issue(
+                        &tx,
+                        *table_id,
+                        rid,
+                        w.column_id,
+                        &w.raw_value_json,
+                        w.issue_kind,
+                        IssueSeverity::Warning,
+                        &w.details_json,
+                    )?;
+                }
             }
             sync_column_unique_index(&tx, &tbl.physical_name, &restored_col)?;
+            sync_column_fk_index(&tx, &tbl.physical_name, &restored_col)?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*table_id);
             outcome.column_id = Some(*column_id);
@@ -1197,14 +1345,7 @@ fn apply_fast_schema_op(
                     {
                         let src_q = quote_ident(&src_tbl.physical_name);
                         tx.execute_batch(&format!("ALTER TABLE {src_q} ADD COLUMN {clause};"))?;
-                        let fk_idx = quote_ident(&format!(
-                            "idx_{}_{}_fk",
-                            src_tbl.physical_name, col_def.physical_name
-                        ));
-                        let col_q = quote_ident(&col_def.physical_name);
-                        tx.execute_batch(&format!(
-                            "CREATE INDEX IF NOT EXISTS {fk_idx} ON {src_q}({col_q}) WHERE _deleted_at IS NULL;"
-                        ))?;
+                        sync_column_fk_index(&tx, &src_tbl.physical_name, &col_def)?;
                     }
                 }
                 RelationKind::ManyToMany => {
@@ -1219,12 +1360,40 @@ fn apply_fast_schema_op(
                 }
             }
 
-            // Trim stale redo branch on non-undoable structural mutation.
-            tx.execute("DELETE FROM _skra_undo_log WHERE undone = 1", [])?;
+            // Fence Undo/Redo across non-undoable CreateRelation so prior renames/archives
+            // cannot collide with the new relation's column name and wedge Undo.
+            tx.execute("DELETE FROM _skra_undo_log", [])?;
             rebuild_readable_views(&tx)?;
             outcome.table_id = Some(*source_table_id);
             outcome.column_id = Some(cid);
             outcome.relation_id = Some(rid);
+        }
+        SchemaOp::UpdateRelationOnDelete {
+            relation_id,
+            new_on_delete,
+        } => {
+            // Fast path for ManyToMany relations (join table already uses ON DELETE CASCADE).
+            let rel = catalog::load_relation(&tx, *relation_id)?;
+            if rel.kind != RelationKind::ManyToMany {
+                return Err(StorageError::CorruptedCatalog(
+                    "1:N UpdateRelationOnDelete routed to fast path".to_owned(),
+                ));
+            }
+            tx.execute(
+                "UPDATE _skra_relations SET on_delete = ?1 WHERE relation_id = ?2",
+                params![new_on_delete.as_tag(), relation_id.as_bytes().as_slice()],
+            )?;
+            outcome.relation_id = Some(*relation_id);
+            outcome.table_id = Some(rel.source_table_id);
+            outcome.column_id = Some(rel.source_column_id);
+            undo_pair = Some((
+                "schema.update_relation_on_delete".to_owned(),
+                vec![UndoAction::Schema(op.clone())],
+                vec![UndoAction::Schema(SchemaOp::UpdateRelationOnDelete {
+                    relation_id: *relation_id,
+                    new_on_delete: rel.on_delete,
+                })],
+            ));
         }
         SchemaOp::ArchiveRelation { relation_id } => {
             let rel = catalog::load_relation(&tx, *relation_id)?;
@@ -1242,6 +1411,14 @@ fn apply_fast_schema_op(
                 "UPDATE _skra_columns SET archived_at = ?1, updated_at = ?1 WHERE column_id = ?2",
                 params![ts, rel.source_column_id.as_bytes().as_slice()],
             )?;
+            tx.execute(
+                "DELETE FROM _skra_cell_issues
+                 WHERE table_id = ?1 AND column_id = ?2 AND issue_kind != 'type_conversion'",
+                params![
+                    rel.source_table_id.as_bytes().as_slice(),
+                    rel.source_column_id.as_bytes().as_slice(),
+                ],
+            )?;
             let archived_col = load_column(&tx, rel.source_table_id, rel.source_column_id)?;
             sync_column_unique_index(&tx, &src_tbl.physical_name, &archived_col)?;
             // Fence Undo/Redo so archived relation links/columns are never replayed inconsistently.
@@ -1252,7 +1429,7 @@ fn apply_fast_schema_op(
         }
         SchemaOp::ChangeColumnType { .. }
         | SchemaOp::PurgeColumn { .. }
-        | SchemaOp::UpdateRelationOnDelete { .. } => {
+        | SchemaOp::PurgeTable { .. } => {
             return Err(StorageError::CorruptedCatalog(
                 "rebuild schema op routed to fast path".to_owned(),
             ));
@@ -1286,9 +1463,9 @@ fn apply_fast_schema_op(
     Ok(outcome)
 }
 
-/// Executes SQLite's documented 12-step atomic table rebuild with pre-backup,
-/// quarantine preservation, RAII pragma restoration, undo fencing, and mandatory
-/// `PRAGMA foreign_key_check`.
+/// Executes SQLite's documented 12-step atomic table rebuild (or `PurgeTable` with
+/// self-referencing FKs) under `RebuildPragmaGuard` with pre-backup, quarantine preservation,
+/// undo fencing, and mandatory `PRAGMA foreign_key_check`.
 #[allow(clippy::too_many_lines)]
 fn apply_rebuild_schema_op(
     conn: &mut Connection,
@@ -1304,6 +1481,8 @@ fn apply_rebuild_schema_op(
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+    let mut extra_soft_warnings = 0u64;
+
     let (target_table_id, target_column_id, target_relation_id) = match op {
         SchemaOp::ChangeColumnType {
             table_id,
@@ -1311,7 +1490,7 @@ fn apply_rebuild_schema_op(
             new_type,
             new_config,
         } => {
-            rebuild_for_type_change(
+            extra_soft_warnings = rebuild_for_type_change(
                 &tx,
                 *table_id,
                 *column_id,
@@ -1327,7 +1506,7 @@ fn apply_rebuild_schema_op(
             new_config,
         } => {
             let col = load_column(&tx, *table_id, *column_id)?;
-            rebuild_for_type_change(
+            extra_soft_warnings = rebuild_for_type_change(
                 &tx,
                 *table_id,
                 *column_id,
@@ -1353,6 +1532,59 @@ fn apply_rebuild_schema_op(
             }
             rebuild_for_purge_column(&tx, *table_id, *column_id)?;
             (Some(*table_id), Some(*column_id), None)
+        }
+        SchemaOp::PurgeTable {
+            table_id,
+            confirm_irreversible,
+        } => {
+            if !confirm_irreversible {
+                return Err(StorageError::ConfirmationRequired);
+            }
+            let tbl = catalog::load_table(&tx, *table_id)?;
+            if tbl.archived_at.is_none() {
+                return Err(StorageError::InvalidState {
+                    code: "must_archive_before_purge",
+                });
+            }
+            let rels = catalog::load_all_relations(&tx)?;
+            if rels
+                .iter()
+                .any(|r| r.source_table_id != *table_id && r.target_table_id == *table_id)
+            {
+                return Err(StorageError::InvalidState {
+                    code: "table_referenced_by_relation",
+                });
+            }
+            // Drop any M:N join tables owned by this table (including self-relations).
+            for r in rels
+                .iter()
+                .filter(|r| r.source_table_id == *table_id || r.target_table_id == *table_id)
+            {
+                if let Some(join_name) = &r.join_table_name {
+                    let q = quote_ident(join_name);
+                    tx.execute_batch(&format!("DROP TABLE IF EXISTS {q};"))?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM _skra_cell_issues WHERE table_id = ?1",
+                params![table_id.as_bytes().as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM _skra_relations WHERE source_table_id = ?1 OR target_table_id = ?1",
+                params![table_id.as_bytes().as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM _skra_columns WHERE table_id = ?1",
+                params![table_id.as_bytes().as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM _skra_tables WHERE table_id = ?1",
+                params![table_id.as_bytes().as_slice()],
+            )?;
+            drop_all_readable_views(&tx)?;
+            let phys_q = quote_ident(&tbl.physical_name);
+            tx.execute_batch(&format!("DROP TABLE IF EXISTS {phys_q};"))?;
+            (Some(*table_id), None, None)
         }
         SchemaOp::UpdateRelationOnDelete {
             relation_id,
@@ -1408,7 +1640,7 @@ fn apply_rebuild_schema_op(
         column_id: target_column_id,
         relation_id: target_relation_id,
         record_id: None,
-        soft_warnings: preview.quarantine_rows,
+        soft_warnings: preview.quarantine_rows.saturating_add(extra_soft_warnings),
         schema_impact: Some(preview),
     })
 }
@@ -1421,7 +1653,7 @@ fn rebuild_for_type_change(
     new_type: FieldType,
     new_config: &TypeConfig,
     report: &mut SchemaImpactReport,
-) -> Result<(), StorageError> {
+) -> Result<u64, StorageError> {
     let table = catalog::load_table(tx, table_id)?;
     let old_col = load_column(tx, table_id, column_id)?;
     if is_relation_field(old_col.field_type) || is_relation_field(new_type) {
@@ -1466,6 +1698,9 @@ fn rebuild_for_type_change(
     let new_cols = catalog::load_table_columns(tx, table_id)?;
     let all_tables = catalog::load_all_tables(tx)?;
     let all_rels = catalog::load_all_relations(tx)?;
+
+    // Drop views BEFORE creating `<phys>__rebuild` to prevent any view/table name collision.
+    drop_all_readable_views(tx)?;
 
     let rebuild_name = format!("{}__rebuild", table.physical_name);
     create_physical_table(tx, &rebuild_name, &new_cols, &all_rels, &all_tables)?;
@@ -1597,8 +1832,6 @@ fn rebuild_for_type_change(
     }
     drop(insert_stmt);
 
-    // SQLite 12-step rebuild: drop views referencing the table before DROP + RENAME.
-    drop_all_readable_views(tx)?;
     tx.execute_batch(&format!(
         "DROP TABLE {old_table_q};
          ALTER TABLE {new_table_q} RENAME TO {old_table_q};"
@@ -1611,6 +1844,7 @@ fn rebuild_for_type_change(
     if !hard_errors.is_empty() {
         return Err(StorageError::ValidationFailed(hard_errors));
     }
+    let soft_count = u64::try_from(soft_warnings.len()).unwrap_or(0);
     for (rid, w) in soft_warnings {
         catalog::upsert_cell_issue(
             tx,
@@ -1625,7 +1859,7 @@ fn rebuild_for_type_change(
     }
 
     create_table_indexes(tx, &table.physical_name, &new_cols)?;
-    Ok(())
+    Ok(soft_count)
 }
 
 fn rebuild_for_purge_column(
@@ -1633,7 +1867,6 @@ fn rebuild_for_purge_column(
     table_id: TableId,
     column_id: ColumnId,
 ) -> Result<(), StorageError> {
-    let table = catalog::load_table(tx, table_id)?;
     let rels = catalog::load_all_relations(tx)?;
     for rel in rels.iter().filter(|r| r.source_column_id == column_id) {
         if let Some(jname) = &rel.join_table_name {
@@ -1660,7 +1893,6 @@ fn rebuild_for_purge_column(
         ],
     )?;
 
-    let _ = table;
     rebuild_table_preserve_rows(tx, table_id)
 }
 
@@ -1669,6 +1901,8 @@ fn rebuild_table_preserve_rows(tx: &Connection, table_id: TableId) -> Result<(),
     let cols = catalog::load_table_columns(tx, table_id)?;
     let all_tables = catalog::load_all_tables(tx)?;
     let all_rels = catalog::load_all_relations(tx)?;
+
+    drop_all_readable_views(tx)?;
 
     let rebuild_name = format!("{}__rebuild", table.physical_name);
     create_physical_table(tx, &rebuild_name, &cols, &all_rels, &all_tables)?;
@@ -1686,7 +1920,6 @@ fn rebuild_table_preserve_rows(tx: &Connection, table_id: TableId) -> Result<(),
     let old_q = quote_ident(&table.physical_name);
     let new_q = quote_ident(&rebuild_name);
     let list = col_names.join(", ");
-    drop_all_readable_views(tx)?;
     tx.execute_batch(&format!(
         "INSERT INTO {new_q} ({list}) SELECT {list} FROM {old_q};
          DROP TABLE {old_q};
@@ -1706,13 +1939,148 @@ pub(crate) fn count_fk_violations(conn: &Connection) -> Result<usize, StorageErr
     Ok(count)
 }
 
+// --- Restore referential-integrity helpers ---
+
+fn validate_column_relation_on_restore(
+    tx: &Connection,
+    tbl: &TableDef,
+    col: &ColumnDef,
+    ts: i64,
+) -> Result<(), StorageError> {
+    let rels = catalog::load_all_relations(tx)?;
+    let Some(rel) = rels.iter().find(|r| r.source_column_id == col.id) else {
+        return Ok(());
+    };
+    let target_tbl = catalog::load_table(tx, rel.target_table_id)?;
+    if target_tbl.archived_at.is_some() {
+        return Err(StorageError::InvalidState {
+            code: "relation_target_table_archived",
+        });
+    }
+    match rel.kind {
+        RelationKind::Reference1ToN | RelationKind::Composition1ToN => {
+            check_no_dangling_active_fks(tx, tbl, col, &target_tbl)?;
+        }
+        RelationKind::ManyToMany => {
+            if let Some(jname) = &rel.join_table_name {
+                prune_stale_mn_links(tx, jname, &tbl.physical_name, &target_tbl.physical_name, ts)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_table_relations_on_restore(
+    tx: &Connection,
+    tbl: &TableDef,
+    ts: i64,
+) -> Result<(), StorageError> {
+    let cols = catalog::load_table_columns(tx, tbl.id)?;
+    let rels = catalog::load_all_relations(tx)?;
+
+    for rel in rels.iter().filter(|r| r.archived_at.is_none()) {
+        if rel.source_table_id == tbl.id
+            && matches!(
+                rel.kind,
+                RelationKind::Reference1ToN | RelationKind::Composition1ToN
+            )
+        {
+            let target_tbl = catalog::load_table(tx, rel.target_table_id)?;
+            if target_tbl.id != tbl.id && target_tbl.archived_at.is_some() {
+                return Err(StorageError::InvalidState {
+                    code: "relation_target_table_archived",
+                });
+            }
+            if let Some(col) = cols
+                .iter()
+                .find(|c| c.id == rel.source_column_id && c.archived_at.is_none())
+            {
+                check_no_dangling_active_fks(tx, tbl, col, &target_tbl)?;
+            }
+        } else if rel.kind == RelationKind::ManyToMany
+            && (rel.source_table_id == tbl.id || rel.target_table_id == tbl.id)
+            && let Some(jname) = &rel.join_table_name
+        {
+            let src_tbl = catalog::load_table(tx, rel.source_table_id)?;
+            let dst_tbl = catalog::load_table(tx, rel.target_table_id)?;
+            prune_stale_mn_links(
+                tx,
+                jname,
+                &src_tbl.physical_name,
+                &dst_tbl.physical_name,
+                ts,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_no_dangling_active_fks(
+    tx: &Connection,
+    src_tbl: &TableDef,
+    src_col: &ColumnDef,
+    dst_tbl: &TableDef,
+) -> Result<(), StorageError> {
+    let src_q = quote_ident(&src_tbl.physical_name);
+    let col_q = quote_ident(&src_col.physical_name);
+    let dst_q = quote_ident(&dst_tbl.physical_name);
+    let mut stmt = tx.prepare(&format!(
+        "SELECT s._id, s.{col_q}
+         FROM {src_q} AS s
+         LEFT JOIN {dst_q} AS d ON s.{col_q} = d._id AND d._deleted_at IS NULL
+         WHERE s._deleted_at IS NULL AND s.{col_q} IS NOT NULL AND d._id IS NULL"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut errors = Vec::new();
+    while let Some(r) = rows.next()? {
+        let rid_b: Vec<u8> = r.get(0)?;
+        let target_b: Vec<u8> = r.get(1)?;
+        errors.push(ValidationIssue {
+            table_id: src_tbl.id,
+            record_id: Some(RecordId::from_slice(&rid_b)?),
+            column_id: src_col.id,
+            code: ValidationCode::BrokenRelationTarget {
+                target_record_id: RecordId::from_slice(&target_b)?,
+            },
+        });
+    }
+    if !errors.is_empty() {
+        return Err(StorageError::ValidationFailed(errors));
+    }
+    Ok(())
+}
+
+fn prune_stale_mn_links(
+    tx: &Connection,
+    join_table_name: &str,
+    src_phys: &str,
+    dst_phys: &str,
+    ts: i64,
+) -> Result<(), StorageError> {
+    let jq = quote_ident(join_table_name);
+    let src_q = quote_ident(src_phys);
+    let dst_q = quote_ident(dst_phys);
+    tx.execute(
+        &format!(
+            "UPDATE {jq} SET _deleted_at = ?1
+             WHERE _deleted_at IS NULL
+               AND (
+                   NOT EXISTS (SELECT 1 FROM {src_q} WHERE _id = {jq}._source_id AND _deleted_at IS NULL)
+                   OR NOT EXISTS (SELECT 1 FROM {dst_q} WHERE _id = {jq}._target_id AND _deleted_at IS NULL)
+               )"
+        ),
+        params![ts],
+    )?;
+    Ok(())
+}
+
 // --- Quarantine, constraint & config validation helpers ---
 
 fn is_relation_field(ft: FieldType) -> bool {
     matches!(ft, FieldType::Relation1ToN | FieldType::RelationManyToMany)
 }
 
-fn validate_column_spec(spec: &ColumnSpec) -> Result<(), StorageError> {
+fn validate_column_spec(conn: &Connection, spec: &ColumnSpec) -> Result<(), StorageError> {
     if is_relation_field(spec.field_type) {
         return Err(StorageError::InvalidState {
             code: "use_relation_ops_for_relations",
@@ -1723,17 +2091,37 @@ fn validate_column_spec(spec: &ColumnSpec) -> Result<(), StorageError> {
     if let Some(default_val) = &spec.default_value
         && !default_val.is_null()
     {
+        let cid = spec
+            .column_id
+            .unwrap_or_else(|| ColumnId::from_bytes([0u8; 16]));
         encode_cell_value(default_val, spec.field_type, &spec.type_config).map_err(|code| {
             StorageError::ValidationFailed(vec![ValidationIssue {
                 table_id: TableId::from_bytes([0u8; 16]),
                 record_id: None,
-                column_id: spec
-                    .column_id
-                    .unwrap_or_else(|| ColumnId::from_bytes([0u8; 16])),
+                column_id: cid,
                 code,
             }])
         })?;
         validate_default_select_membership(spec.column_id, &spec.type_config, default_val)?;
+        if let CellValue::Attachments(hashes) = default_val {
+            for hash in hashes {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _skra_blobs WHERE blake3_hash = ?1)",
+                    params![hash.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(StorageError::ValidationFailed(vec![ValidationIssue {
+                        table_id: TableId::from_bytes([0u8; 16]),
+                        record_id: None,
+                        column_id: cid,
+                        code: ValidationCode::MissingBlob {
+                            hash: hash.to_hex(),
+                        },
+                    }]));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1799,11 +2187,13 @@ fn validate_constraints(
     field_type: FieldType,
     constraints: &ColumnConstraints,
 ) -> Result<(), StorageError> {
-    if matches!(field_type, FieldType::Formula | FieldType::Rollup)
-        && (constraints.required.is_some() || constraints.unique.is_some())
+    if matches!(
+        field_type,
+        FieldType::Formula | FieldType::Rollup | FieldType::RelationManyToMany
+    ) && (constraints.required.is_some() || constraints.unique.is_some())
     {
         return Err(StorageError::InvalidState {
-            code: "constraint_not_supported_for_computed_column",
+            code: "constraint_not_supported_for_column_type",
         });
     }
     if let Some(regex_rule) = &constraints.regex {
@@ -2005,7 +2395,8 @@ fn convert_with_quarantine(
     convert_cell_value(decoded, target_type, target_config)
 }
 
-/// Returns `true` when removing `SingleSelect`/`MultiSelect` options affects at least one row.
+/// Returns `true` when `SingleSelect`/`MultiSelect` option changes either invalidate an active
+/// row's selection OR can recover previously quarantined values for this column.
 fn select_config_needs_rebuild(
     conn: &Connection,
     table: &TableDef,
@@ -2018,6 +2409,21 @@ fn select_config_needs_rebuild(
     ) {
         return Ok(false);
     }
+
+    // 1. Check if any previously quarantined value for this column can now be recovered.
+    let quarantine_map = load_column_quarantine_map(conn, table.id, col.id)?;
+    for raw_json in quarantine_map.values() {
+        if let Ok(prev_val) = serde_json::from_str::<CellValue>(raw_json)
+            && matches!(
+                convert_cell_value(&prev_val, col.field_type, new_config)?,
+                ConversionResult::Converted(_)
+            )
+        {
+            return Ok(true);
+        }
+    }
+
+    // 2. Check if any removed option is referenced by an active (non-deleted) row.
     let new_ids: HashSet<&str> = new_config
         .select_options
         .iter()
@@ -2035,7 +2441,7 @@ fn select_config_needs_rebuild(
     let tbl_q = quote_ident(&table.physical_name);
     let col_q = quote_ident(&col.physical_name);
     let mut stmt = conn.prepare(&format!(
-        "SELECT {col_q} FROM {tbl_q} WHERE {col_q} IS NOT NULL"
+        "SELECT {col_q} FROM {tbl_q} WHERE _deleted_at IS NULL AND {col_q} IS NOT NULL"
     ))?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -2067,7 +2473,6 @@ impl SqlValueKey {
             SqlValue::Null => Self::Null,
             SqlValue::Integer(n) => Self::Integer(*n),
             SqlValue::Real(f) => {
-                // Normalize -0.0 to +0.0 to match SQLite equality semantics.
                 let norm = if *f == 0.0 { 0.0f64 } else { *f };
                 Self::RealBits(norm.to_bits())
             }

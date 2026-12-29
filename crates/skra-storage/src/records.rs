@@ -1,15 +1,16 @@
 //! Record CRUD, hard/soft column constraint validation, relation integrity on soft-delete
-//! (`Restrict`, `SetNull`, cycle-safe recursive `Cascade`), M:N links, Undo & OpLog emission.
+//! (`Restrict`, `SetNull`, cycle- and diamond-safe recursive `Cascade`), M:N links, Undo &
+//! OpLog emission, with guaranteed preservation of quarantined values.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use skra_model::{
     CellValue, ColumnConstraints, ColumnDef, ColumnId, CommandOutcome, Decimal, Enforcement,
-    IsoDate, IssueKind, IssueSeverity, OnDeletePolicy, RecordId, RelationId, RelationKind,
-    SyncOpKind, TableDef, TableId, ValidationCode, ValidationIssue,
+    IsoDate, IssueKind, IssueSeverity, OnDeletePolicy, RecordId, RelationDef, RelationId,
+    RelationKind, SyncOpKind, TableDef, TableId, ValidationCode, ValidationIssue,
 };
 
 use crate::catalog::{self, now_ms};
@@ -33,6 +34,20 @@ pub struct Record {
     pub deleted_at: Option<i64>,
     /// Active column values keyed by [`ColumnId`].
     pub values: BTreeMap<ColumnId, CellValue>,
+}
+
+/// Canonicalizes a [`CellValue`] before persisting to `_skra_oplog` or `_skra_undo_log`
+/// (e.g., sorting & deduplicating `MultiSelect` option IDs to match SQLite storage).
+fn canonicalize_cell_value(val: &CellValue) -> CellValue {
+    match val {
+        CellValue::MultiSelect(ids) => {
+            let mut canonical = ids.clone();
+            canonical.sort();
+            canonical.dedup();
+            CellValue::MultiSelect(canonical)
+        }
+        other => other.clone(),
+    }
 }
 
 /// Loads a single record by ID (including soft-deleted records when `include_deleted` is `true`).
@@ -179,13 +194,13 @@ pub(crate) fn insert_record(
         }
     }
 
-    // Materialize effective values (explicit input or column default or Null).
+    // Materialize effective values (explicit input or column default or Null), canonicalized.
     let mut effective: BTreeMap<ColumnId, CellValue> = BTreeMap::new();
     for col in &cols {
         let val = values
             .get(&col.id)
-            .cloned()
-            .or_else(|| col.default_value.clone())
+            .map(canonicalize_cell_value)
+            .or_else(|| col.default_value.as_ref().map(canonicalize_cell_value))
             .unwrap_or(CellValue::Null);
         effective.insert(col.id, val);
     }
@@ -266,6 +281,7 @@ pub(crate) fn insert_record(
             table_id,
             record_id: rid,
             column_id: None,
+            preserve_quarantine: true,
             issues: saved_warnings,
         });
     }
@@ -274,6 +290,7 @@ pub(crate) fn insert_record(
             table_id,
             record_id: rid,
             column_id: None,
+            preserve_quarantine: true,
             issues: Vec::new(),
         },
         UndoAction::SoftDeleteRaw {
@@ -320,7 +337,8 @@ pub(crate) fn update_record(
 
     let cols = active_physical_columns(&tx, table_id)?;
     let mut patched_cols: Vec<ColumnDef> = Vec::with_capacity(patch.len());
-    for col_id in patch.keys() {
+    let mut canonical_patch: BTreeMap<ColumnId, CellValue> = BTreeMap::new();
+    for (col_id, val) in patch {
         let col = cols
             .iter()
             .find(|c| &c.id == col_id)
@@ -329,10 +347,11 @@ pub(crate) fn update_record(
                 column_id: *col_id,
             })?;
         patched_cols.push(col.clone());
+        canonical_patch.insert(*col_id, canonicalize_cell_value(val));
     }
 
     let (encoded_vals, soft_warnings) =
-        validate_and_encode_row(&tx, &table, &patched_cols, record_id, patch)?;
+        validate_and_encode_row(&tx, &table, &patched_cols, record_id, &canonical_patch)?;
 
     // Snapshot existing issues (including Quarantine!) per patched column before clearing.
     let mut old_issues_by_col: BTreeMap<ColumnId, Vec<SavedCellIssue>> = BTreeMap::new();
@@ -391,10 +410,10 @@ pub(crate) fn update_record(
     let mut forward_actions = vec![UndoAction::PatchCellsRaw {
         table_id,
         record_id,
-        values: patch.clone(),
+        values: canonical_patch.clone(),
     }];
     let mut old_values = BTreeMap::new();
-    for (col_id, new_val) in patch {
+    for (col_id, new_val) in &canonical_patch {
         let prev = existing
             .values
             .get(col_id)
@@ -425,12 +444,14 @@ pub(crate) fn update_record(
                 table_id,
                 record_id,
                 column_id: Some(col.id),
+                preserve_quarantine: false,
                 issues: new_list,
             });
             inverse_actions.push(UndoAction::ReplaceCellIssues {
                 table_id,
                 record_id,
                 column_id: Some(col.id),
+                preserve_quarantine: false,
                 issues: old_list,
             });
         }
@@ -439,7 +460,7 @@ pub(crate) fn update_record(
         if col.constraints.unique == Some(Enforcement::Soft)
             && let Some(prev_val) = old_values.get(&col.id)
             && !prev_val.is_null()
-            && patch.get(&col.id) != Some(prev_val)
+            && canonical_patch.get(&col.id) != Some(prev_val)
         {
             clear_stale_soft_unique_peer(
                 &tx,
@@ -466,8 +487,8 @@ pub(crate) fn update_record(
     })
 }
 
-/// Soft-deletes a record, enforcing all incoming relation `on_delete` policies
-/// (`Restrict`, `SetNull`, cycle-safe recursive `Cascade`) and recording the full cascade in Undo.
+/// Soft-deletes a record using two-phase diamond- and cycle-safe cascade planning
+/// (`Restrict`, `SetNull`, `Cascade`), preserving `Quarantine` values and recording full Undo.
 pub(crate) fn soft_delete_record(
     conn: &mut Connection,
     table_id: TableId,
@@ -485,17 +506,28 @@ pub(crate) fn soft_delete_record(
         record_id,
     })?;
 
+    // Phase 1: Compute the complete transitive `Cascade` closure up front so diamond
+    // graphs with mixed `Cascade` + `Restrict` edges evaluate deterministically regardless
+    // of relation creation order.
+    let rels = catalog::load_all_relations(&tx)?;
+    let cascade_set = collect_cascade_closure(&tx, &rels, table_id, record_id)?;
+
+    // Phase 2: Execute referential rules & soft-deletes using `cascade_set`.
     let mut visited: HashSet<(TableId, RecordId)> = HashSet::new();
     let mut forward_actions: Vec<UndoAction> = Vec::new();
     let mut inverse_actions: Vec<UndoAction> = Vec::new();
+    let mut soft_warnings_created: u64 = 0;
 
     soft_delete_recursive(
         &tx,
+        &rels,
+        &cascade_set,
         table_id,
         record_id,
         &mut visited,
         &mut forward_actions,
         &mut inverse_actions,
+        &mut soft_warnings_created,
     )?;
 
     // Reverse inverse order so parent records are restored BEFORE child FK/link/issue restorations.
@@ -515,25 +547,71 @@ pub(crate) fn soft_delete_record(
         column_id: None,
         relation_id: None,
         record_id: Some(record_id),
-        soft_warnings: 0,
+        soft_warnings: soft_warnings_created,
         schema_impact: None,
     })
 }
 
-#[allow(clippy::too_many_lines)]
+/// Phase 1 BFS collecting every `(TableId, RecordId)` reachable via active `Cascade` edges.
+fn collect_cascade_closure(
+    tx: &Connection,
+    rels: &[RelationDef],
+    root_table: TableId,
+    root_record: RecordId,
+) -> Result<HashSet<(TableId, RecordId)>, StorageError> {
+    let mut closure = HashSet::new();
+    let mut queue = VecDeque::new();
+    closure.insert((root_table, root_record));
+    queue.push_back((root_table, root_record));
+
+    while let Some((tid, rid)) = queue.pop_front() {
+        for rel in rels.iter().filter(|r| {
+            r.archived_at.is_none()
+                && r.target_table_id == tid
+                && r.on_delete == OnDeletePolicy::Cascade
+                && matches!(
+                    r.kind,
+                    RelationKind::Reference1ToN | RelationKind::Composition1ToN
+                )
+        }) {
+            let src_table = catalog::load_table(tx, rel.source_table_id)?;
+            if src_table.archived_at.is_some() {
+                continue;
+            }
+            let src_col =
+                crate::schema_ops::load_column(tx, rel.source_table_id, rel.source_column_id)?;
+            let child_ids = find_referencing_active_records(
+                tx,
+                &src_table.physical_name,
+                &src_col.physical_name,
+                rid,
+            )?;
+            for cid in child_ids {
+                if closure.insert((rel.source_table_id, cid)) {
+                    queue.push_back((rel.source_table_id, cid));
+                }
+            }
+        }
+    }
+
+    Ok(closure)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn soft_delete_recursive(
     tx: &Connection,
+    rels: &[RelationDef],
+    cascade_set: &HashSet<(TableId, RecordId)>,
     table_id: TableId,
     record_id: RecordId,
     visited: &mut HashSet<(TableId, RecordId)>,
     forward_actions: &mut Vec<UndoAction>,
     inverse_actions: &mut Vec<UndoAction>,
+    soft_warnings_created: &mut u64,
 ) -> Result<(), StorageError> {
     if !visited.insert((table_id, record_id)) {
         return Ok(());
     }
-
-    let rels = catalog::load_all_relations(tx)?;
 
     // 1. Handle all incoming active 1:N / composition relations targeting `table_id`.
     for rel in rels
@@ -554,21 +632,22 @@ fn soft_delete_recursive(
                     &src_col.physical_name,
                     record_id,
                 )?;
-                // Filter out nodes already being soft-deleted in this cycle BEFORE enforcing Restrict.
-                child_ids.retain(|cid| !visited.contains(&(rel.source_table_id, *cid)));
-
-                if child_ids.is_empty() {
-                    continue;
-                }
 
                 match rel.on_delete {
                     OnDeletePolicy::Restrict => {
-                        return Err(StorageError::DeleteRestricted {
-                            relation_id: rel.id,
-                            referencing_count: u64::try_from(child_ids.len()).unwrap_or(u64::MAX),
-                        });
+                        // Ignore children already part of this delete's cascade closure.
+                        child_ids.retain(|cid| !cascade_set.contains(&(rel.source_table_id, *cid)));
+                        if !child_ids.is_empty() {
+                            return Err(StorageError::DeleteRestricted {
+                                relation_id: rel.id,
+                                referencing_count: u64::try_from(child_ids.len())
+                                    .unwrap_or(u64::MAX),
+                            });
+                        }
                     }
                     OnDeletePolicy::SetNull => {
+                        // Ignore children already being cascaded in this delete.
+                        child_ids.retain(|cid| !cascade_set.contains(&(rel.source_table_id, *cid)));
                         for child_id in child_ids {
                             if src_col.constraints.required == Some(Enforcement::Hard) {
                                 return Err(StorageError::ValidationFailed(vec![
@@ -581,7 +660,7 @@ fn soft_delete_recursive(
                                 ]));
                             }
 
-                            let prev_issues = load_cell_issues_for_cell(
+                            let prev_issues = load_non_quarantine_issues_for_cell(
                                 tx,
                                 rel.source_table_id,
                                 child_id,
@@ -595,11 +674,15 @@ fn soft_delete_recursive(
                                 .insert(rel.source_column_id, CellValue::Relation(record_id));
 
                             apply_patch_raw(tx, rel.source_table_id, child_id, &null_patch)?;
-                            catalog::clear_cell_issues(
-                                tx,
-                                rel.source_table_id,
-                                child_id,
-                                rel.source_column_id,
+                            tx.execute(
+                                "DELETE FROM _skra_cell_issues
+                                 WHERE table_id = ?1 AND record_id = ?2 AND column_id = ?3
+                                   AND issue_kind != 'type_conversion'",
+                                params![
+                                    rel.source_table_id.as_bytes().as_slice(),
+                                    child_id.as_bytes().as_slice(),
+                                    rel.source_column_id.as_bytes().as_slice(),
+                                ],
                             )?;
 
                             let mut new_issues = Vec::new();
@@ -624,6 +707,7 @@ fn soft_delete_recursive(
                                     &saved.details_json,
                                 )?;
                                 new_issues.push(saved);
+                                *soft_warnings_created = soft_warnings_created.saturating_add(1);
                             }
 
                             forward_actions.push(UndoAction::PatchCellsRaw {
@@ -636,13 +720,14 @@ fn soft_delete_recursive(
                                     table_id: rel.source_table_id,
                                     record_id: child_id,
                                     column_id: Some(rel.source_column_id),
+                                    preserve_quarantine: true,
                                     issues: new_issues,
                                 });
-                                // Push issue restoration BEFORE patch restoration (reversed at end).
                                 inverse_actions.push(UndoAction::ReplaceCellIssues {
                                     table_id: rel.source_table_id,
                                     record_id: child_id,
                                     column_id: Some(rel.source_column_id),
+                                    preserve_quarantine: true,
                                     issues: prev_issues,
                                 });
                             }
@@ -654,14 +739,18 @@ fn soft_delete_recursive(
                         }
                     }
                     OnDeletePolicy::Cascade => {
+                        child_ids.retain(|cid| !visited.contains(&(rel.source_table_id, *cid)));
                         for child_id in child_ids {
                             soft_delete_recursive(
                                 tx,
+                                rels,
+                                cascade_set,
                                 rel.source_table_id,
                                 child_id,
                                 visited,
                                 forward_actions,
                                 inverse_actions,
+                                soft_warnings_created,
                             )?;
                         }
                     }
@@ -703,18 +792,20 @@ fn soft_delete_recursive(
         }
     }
 
-    // 3. Snapshot cell issues & record values before soft-deleting the record itself.
+    // 3. Snapshot non-quarantine warnings & record values before soft-deleting.
+    //    CRITICAL: `Quarantine` (`type_conversion`) rows are NEVER deleted on soft-delete!
     let table = catalog::load_table(tx, table_id)?;
     let cols = active_physical_columns(tx, table_id)?;
     let prev_record = get_record(tx, table_id, record_id, false)?;
-    let saved_issues = load_cell_issues_for_record(tx, table_id, record_id)?;
+    let saved_warnings = load_non_quarantine_issues_for_record(tx, table_id, record_id)?;
 
-    if !saved_issues.is_empty() {
+    if !saved_warnings.is_empty() {
         tx.execute(
-            "DELETE FROM _skra_cell_issues WHERE table_id = ?1 AND record_id = ?2",
+            "DELETE FROM _skra_cell_issues
+             WHERE table_id = ?1 AND record_id = ?2 AND issue_kind != 'type_conversion'",
             params![
                 table_id.as_bytes().as_slice(),
-                record_id.as_bytes().as_slice()
+                record_id.as_bytes().as_slice(),
             ],
         )?;
     }
@@ -725,11 +816,12 @@ fn soft_delete_recursive(
         table_id,
         record_id,
     });
-    if !saved_issues.is_empty() {
+    if !saved_warnings.is_empty() {
         forward_actions.push(UndoAction::ReplaceCellIssues {
             table_id,
             record_id,
             column_id: None,
+            preserve_quarantine: true,
             issues: Vec::new(),
         });
     }
@@ -758,12 +850,13 @@ fn soft_delete_recursive(
 
     // Inverse actions will be reversed at the end: push post-restore steps first, RestoreRecord last.
     inverse_actions.extend(peer_inverse);
-    if !saved_issues.is_empty() {
+    if !saved_warnings.is_empty() {
         inverse_actions.push(UndoAction::ReplaceCellIssues {
             table_id,
             record_id,
             column_id: None,
-            issues: saved_issues,
+            preserve_quarantine: true,
+            issues: saved_warnings,
         });
     }
     inverse_actions.push(UndoAction::RestoreRecord {
@@ -773,7 +866,8 @@ fn soft_delete_recursive(
     Ok(())
 }
 
-/// Restores a previously soft-deleted record after re-validating all active constraints and FKs.
+/// Restores a previously soft-deleted record after re-validating all active constraints and FKs
+/// (including self-referencing FKs), while strictly preserving any `Quarantine` entries.
 pub(crate) fn restore_record(
     conn: &mut Connection,
     table_id: TableId,
@@ -801,11 +895,13 @@ pub(crate) fn restore_record(
 
     apply_restore_raw(&tx, table_id, record_id)?;
 
+    // Preserve any `type_conversion` Quarantine rows created before or while in trash!
     tx.execute(
-        "DELETE FROM _skra_cell_issues WHERE table_id = ?1 AND record_id = ?2",
+        "DELETE FROM _skra_cell_issues
+         WHERE table_id = ?1 AND record_id = ?2 AND issue_kind != 'type_conversion'",
         params![
             table_id.as_bytes().as_slice(),
-            record_id.as_bytes().as_slice()
+            record_id.as_bytes().as_slice(),
         ],
     )?;
     let soft_count = u64::try_from(soft_warnings.len()).unwrap_or(0);
@@ -835,6 +931,7 @@ pub(crate) fn restore_record(
             table_id,
             record_id,
             column_id: None,
+            preserve_quarantine: true,
             issues: saved_warnings,
         });
     }
@@ -843,6 +940,7 @@ pub(crate) fn restore_record(
             table_id,
             record_id,
             column_id: None,
+            preserve_quarantine: true,
             issues: Vec::new(),
         },
         UndoAction::SoftDeleteRaw {
@@ -1174,13 +1272,14 @@ pub(crate) fn apply_patch_raw(
     }
 
     for (col_id, val) in values {
+        let canon = canonicalize_cell_value(val);
         catalog::record_sync_op(
             tx,
             SyncOpKind::CellSet,
             Some(table_id),
             Some(record_id),
             Some(*col_id),
-            &serde_json::to_value(val)?,
+            &serde_json::to_value(&canon)?,
         )?;
     }
     Ok(())
@@ -1447,21 +1546,26 @@ fn validate_and_encode_row(
         };
 
         // 2. Referential checks (Relation1ToN target active & target table not archived; Attachment blobs exist).
+        //    Self-references (`target_tid == table.id && *target_rid == record_id`) are valid when
+        //    this record itself is active or being restored in the current transaction.
         if let CellValue::Relation(target_rid) = val
             && let Some(target_tid) = col.type_config.target_table_id
         {
-            let target_tbl = catalog::load_table(tx, target_tid)?;
-            if target_tbl.archived_at.is_some()
-                || get_record(tx, target_tid, *target_rid, false)?.is_none()
-            {
-                hard_errors.push(ValidationIssue {
-                    table_id: table.id,
-                    record_id: Some(record_id),
-                    column_id: col.id,
-                    code: ValidationCode::BrokenRelationTarget {
-                        target_record_id: *target_rid,
-                    },
-                });
+            let is_self_ref = target_tid == table.id && *target_rid == record_id;
+            if !is_self_ref {
+                let target_tbl = catalog::load_table(tx, target_tid)?;
+                if target_tbl.archived_at.is_some()
+                    || get_record(tx, target_tid, *target_rid, false)?.is_none()
+                {
+                    hard_errors.push(ValidationIssue {
+                        table_id: table.id,
+                        record_id: Some(record_id),
+                        column_id: col.id,
+                        code: ValidationCode::BrokenRelationTarget {
+                            target_record_id: *target_rid,
+                        },
+                    });
+                }
             }
         }
         if let CellValue::Attachments(hashes) = val {
@@ -1731,7 +1835,21 @@ fn load_cell_issues_for_cell(
     Ok(out)
 }
 
-fn load_cell_issues_for_record(
+fn load_non_quarantine_issues_for_cell(
+    conn: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+    column_id: ColumnId,
+) -> Result<Vec<SavedCellIssue>, StorageError> {
+    Ok(
+        load_cell_issues_for_cell(conn, table_id, record_id, column_id)?
+            .into_iter()
+            .filter(|i| i.issue_kind != IssueKind::TypeConversion)
+            .collect(),
+    )
+}
+
+fn load_non_quarantine_issues_for_record(
     conn: &Connection,
     table_id: TableId,
     record_id: RecordId,
@@ -1739,7 +1857,7 @@ fn load_cell_issues_for_record(
     let mut stmt = conn.prepare(
         "SELECT column_id, raw_value_json, issue_kind, severity, details_json
          FROM _skra_cell_issues
-         WHERE table_id = ?1 AND record_id = ?2",
+         WHERE table_id = ?1 AND record_id = ?2 AND issue_kind != 'type_conversion'",
     )?;
     let mut rows = stmt.query(params![
         table_id.as_bytes().as_slice(),

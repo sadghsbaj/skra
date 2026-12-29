@@ -64,11 +64,14 @@ pub(crate) enum UndoAction {
         source_id: RecordId,
         target_id: RecordId,
     },
-    /// Replaces all `_skra_cell_issues` for a record (or a single cell when `column_id` is `Some`).
+    /// Replaces `_skra_cell_issues` for a record (or a single cell when `column_id` is `Some`).
+    /// When `preserve_quarantine` is `true`, `type_conversion` quarantine rows are untouched.
     ReplaceCellIssues {
         table_id: TableId,
         record_id: RecordId,
         column_id: Option<ColumnId>,
+        #[serde(default)]
+        preserve_quarantine: bool,
         issues: Vec<SavedCellIssue>,
     },
     /// Upserts one or more specific `_skra_cell_issues` rows (e.g., peer soft-unique warnings).
@@ -232,16 +235,39 @@ fn apply_undo_actions(
                 table_id,
                 record_id,
                 column_id,
+                preserve_quarantine,
                 issues,
             } => {
                 if let Some(cid) = column_id {
-                    catalog::clear_cell_issues(&tx, *table_id, *record_id, *cid)?;
+                    if *preserve_quarantine {
+                        tx.execute(
+                            "DELETE FROM _skra_cell_issues
+                             WHERE table_id = ?1 AND record_id = ?2 AND column_id = ?3
+                               AND issue_kind != 'type_conversion'",
+                            params![
+                                table_id.as_bytes().as_slice(),
+                                record_id.as_bytes().as_slice(),
+                                cid.as_bytes().as_slice(),
+                            ],
+                        )?;
+                    } else {
+                        catalog::clear_cell_issues(&tx, *table_id, *record_id, *cid)?;
+                    }
+                } else if *preserve_quarantine {
+                    tx.execute(
+                        "DELETE FROM _skra_cell_issues
+                         WHERE table_id = ?1 AND record_id = ?2 AND issue_kind != 'type_conversion'",
+                        params![
+                            table_id.as_bytes().as_slice(),
+                            record_id.as_bytes().as_slice(),
+                        ],
+                    )?;
                 } else {
                     tx.execute(
                         "DELETE FROM _skra_cell_issues WHERE table_id = ?1 AND record_id = ?2",
                         params![
                             table_id.as_bytes().as_slice(),
-                            record_id.as_bytes().as_slice()
+                            record_id.as_bytes().as_slice(),
                         ],
                     )?;
                 }

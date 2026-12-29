@@ -144,6 +144,23 @@ pub(crate) fn sync_column_unique_index(
     Ok(())
 }
 
+/// Ensures the partial FK lookup index exists for an active `Relation1ToN` column.
+pub(crate) fn sync_column_fk_index(
+    conn: &Connection,
+    physical_table: &str,
+    col: &ColumnDef,
+) -> Result<(), StorageError> {
+    if col.archived_at.is_none() && col.field_type == FieldType::Relation1ToN {
+        let table_q = quote_ident(physical_table);
+        let col_q = quote_ident(&col.physical_name);
+        let fk_idx = quote_ident(&format!("idx_{physical_table}_{}_fk", col.physical_name));
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS {fk_idx} ON {table_q}({col_q}) WHERE _deleted_at IS NULL;"
+        ))?;
+    }
+    Ok(())
+}
+
 /// Creates a physical `STRICT` M:N join table `r_<hex32>` and its reverse lookup index.
 pub(crate) fn create_join_table(
     conn: &Connection,
@@ -216,7 +233,9 @@ pub(crate) fn rebuild_readable_views(conn: &Connection) -> Result<(), StorageErr
                     format!("CAST({phys_q} AS REAL) / {divisor:.1} AS {disp_q}")
                 }
                 FieldType::Relation1ToN => {
-                    format!("lower(hex({phys_q})) AS {disp_q}")
+                    format!(
+                        "CASE WHEN {phys_q} IS NOT NULL THEN lower(hex({phys_q})) END AS {disp_q}"
+                    )
                 }
                 _ => format!("{phys_q} AS {disp_q}"),
             };

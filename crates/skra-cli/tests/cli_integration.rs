@@ -84,3 +84,36 @@ fn cli_rejects_unknown_subcommands_unknown_flags_and_help_as_dir() -> TestResult
 
     Ok(())
 }
+
+#[test]
+fn cli_verify_readonly_reports_manifest_corruption_as_json_without_mutating_bundle() -> TestResult {
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("ro_verify");
+
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy()])
+        .output()?;
+    assert!(init.status.success());
+
+    // Plant an active tmp file and corrupt manifest.json.
+    let tmp_file = db_dir.join("tmp").join("in_flight.tmp");
+    std::fs::write(&tmp_file, b"in-flight")?;
+    std::fs::write(db_dir.join("manifest.json"), b"{corrupt")?;
+
+    // `skra verify --json` MUST emit valid JSON with `ok == false` and MUST NOT touch tmp/ or manifest.json!
+    let verify = Command::new(bin)
+        .args(["verify", "--json", &db_dir.to_string_lossy()])
+        .output()?;
+    assert!(!verify.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&verify.stdout)?;
+    assert_eq!(report["ok"], false);
+    assert!(tmp_file.exists(), "verify must not delete files in tmp/");
+    assert_eq!(
+        std::fs::read(db_dir.join("manifest.json"))?,
+        b"{corrupt",
+        "verify must not silently overwrite manifest.json"
+    );
+
+    Ok(())
+}

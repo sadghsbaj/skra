@@ -1,6 +1,6 @@
 //! Tiered content-addressed BLAKE3 blob store (`< 64 KiB` inline in `_skra_blobs`,
-//! `>= 64 KiB` crash-safe external files under `blobs/<2-hex>/<blake3>`) with atomic
-//! mark-and-sweep GC.
+//! `>= 64 KiB` crash-safe external files under `blobs/<2-hex>/<blake3>`) with atomic,
+//! durable, symlink-safe mark-and-sweep GC.
 
 use std::collections::HashSet;
 use std::fs;
@@ -42,7 +42,7 @@ pub struct BlobMeta {
     pub size_bytes: u64,
     /// Inline vs. external storage tier.
     pub tier: BlobTier,
-    /// Creation timestamp (UTC ms).
+    /// Creation / last-upload timestamp (UTC ms).
     pub created_at: i64,
 }
 
@@ -62,7 +62,51 @@ pub(crate) fn external_blob_path(paths: &BundlePaths, hash: BlobHash) -> PathBuf
     paths.blobs.join(hash.shard_prefix()).join(hash.to_hex())
 }
 
-/// Stores a content-addressed blob with automatic deduplication and crash-safe write ordering.
+/// RAII guard restoring `PRAGMA synchronous = NORMAL` after durable `FULL` operations.
+struct SyncFullGuard<'a> {
+    conn: &'a mut Connection,
+    restore_normal: bool,
+}
+
+impl<'a> SyncFullGuard<'a> {
+    fn enter(conn: &'a mut Connection) -> Result<Self, StorageError> {
+        let prev: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        let guard = Self {
+            conn,
+            restore_normal: prev == 1,
+        };
+        guard.conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(guard)
+    }
+
+    fn conn_mut(&mut self) -> &mut Connection {
+        self.conn
+    }
+}
+
+impl Drop for SyncFullGuard<'_> {
+    fn drop(&mut self) {
+        if self.restore_normal {
+            let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+    }
+}
+
+/// Checks whether an existing external blob file on disk is intact and matches `expected_hash`.
+fn external_file_is_intact(path: &PathBuf, expected_hash: BlobHash, expected_len: usize) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != u64::try_from(expected_len).unwrap_or(u64::MAX)
+    {
+        return false;
+    }
+    fs::read(path)
+        .is_ok_and(|bytes| BlobHash::from_bytes(*blake3::hash(&bytes).as_bytes()) == expected_hash)
+}
+
+/// Stores a content-addressed blob with automatic deduplication, corruption self-healing,
+/// GC grace-period refresh on re-upload, and crash-safe write ordering.
 ///
 /// External blobs (`>= 64 KiB`) are staged in `tmp/`, `fsync`ed, and atomically renamed into
 /// `blobs/<2-hex>/<hash>` *before* committing the catalog row to SQLite.
@@ -85,7 +129,7 @@ pub(crate) fn put_blob(
 
     if tier == BlobTier::External {
         let dest = external_blob_path(paths, hash);
-        if !dest.exists() {
+        if !external_file_is_intact(&dest, hash, data.len()) {
             atomic_write(&paths.tmp, &dest, data)?;
         }
     }
@@ -101,11 +145,23 @@ pub(crate) fn put_blob(
     };
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    // Re-verify external file exists while holding the SQLite write lock to prevent
+    // concurrent cross-process GC unlinks from leaving a dangling catalog row.
+    if tier == BlobTier::External {
+        let dest = external_blob_path(paths, hash);
+        if !dest.exists() {
+            atomic_write(&paths.tmp, &dest, data)?;
+        }
+    }
+
+    // Refresh `created_at` on dedup hit so re-uploading an unreferenced blob resets its GC grace.
     tx.execute(
-        "INSERT OR IGNORE INTO _skra_blobs(
+        "INSERT INTO _skra_blobs(
             blake3_hash, mime_type, original_name, size_bytes,
             storage_tier, inline_data, thumbnail_blob, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(blake3_hash) DO UPDATE SET created_at = excluded.created_at",
         params![
             hash.as_bytes().as_slice(),
             mime_type,
@@ -119,7 +175,6 @@ pub(crate) fn put_blob(
     )?;
     tx.commit()?;
 
-    // Read back authoritative metadata (preserves original created_at on dedup hit).
     get_blob_meta(conn, hash)?.ok_or(StorageError::BlobNotFound(hash))
 }
 
@@ -163,7 +218,7 @@ pub(crate) fn get_blob_meta(
 
 type BlobPayloadRow = (String, Option<String>, i64, String, Option<Vec<u8>>, i64);
 
-/// Reads a blob's full payload and verifies its BLAKE3 integrity checksum.
+/// Reads a blob's full payload and verifies both its recorded size and BLAKE3 integrity checksum.
 pub(crate) fn get_blob(
     conn: &Connection,
     paths: &BundlePaths,
@@ -216,6 +271,13 @@ pub(crate) fn get_blob(
         }
     };
 
+    let actual_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    if actual_size != size_i64 {
+        return Err(StorageError::CorruptedCatalog(format!(
+            "blob {hash} size mismatch: catalog={size_i64}, actual={actual_size}"
+        )));
+    }
+
     let actual = BlobHash::from_bytes(*blake3::hash(&bytes).as_bytes());
     if actual != hash {
         return Err(StorageError::BlobCorrupted {
@@ -235,14 +297,12 @@ pub(crate) fn get_blob(
     Ok((meta, bytes))
 }
 
-/// Atomic mark-and-sweep garbage collection reclaiming unreferenced blobs older than
-/// `grace_period_ms`.
+/// Atomic, durable, symlink-safe mark-and-sweep garbage collection reclaiming unreferenced
+/// blobs older than `grace_period_ms`.
 ///
 /// The entire reference scan, candidate selection, and catalog deletion runs inside a single
-/// `BEGIN IMMEDIATE` transaction so concurrent writers cannot insert a reference mid-sweep.
-/// Preserves blobs referenced by active/archived/soft-deleted attachment columns, column
-/// default values, `_skra_undo_log`, `_skra_cell_issues`, unsynced `_skra_oplog`, and
-/// `_skra_conflicts`.
+/// `BEGIN IMMEDIATE` transaction committed under `PRAGMA synchronous = FULL` so catalog
+/// deletions are durable on disk before any external file is unlinked.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn gc_blobs(
     conn: &mut Connection,
@@ -251,11 +311,15 @@ pub(crate) fn gc_blobs(
 ) -> Result<GcReport, StorageError> {
     let grace_clamped = grace_period_ms.max(0);
     let cutoff = now_ms().saturating_sub(grace_clamped);
+    let grace_dur = Duration::from_millis(u64::try_from(grace_clamped).unwrap_or(0));
     let mut report = GcReport::default();
 
-    // 1. Atomic mark + catalog sweep inside a single IMMEDIATE transaction.
+    // 1. Atomic mark + durable catalog sweep inside a single IMMEDIATE transaction (synchronous=FULL).
     let (candidates, catalog_hashes) = {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut sync_guard = SyncFullGuard::enter(conn)?;
+        let tx = sync_guard
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let referenced = collect_referenced_blob_hashes(&tx)?;
 
         let mut candidates: Vec<(BlobHash, BlobTier, u64)> = Vec::new();
@@ -295,29 +359,38 @@ pub(crate) fn gc_blobs(
         (candidates, remaining_catalog)
     };
 
-    // 2. Remove external files corresponding to deleted catalog rows.
+    // 2. Remove external files corresponding to durably deleted catalog rows (never follow symlinks).
     for (hash, tier, _) in &candidates {
         if *tier == BlobTier::External {
             let path = external_blob_path(paths, *hash);
-            if path.exists() {
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_file()
+            {
                 fs::remove_file(&path).map_err(|e| StorageError::io(&path, e))?;
                 report.removed_external_files = report.removed_external_files.saturating_add(1);
             }
         }
     }
 
-    // 3. Sweep orphan external files that have no catalog entry (e.g., crash after rename).
+    // 3. Sweep orphan external files older than `grace_dur` without following symlinks.
+    let now = SystemTime::now();
     if paths.blobs.exists() {
         for shard in fs::read_dir(&paths.blobs).map_err(|e| StorageError::io(&paths.blobs, e))? {
             let shard = shard.map_err(|e| StorageError::io(&paths.blobs, e))?;
             let shard_path = shard.path();
-            if !shard_path.is_dir() {
+            let Ok(shard_meta) = fs::symlink_metadata(&shard_path) else {
+                continue;
+            };
+            if !shard_meta.file_type().is_dir() {
                 continue;
             }
             for entry in fs::read_dir(&shard_path).map_err(|e| StorageError::io(&shard_path, e))? {
                 let entry = entry.map_err(|e| StorageError::io(&shard_path, e))?;
                 let file_path = entry.path();
-                if !file_path.is_file() {
+                let Ok(file_meta) = fs::symlink_metadata(&file_path) else {
+                    continue;
+                };
+                if !file_meta.file_type().is_file() {
                     continue;
                 }
                 let keep = file_path
@@ -325,8 +398,14 @@ pub(crate) fn gc_blobs(
                     .and_then(|n| n.to_str())
                     .and_then(|s| s.parse::<BlobHash>().ok())
                     .is_some_and(|h| catalog_hashes.contains(&h));
-                if !keep {
-                    let meta_len = fs::metadata(&file_path).map_or(0, |m| m.len());
+                let is_old_enough = grace_dur.is_zero()
+                    || file_meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .is_some_and(|age| age >= grace_dur);
+                if !keep && is_old_enough {
+                    let meta_len = file_meta.len();
                     fs::remove_file(&file_path).map_err(|e| StorageError::io(&file_path, e))?;
                     report.removed_external_files = report.removed_external_files.saturating_add(1);
                     report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta_len);
@@ -335,19 +414,17 @@ pub(crate) fn gc_blobs(
         }
     }
 
-    // 4. Sweep stale temporary staging files in `tmp/` older than `grace_period_ms`.
+    // 4. Sweep stale temporary staging files in `tmp/` older than `grace_dur` (symlink-safe).
     if paths.tmp.exists() {
-        let now = SystemTime::now();
-        let grace_dur = Duration::from_millis(u64::try_from(grace_clamped).unwrap_or(0));
         for entry in fs::read_dir(&paths.tmp).map_err(|e| StorageError::io(&paths.tmp, e))? {
             let entry = entry.map_err(|e| StorageError::io(&paths.tmp, e))?;
             let file_path = entry.path();
-            if !file_path.is_file() {
-                continue;
-            }
-            let Ok(meta) = fs::metadata(&file_path) else {
+            let Ok(meta) = fs::symlink_metadata(&file_path) else {
                 continue;
             };
+            if !meta.file_type().is_file() {
+                continue;
+            }
             let is_stale = grace_dur.is_zero()
                 || meta
                     .modified()
@@ -418,7 +495,7 @@ fn collect_referenced_blob_hashes(conn: &Connection) -> Result<HashSet<BlobHash>
         scan_text_for_hex_hashes(&raw, &mut referenced);
     }
 
-    // 3. Undo/Redo log entries (`_skra_undo_log`).
+    // 3. Undo/Redo log entries (`_skra_undo_log`, including escaped JSON strings!).
     let mut undo_stmt =
         conn.prepare("SELECT forward_ops_json, inverse_ops_json FROM _skra_undo_log")?;
     let mut undo_rows = undo_stmt.query([])?;
@@ -457,12 +534,14 @@ fn collect_referenced_blob_hashes(conn: &Connection) -> Result<HashSet<BlobHash>
     Ok(referenced)
 }
 
-/// Conservatively extracts any 64-hex-char tokens from JSON strings so Undo, quarantine,
-/// defaults, unsynced OpLog entries, and conflicts never lose a referenced blob during GC.
+/// Conservatively extracts any maximal 64-ASCII-hex-character run regardless of JSON
+/// escaping depth (`"..."`, `\"...\"`, etc.) so Undo, quarantine, defaults, unsynced OpLog
+/// entries, and conflicts never lose a referenced blob during GC.
 fn scan_text_for_hex_hashes(text: &str, out: &mut HashSet<BlobHash>) {
-    for part in text.split('"') {
-        if part.len() == 64
-            && let Ok(h) = part.parse::<BlobHash>()
+    for run in text.as_bytes().split(|b| !b.is_ascii_hexdigit()) {
+        if run.len() == 64
+            && let Ok(s) = core::str::from_utf8(run)
+            && let Ok(h) = s.parse::<BlobHash>()
         {
             out.insert(h);
         }

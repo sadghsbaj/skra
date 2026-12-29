@@ -146,7 +146,7 @@ pub enum CellValue {
     /// Exact fixed-point decimal.
     Decimal(Decimal),
     /// Finite IEEE-754 double.
-    Float(f64),
+    Float(#[serde(with = "finite_f64")] f64),
     /// Boolean value.
     Boolean(bool),
     /// Validated ISO-8601 calendar date.
@@ -183,6 +183,26 @@ impl CellValue {
     #[must_use]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
+    }
+}
+
+mod finite_f64 {
+    use serde::{Deserialize, Deserializer, Serializer, de, ser};
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub(super) fn serialize<S: Serializer>(val: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if !val.is_finite() {
+            return Err(ser::Error::custom("non-finite float is not permitted"));
+        }
+        serializer.serialize_f64(*val)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        let val = f64::deserialize(deserializer)?;
+        if !val.is_finite() {
+            return Err(de::Error::custom("non-finite float is not permitted"));
+        }
+        Ok(val)
     }
 }
 
