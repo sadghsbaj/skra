@@ -1,0 +1,19 @@
+[package]
+name = "skra-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+skra-model = { path = "../crates/skra-model" }
+
+[[bin]]
+name = "fuzz_decimal_and_names"
+path = "fuzz_targets/fuzz_decimal_and_names.rs"
+test = false
+doc = false
+bench = false

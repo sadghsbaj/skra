@@ -5,15 +5,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "skra"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 skra-query.workspace = true
 skra-script.workspace = true
 skra-storage.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

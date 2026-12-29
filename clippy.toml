@@ -1,0 +1,15 @@
+doc-valid-idents = [
+    "BLAKE3",
+    "GitHub",
+    "JavaScript",
+    "macOS",
+    "OneDrive",
+    "OpLog",
+    "QuickJS",
+    "SQLite",
+    "TypeScript",
+    "UniFFI",
+    "UUIDv7",
+    "WebDAV",
+    ".."
+]
