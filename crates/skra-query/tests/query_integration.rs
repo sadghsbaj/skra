@@ -2243,3 +2243,552 @@ fn redteam_parser_recursion_locale_numbers_operators_find_mode_and_fts_nfd() -> 
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn wave2_redteam_regression_suite() -> TestResult {
+    use skra_query::{ParseHint, compile_aggregate_query, compile_page_query};
+
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("wave2_rt");
+    let db = Database::create(&db_dir, &CreateConfig::new("Wave2RT"))?;
+
+    let t_parent = TableId::new_v7();
+    let t_child = TableId::new_v7();
+    let c_title = ColumnId::new_v7();
+    let c_ts = ColumnId::new_v7();
+    let c_float = ColumnId::new_v7();
+    let c_bool = ColumnId::new_v7();
+    let c_amt = ColumnId::new_v7();
+    let c_qty = ColumnId::new_v7();
+    let c_due = ColumnId::new_v7();
+    let c_status = ColumnId::new_v7();
+    let c_tags = ColumnId::new_v7();
+
+    let sel_cfg = TypeConfig {
+        select_options: vec![
+            SelectOption {
+                id: "open".to_owned(),
+                label: "Offen".to_owned(),
+                color_token: None,
+            },
+            SelectOption {
+                id: "closed".to_owned(),
+                label: "Geschlossen".to_owned(),
+                color_token: None,
+            },
+        ],
+        ..TypeConfig::default()
+    };
+
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(t_parent),
+        api_name: ApiName::new("projects")?,
+        display_name: DisplayName::new("Projects")?,
+        description: String::new(),
+        columns: vec![
+            col_spec(
+                c_title,
+                "title",
+                "Titel",
+                FieldType::Text,
+                TypeConfig::default(),
+            )?,
+            col_spec(c_ts, "ts", "TS", FieldType::DateTime, TypeConfig::default())?,
+            col_spec(
+                c_float,
+                "score",
+                "Score",
+                FieldType::Float,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_bool,
+                "active",
+                "Active",
+                FieldType::Boolean,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_amt,
+                "amount",
+                "Betrag",
+                FieldType::Decimal,
+                TypeConfig {
+                    decimal_scale: 3,
+                    ..TypeConfig::default()
+                },
+            )?,
+            col_spec(
+                c_qty,
+                "qty",
+                "Menge",
+                FieldType::Integer,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_due,
+                "due",
+                "Fällig",
+                FieldType::Date,
+                TypeConfig::default(),
+            )?,
+            col_spec(
+                c_status,
+                "status",
+                "Status",
+                FieldType::SingleSelect,
+                sel_cfg.clone(),
+            )?,
+            col_spec(c_tags, "tags", "Tags", FieldType::MultiSelect, sel_cfg)?,
+        ],
+    })))?;
+
+    let c_child_due = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(t_child),
+        api_name: ApiName::new("milestones")?,
+        display_name: DisplayName::new("Milestones")?,
+        description: String::new(),
+        columns: vec![col_spec(
+            c_child_due,
+            "due_on",
+            "DueOn",
+            FieldType::Date,
+            TypeConfig::default(),
+        )?],
+    })))?;
+
+    let rel_id = RelationId::new_v7();
+    let c_fk = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: Some(rel_id),
+        source_table_id: t_child,
+        source_column_id: Some(c_fk),
+        api_name: ApiName::new("project")?,
+        display_name: DisplayName::new("Project")?,
+        target_table_id: t_parent,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Restrict,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+
+    let c_min_due_rollup = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_parent,
+        column: Box::new(col_spec(
+            c_min_due_rollup,
+            "earliest_due",
+            "EarliestDue",
+            FieldType::Rollup,
+            TypeConfig {
+                rollup: Some(RollupConfig {
+                    relation_id: rel_id,
+                    direction: RelationDirection::Reverse,
+                    target_column_id: Some(c_child_due),
+                    agg: RollupAgg::Min,
+                    filter: None,
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    // 1. Insert rows: extreme i64::MAX / i64::MIN DateTime, 14 KB Text sort key, and Czech diacritics!
+    let huge_text_a = format!("A_{}", "x".repeat(14_500));
+    let huge_text_b = format!("B_{}", "y".repeat(14_500));
+    let p1 = RecordId::new_v7();
+    let p2 = RecordId::new_v7();
+    let p3 = RecordId::new_v7();
+    for (rid, title, ts, status) in [
+        (p1, huge_text_a, i64::MAX, "open"),
+        (p2, huge_text_b, i64::MIN, "closed"),
+        (p3, "Antonín Dvořák Šťastný".to_owned(), 0, "open"),
+    ] {
+        let mut v = BTreeMap::new();
+        v.insert(c_title, CellValue::Text(title));
+        v.insert(c_ts, CellValue::DateTime(ts));
+        v.insert(c_status, CellValue::SingleSelect(status.to_owned()));
+        db.execute(Command::InsertRecord {
+            table_id: t_parent,
+            record_id: Some(rid),
+            values: v,
+        })?;
+    }
+
+    let mut m1 = BTreeMap::new();
+    m1.insert(c_fk, CellValue::Relation(p3));
+    m1.insert(c_child_due, CellValue::Date("2026-12-29".parse()?));
+    db.execute(Command::InsertRecord {
+        table_id: t_child,
+        record_id: None,
+        values: m1,
+    })?;
+
+    let engine = QueryEngine::new(&db);
+    let catalog = engine.catalog_snapshot()?;
+    let en = ctx_en()?;
+    let de = ctx_de()?;
+
+    // 1a. skra_week_bucket on i64::MAX / i64::MIN returns NULL (never "1970-W01")!
+    let wb_agg = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: t_parent,
+            filter: None,
+            group_by: vec![GroupByClause {
+                column: ColumnRef::User(c_ts),
+                date_bucket: Some(DateBucket::Week),
+            }],
+            aggregates: vec![AggregateClause {
+                alias: "n".to_owned(),
+                func: AggregateFunc::CountRows,
+            }],
+            sort: vec![],
+            limit: None,
+            include_deleted: false,
+        },
+        &de,
+        &QueryOptions::default(),
+    )?;
+    let null_bucket = wb_agg
+        .groups
+        .iter()
+        .find(|g| g.keys == vec![CellValue::Null])
+        .ok_or("missing NULL bucket for extreme timestamps")?;
+    assert_eq!(null_bucket.values["n"], AggregateValue::Count(2));
+    let epoch_bucket = wb_agg
+        .groups
+        .iter()
+        .find(|g| g.keys == vec![CellValue::Text("1970-W01".to_owned())])
+        .ok_or("missing 1970-W01 bucket for ts=0")?;
+    assert_eq!(epoch_bucket.values["n"], AggregateValue::Count(1));
+
+    // 1b. format_week_bucket on year 0001 Sunday-start does not clamp 0000-12-31!
+    assert_eq!(
+        skra_query::sqlite_ext::format_week_bucket("0001-01-01".parse()?, true),
+        "0001-W01"
+    );
+    assert_eq!(
+        skra_query::sqlite_ext::format_week_bucket("0001-01-07".parse()?, true),
+        "0001-W02"
+    );
+
+    // 2. Paginating across >14 KB text sort keys works forward & backward without cursor_too_large!
+    let sort_title = vec![SortClause {
+        column: ColumnRef::User(c_title),
+        direction: SortDirection::Asc,
+        nulls: NullsOrder::Last,
+        case_insensitive: false,
+    }];
+    let page1 = engine.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            sort: sort_title.clone(),
+            pagination: PaginationSpec {
+                limit: 1,
+                cursor: None,
+                direction: PageDirection::Forward,
+            },
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(page1.rows.len(), 1);
+    assert_eq!(page1.rows[0].record.id, p1);
+    assert!(page1.has_next);
+    assert!(!page1.has_prev);
+
+    let page2 = engine.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            sort: sort_title.clone(),
+            pagination: PaginationSpec {
+                limit: 1,
+                cursor: page1.next_cursor.clone(),
+                direction: PageDirection::Forward,
+            },
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(page2.rows.len(), 1);
+    assert_eq!(page2.rows[0].record.id, p3); // "Antonín..." sorts between "A_..." and "B_..."
+    assert!(page2.has_prev);
+    assert!(page2.has_next);
+
+    let page3 = engine.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            sort: sort_title.clone(),
+            pagination: PaginationSpec {
+                limit: 1,
+                cursor: page2.next_cursor.clone(),
+                direction: PageDirection::Forward,
+            },
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(page3.rows.len(), 1);
+    assert_eq!(page3.rows[0].record.id, p2);
+    assert!(page3.has_prev);
+    assert!(!page3.has_next);
+
+    let back_to_2 = engine.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            sort: sort_title,
+            pagination: PaginationSpec {
+                limit: 1,
+                cursor: page3.prev_cursor.clone(),
+                direction: PageDirection::Backward,
+            },
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(back_to_2.rows[0].record.id, p3);
+    assert!(back_to_2.has_prev);
+    assert!(back_to_2.has_next);
+
+    // 3. AggregateSpec::sort > MAX_SORT_CLAUSES and MultiSelectExact > MAX_IN_LIST_LEN rejected!
+    let too_many_sorts = vec![
+        AggregateSortClause {
+            target: AggregateSortTarget::Aggregate("n".to_owned()),
+            direction: SortDirection::Asc,
+            nulls: NullsOrder::Last,
+        };
+        skra_query::MAX_SORT_CLAUSES + 1
+    ];
+    let agg_err = compile_aggregate_query(
+        &catalog,
+        &AggregateSpec {
+            table_id: t_parent,
+            filter: None,
+            group_by: vec![],
+            aggregates: vec![AggregateClause {
+                alias: "n".to_owned(),
+                func: AggregateFunc::CountRows,
+            }],
+            sort: too_many_sorts,
+            limit: None,
+            include_deleted: false,
+        },
+        &en,
+    );
+    assert!(matches!(
+        agg_err,
+        Err(QueryError::LimitExceeded {
+            limit: "sort_clauses",
+            ..
+        })
+    ));
+
+    let exact_err = compile_page_query(
+        &catalog,
+        &QuerySpec {
+            table_id: t_parent,
+            filter: Some(FilterExpr::Predicate(Predicate::MultiSelectExact {
+                column: c_tags,
+                option_ids: vec!["open".to_owned(); skra_query::MAX_IN_LIST_LEN + 1],
+            })),
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+    );
+    assert!(matches!(
+        exact_err,
+        Err(QueryError::LimitExceeded {
+            limit: "in_list_len",
+            ..
+        })
+    ));
+
+    // 4. Column-scoped FullTextMatch rejects Float/Boolean and folds Latin Extended-A (`Dvořák` == `dvorak`)!
+    for bad_col in [c_float, c_bool] {
+        let res = compile_page_query(
+            &catalog,
+            &QuerySpec {
+                table_id: t_parent,
+                filter: Some(FilterExpr::Predicate(Predicate::FullTextMatch {
+                    query: "123".to_owned(),
+                    columns: Some(vec![bad_col]),
+                })),
+                ..QuerySpec::new(t_parent)
+            },
+            &en,
+        );
+        assert!(matches!(res, Err(QueryError::IncompatiblePredicate { .. })));
+    }
+    let czech_page = engine.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            filter: Some(FilterExpr::Predicate(Predicate::FullTextMatch {
+                query: "dvorak stastny".to_owned(),
+                columns: Some(vec![c_title]),
+            })),
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(czech_page.rows.len(), 1);
+    assert_eq!(czech_page.rows[0].record.id, p3);
+
+    // 5. RelativeDate on Date Min Rollup works!
+    let rollup_date_page = engine.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            filter: Some(FilterExpr::Predicate(Predicate::RelativeDate {
+                column: ColumnRef::User(c_min_due_rollup),
+                range: RelativeDateSpec::Today,
+            })),
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(rollup_date_page.rows.len(), 1);
+    assert_eq!(rollup_date_page.rows[0].record.id, p3);
+
+    // 6. Parser Wave-2 fixes:
+    // 6a. `0.500` in DE is Decimal(0.500) (NOT 500!), and `0.125` on Integer is rejected!
+    let p_de_half = parse_quick_filter(&catalog, t_parent, "betrag:0.500", &de);
+    assert_eq!(p_de_half.hints, Vec::new());
+    assert_eq!(
+        p_de_half.filter,
+        Some(FilterExpr::Predicate(Predicate::Compare {
+            column: ColumnRef::User(c_amt),
+            op: CmpOp::Eq,
+            value: FilterValue::Decimal("0.500".parse()?),
+        }))
+    );
+    let p_de_zero_int = parse_quick_filter(&catalog, t_parent, "menge:0.125", &de);
+    assert!(p_de_zero_int.filter.is_none());
+    assert_ne!(p_de_zero_int.hints.len(), 0);
+
+    // 6b. Malformed trailing decimal separator (`1.`, `1,`, `1.200,`) and reversed numeric range (`50..10`) rejected!
+    for bad_num in ["betrag:1.", "betrag:1,", "betrag:1.200,", "menge:50..10"] {
+        let p = parse_quick_filter(&catalog, t_parent, bad_num, &de);
+        assert!(p.filter.is_none(), "expected rejection for {bad_num}");
+        assert!(!p.hints.is_empty(), "expected hint for {bad_num}");
+    }
+
+    // 6c. 17x NOT status:offen MUST NOT flip to positive status:offen!
+    let deep_not = format!("{} status:offen", "NOT ".repeat(17));
+    let p_not = parse_quick_filter(&catalog, t_parent, &deep_not, &de);
+    assert!(p_not.filter.is_none(), "17x NOT leaked: {:?}", p_not.filter);
+    assert!(
+        p_not
+            .hints
+            .iter()
+            .any(|h| matches!(h, ParseHint::NestingTooDeep { .. }))
+    );
+
+    // 6d. Nested alternating OR/AND parens exceeding compiler MAX_FILTER_DEPTH never produce 0-hint over-deep AST!
+    let mut nested = "status:offen".to_owned();
+    for _ in 0..9 {
+        nested = format!("(status:offen OR (status:geschlossen AND {nested}))");
+    }
+    let p_nested = parse_quick_filter(&catalog, t_parent, &nested, &en);
+    if p_nested.hints.is_empty()
+        && let Some(ref f) = p_nested.filter
+    {
+        compile_page_query(
+            &catalog,
+            &QuerySpec {
+                table_id: t_parent,
+                filter: Some(f.clone()),
+                ..QuerySpec::new(t_parent)
+            },
+            &en,
+        )?;
+    } else {
+        assert!(
+            p_nested
+                .hints
+                .iter()
+                .any(|h| matches!(h, ParseHint::NestingTooDeep { .. }))
+        );
+    }
+
+    // 6e. `due: next monday` does not swallow `next monday` into empty `due:`!
+    let p_space_date = parse_quick_filter(&catalog, t_parent, "due: next monday", &en);
+    assert_ne!(p_space_date.hints.len(), 0);
+
+    // 6f. FindForm `!= Offen` (with space after operator) resolves cleanly!
+    let mut ff_crit = BTreeMap::new();
+    ff_crit.insert(c_status, "!= Offen".to_owned());
+    let ff_page = engine.execute_find_form(
+        &FindFormRequest {
+            table_id: t_parent,
+            rows: vec![FindFormRow {
+                omit: false,
+                criteria: ff_crit,
+            }],
+        },
+        vec![],
+        PaginationSpec::default(),
+        &de,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(ff_page.rows.len(), 1);
+    assert_eq!(ff_page.rows[0].record.id, p2);
+
+    // 6g. Unclosed `(`, dangling `NOT`, leading `OR` emit `UnexpectedToken`!
+    for bad_syntax in [
+        "(status:offen",
+        "NOT",
+        "OR status:offen",
+        "status:offen AND",
+    ] {
+        let p = parse_quick_filter(&catalog, t_parent, bad_syntax, &en);
+        assert!(
+            p.hints
+                .iter()
+                .any(|h| matches!(h, ParseHint::UnexpectedToken { .. })),
+            "expected UnexpectedToken for `{bad_syntax}`, got {:?}",
+            p.hints
+        );
+    }
+
+    // 7. Read-only QueryEngine on v1 bundle returns typed `IncompatiblePredicate` for FTS!
+    drop(db);
+    {
+        let raw_conn = Connection::open(db_dir.join("data.sqlite"))?;
+        raw_conn.execute_batch(
+            "DROP TABLE _skra_fts;
+             DROP TABLE _skra_fts_map;
+             PRAGMA user_version = 1;",
+        )?;
+    }
+    let ro_v1 = QueryEngine::open_readonly(&db_dir)?;
+    let v1_search = ro_v1.search_global("Dvorak", 10, &QueryOptions::default());
+    assert!(matches!(
+        v1_search,
+        Err(QueryError::IncompatiblePredicate { .. })
+    ));
+    let v1_page_fts = ro_v1.query_page(
+        &QuerySpec {
+            table_id: t_parent,
+            filter: Some(FilterExpr::Predicate(Predicate::FullTextMatch {
+                query: "Dvorak".to_owned(),
+                columns: None,
+            })),
+            ..QuerySpec::new(t_parent)
+        },
+        &en,
+        &QueryOptions::default(),
+    );
+    assert!(matches!(
+        v1_page_fts,
+        Err(QueryError::IncompatiblePredicate { .. })
+    ));
+
+    Ok(())
+}

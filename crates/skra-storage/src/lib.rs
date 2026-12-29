@@ -41,17 +41,16 @@ pub mod codec {
     }
 
     /// Validates a Skra bundle's SQLite header strictly read-only and returns an open
-    /// read-only SQLite connection without mutating any files in the bundle directory.
+    /// read-only SQLite connection plus its `user_version` without mutating any files.
     ///
     /// # Errors
     /// Returns [`StorageError`] if the bundle is missing, not a Skra database, newer than
     /// this engine supports, or cannot be opened read-only.
     pub fn open_readonly_validated(
         root: impl AsRef<std::path::Path>,
-    ) -> Result<Connection, StorageError> {
+    ) -> Result<(Connection, u32), StorageError> {
         let paths = crate::bundle::BundlePaths::new(root.as_ref());
-        let (conn, _ver) = crate::bundle::validate_header_readonly(&paths.sqlite)?;
-        Ok(conn)
+        crate::bundle::validate_header_readonly(&paths.sqlite)
     }
 }
 
@@ -341,6 +340,20 @@ impl Database {
     pub fn create_backup(&self, dest_path: impl AsRef<Path>) -> Result<(), StorageError> {
         let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         bundle::create_online_backup(&conn, &self.paths.sqlite, dest_path.as_ref())
+    }
+
+    /// Creates a consistent SQLite backup strictly read-only from `bundle_dir` without mutating
+    /// the source bundle or triggering in-place engine migrations.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on missing/invalid bundle, I/O, or SQLite backup failure.
+    pub fn backup_readonly(
+        bundle_dir: impl AsRef<Path>,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<(), StorageError> {
+        let paths = BundlePaths::new(bundle_dir.as_ref());
+        let (conn, _ver) = bundle::validate_header_readonly(&paths.sqlite)?;
+        bundle::create_online_backup(&conn, &paths.sqlite, dest_path.as_ref())
     }
 
     /// Runs full verification (`integrity_check`, `foreign_key_check`, catalog parity, blob checksums).

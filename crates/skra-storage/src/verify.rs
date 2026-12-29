@@ -570,7 +570,7 @@ fn verify_fts_parity(
         let bad_tok_rows: i64 = conn.query_row(
             "SELECT COUNT(*) FROM _skra_fts_map AS m
              LEFT JOIN _skra_fts AS f ON f.rowid = m.fts_rowid
-             WHERE m.table_id = ?1 AND (f.rowid IS NULL OR f.table_tok != ?2)",
+             WHERE m.table_id = ?1 AND (f.rowid IS NULL OR f.table_tok IS NOT ?2)",
             rusqlite::params![tbl.id.as_bytes().as_slice(), expected_tok],
             |r| r.get(0),
         )?;

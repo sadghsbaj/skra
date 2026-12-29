@@ -9,7 +9,7 @@ const CURSOR_FORMAT_VERSION: u8 = 1;
 const CURSOR_TAG_DOMAIN: &[u8] = b"skra-cursor-v1:";
 const TAG_LEN: usize = 8;
 /// Maximum encoded `Base64URL` cursor byte length accepted by [`decode_cursor`].
-const MAX_CURSOR_BYTES: usize = 16_384;
+const MAX_CURSOR_BYTES: usize = 1_048_576;
 
 /// Decoded payload carried inside an [`OpaqueCursor`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

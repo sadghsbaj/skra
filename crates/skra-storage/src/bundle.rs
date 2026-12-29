@@ -365,12 +365,14 @@ pub(crate) fn open_readonly_connection(sqlite_path: &Path) -> Result<Connection,
 }
 
 fn percent_encode_sqlite_uri_path(raw: &str) -> String {
+    use core::fmt::Write as _;
+
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         match b {
-            b'?' => out.push_str("%3F"),
-            b'#' => out.push_str("%23"),
-            b'%' => out.push_str("%25"),
+            b'?' | b'#' | b'%' | 0x00..=0x1F | 0x7F..=0xFF => {
+                let _ = write!(out, "%{b:02X}");
+            }
             _ => out.push(char::from(b)),
         }
     }

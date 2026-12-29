@@ -42,6 +42,7 @@ specs/            Braindumps, ADRs, architecture docs, roadmap, plans
 
 - Write clean, idiomatic code in every language we use (Rust, Kotlin, TypeScript).
 - Production Rust code must stay `#![forbid(unsafe_code)]` (unless explicitly justified in an isolated FFI/binding boundary), panic-free (`unwrap`, `expect`, and `panic!` denied via Clippy), and warning-free under `-D warnings`.
+- Keep production source files focused: target 400–900 lines per file and enforce a 1,200-line cap on `crates/*/src/**/*.rs` via `cargo tier1` (`xtask file-sizes`). Split larger modules into cohesive submodules rather than monolithic files or overly fragmented micro-files.
 - Data integrity is non-negotiable: preserve superseded conflict data, use atomic migrations, never silently drop user data.
 - Keep dependencies minimal and vetted (`deny.toml`). Pin GitHub Actions to full commit SHAs.
 

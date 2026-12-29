@@ -2341,3 +2341,214 @@ fn select_readd_recovers_quarantine_and_undo_preserves_history_and_no_orphan_bac
     assert!(db.verify()?.ok);
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wave2_redteam_rollup_filter_preview_utf8_and_fts_parity() -> TestResult {
+    use skra_model::{
+        CmpOp, ColumnRef, FilterExpr, FilterValue, Predicate, RelationDirection, RollupAgg,
+        RollupConfig,
+    };
+
+    let tmp = TempDir::new()?;
+    // 1. Non-ASCII UTF-8 bundle path works for create, verify_readonly, open_readonly_validated, and backup_readonly!
+    let db_dir = tmp.path().join("Büro_Ångström_2026");
+    let db = Database::create(&db_dir, &CreateConfig::new("Utf8Path"))?;
+
+    let c_p_name = ColumnId::new_v7();
+    let t_parent = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("orders")?,
+            display_name: disp("Orders")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_p_name),
+                api_name: api("name")?,
+                display_name: disp("Name")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("t_parent")?;
+
+    let c_amt = ColumnId::new_v7();
+    let c_active = ColumnId::new_v7();
+    let t_child = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("items")?,
+            display_name: disp("Items")?,
+            description: String::new(),
+            columns: vec![
+                ColumnSpec {
+                    column_id: Some(c_amt),
+                    api_name: api("amt")?,
+                    display_name: disp("Amt")?,
+                    field_type: FieldType::Integer,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_active),
+                    api_name: api("active")?,
+                    display_name: disp("Active")?,
+                    field_type: FieldType::Boolean,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+            ],
+        })))?
+        .table_id
+        .ok_or("t_child")?;
+
+    let rel_id = RelationId::new_v7();
+    let c_fk = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: Some(rel_id),
+        source_column_id: Some(c_fk),
+        source_table_id: t_child,
+        target_table_id: t_parent,
+        api_name: api("order")?,
+        display_name: disp("Order")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Restrict,
+        reverse_api_name: None,
+        reverse_display_name: None,
+    })))?;
+
+    // 2. RollupConfig::filter referencing a nonexistent column is rejected!
+    let bad_filter_rollup = db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_parent,
+        column: Box::new(ColumnSpec {
+            column_id: None,
+            api_name: api("bad_rollup")?,
+            display_name: disp("BadRollup")?,
+            field_type: FieldType::Rollup,
+            type_config: TypeConfig {
+                rollup: Some(RollupConfig {
+                    relation_id: rel_id,
+                    direction: RelationDirection::Reverse,
+                    target_column_id: Some(c_amt),
+                    agg: RollupAgg::Sum,
+                    filter: Some(Box::new(FilterExpr::Predicate(Predicate::Compare {
+                        column: ColumnRef::User(ColumnId::new_v7()),
+                        op: CmpOp::Gt,
+                        value: FilterValue::Integer(0),
+                    }))),
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })));
+    assert!(bad_filter_rollup.is_err());
+
+    // Valid filtered rollup depending on `c_active` ONLY via `RollupConfig::filter`!
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_parent,
+        column: Box::new(ColumnSpec {
+            column_id: None,
+            api_name: api("active_sum")?,
+            display_name: disp("ActiveSum")?,
+            field_type: FieldType::Rollup,
+            type_config: TypeConfig {
+                rollup: Some(RollupConfig {
+                    relation_id: rel_id,
+                    direction: RelationDirection::Reverse,
+                    target_column_id: Some(c_amt),
+                    agg: RollupAgg::Sum,
+                    filter: Some(Box::new(FilterExpr::Predicate(Predicate::BoolIs {
+                        column: c_active,
+                        value: true,
+                    }))),
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    // Both `preview_schema_op` AND `apply_schema_op` MUST reject archiving or changing type of `c_active`!
+    let archive_active = SchemaOp::ArchiveColumn {
+        table_id: t_child,
+        column_id: c_active,
+    };
+    assert!(matches!(
+        db.preview_schema_op(&archive_active),
+        Err(StorageError::InvalidState {
+            code: "column_referenced_by_rollup"
+        })
+    ));
+    assert!(matches!(
+        db.execute(Command::Schema(Box::new(archive_active))),
+        Err(StorageError::InvalidState {
+            code: "column_referenced_by_rollup"
+        })
+    ));
+    let retype_active = SchemaOp::ChangeColumnType {
+        table_id: t_child,
+        column_id: c_active,
+        new_type: FieldType::Text,
+        new_config: TypeConfig::default(),
+    };
+    assert!(matches!(
+        db.preview_schema_op(&retype_active),
+        Err(StorageError::InvalidState {
+            code: "column_referenced_by_rollup"
+        })
+    ));
+    assert!(matches!(
+        db.execute(Command::Schema(Box::new(retype_active))),
+        Err(StorageError::InvalidState {
+            code: "column_referenced_by_rollup"
+        })
+    ));
+
+    // Insert a row so FTS has content, then test UTF-8 read-only open/verify/backup!
+    let mut pv = BTreeMap::new();
+    pv.insert(c_p_name, CellValue::Text("Auftrag 42".to_owned()));
+    db.execute(Command::InsertRecord {
+        table_id: t_parent,
+        record_id: None,
+        values: pv,
+    })?;
+    drop(db);
+
+    let (ro_conn, ver) = skra_storage::codec::open_readonly_validated(&db_dir)?;
+    assert_eq!(ver, skra_storage::CATALOG_SCHEMA_VERSION.0);
+    drop(ro_conn);
+
+    let ro_rep = Database::verify_readonly(&db_dir)?;
+    assert!(ro_rep.ok, "verify_readonly issues: {:?}", ro_rep.issues);
+
+    let bkp_path = tmp.path().join("Büro_backup.sqlite");
+    Database::backup_readonly(&db_dir, &bkp_path)?;
+    assert!(bkp_path.exists());
+
+    // 3. Corrupt `_skra_fts.table_tok = NULL` -> `verify_readonly` MUST detect it via `IS NOT`!
+    {
+        let raw = Connection::open(db_dir.join("data.sqlite"))?;
+        raw.execute("UPDATE _skra_fts SET table_tok = NULL", [])?;
+    }
+    let bad_fts_rep = Database::verify_readonly(&db_dir)?;
+    assert!(!bad_fts_rep.ok);
+    assert!(
+        bad_fts_rep
+            .issues
+            .iter()
+            .any(|i| i.category == "catalog_parity"
+                && i.detail.contains("mismatched_fts_rowid_or_tok=1")),
+        "expected mismatched_fts_rowid_or_tok=1, got {:?}",
+        bad_fts_rep.issues
+    );
+
+    Ok(())
+}

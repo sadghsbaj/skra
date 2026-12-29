@@ -1,25 +1,37 @@
 //! Tiered verification & repository automation runner for Skra.
 //!
 //! Usage:
-//!   `cargo tier1` — Fast local gate (fmt, clippy, unit tests)
+//!   `cargo tier1` — Fast local gate (file-size cap, fmt, clippy, unit tests)
 //!   `cargo tier2` — PR/pre-push gate (tier1 + doc-tests + optional cargo-deny / cargo-audit)
 //!   `cargo tier3` — Deep gate (mutation tests via cargo-mutants, fuzzing checks)
+//!   `cargo xtask file-sizes` — Check production source file line limits
 
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+/// Soft target upper bound for production Rust source files (advisory notice).
+const SOFT_MAX_SRC_LINES: usize = 900;
+/// Enforced maximum line count for production Rust source files under `crates/*/src/**`.
+const HARD_MAX_SRC_LINES: usize = 1_200;
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let task = args.next();
 
     let result = match task.as_deref() {
-        Some("tier1") => run_tier1(),
-        Some("tier2") => run_tier2(),
-        Some("tier3") => run_tier3(),
-        _ => {
+        None | Some("help" | "-h" | "--help") => {
             print_help();
             Ok(())
         }
+        Some("tier1") => run_tier1(),
+        Some("tier2") => run_tier2(),
+        Some("tier3") => run_tier3(),
+        Some("file-sizes") => check_file_sizes(),
+        Some(other) => Err(format!(
+            "unknown xtask command `{other}` (run `cargo xtask --help`)"
+        )),
     };
 
     match result {
@@ -35,12 +47,16 @@ fn print_help() {
     println!("Skra xtask — tiered quality & automation runner");
     println!();
     println!("Commands:");
-    println!("  cargo tier1   Fast local checks: rustfmt, clippy (-D warnings), tests");
-    println!("  cargo tier2   Pre-push checks: tier1 + doc-tests + cargo-deny/cargo-audit");
-    println!("  cargo tier3   Deep checks: mutation testing (cargo-mutants) & fuzzing");
+    println!("  cargo tier1             Fast local checks: file-sizes, rustfmt, clippy, tests");
+    println!("  cargo tier2             Pre-push checks: tier1 + doc-tests + deny/audit");
+    println!("  cargo tier3             Deep checks: mutation testing (cargo-mutants) & fuzzing");
+    println!("  cargo xtask file-sizes  Enforce production source file line cap (1,200 lines)");
 }
 
 fn run_tier1() -> Result<(), String> {
+    println!("==> [Tier 1] Checking production file sizes (max {HARD_MAX_SRC_LINES} lines)");
+    check_file_sizes()?;
+
     println!("==> [Tier 1] Checking formatting (rustfmt)");
     run_cargo(&["fmt", "--all", "--", "--check"])?;
 
@@ -56,10 +72,10 @@ fn run_tier1() -> Result<(), String> {
 
     println!("==> [Tier 1] Running workspace tests");
     if has_cargo_subcommand("nextest") {
-        run_cargo(&["nextest", "run"])?;
+        run_cargo(&["nextest", "run", "--workspace"])?;
     } else {
         println!("    (cargo-nextest not installed; falling back to `cargo test`)");
-        run_cargo(&["test", "--lib", "--bins", "--tests"])?;
+        run_cargo(&["test", "--workspace", "--lib", "--bins", "--tests"])?;
     }
 
     println!("==> [Tier 1] All checks passed.");
@@ -70,7 +86,7 @@ fn run_tier2() -> Result<(), String> {
     run_tier1()?;
 
     println!("==> [Tier 2] Running doc-tests");
-    run_cargo(&["test", "--doc"])?;
+    run_cargo(&["test", "--workspace", "--doc"])?;
 
     if has_cargo_subcommand("deny") {
         println!("==> [Tier 2] Running cargo-deny (licenses, advisories, bans)");
@@ -106,12 +122,78 @@ fn run_tier3() -> Result<(), String> {
     Ok(())
 }
 
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map_or(manifest_dir.clone(), Path::to_path_buf)
+}
+
+fn check_file_sizes() -> Result<(), String> {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    let crates_dir = root.join("crates");
+    if let Ok(entries) = fs::read_dir(&crates_dir) {
+        for entry in entries.flatten() {
+            let src_dir = entry.path().join("src");
+            if src_dir.is_dir() {
+                collect_rs_files(&src_dir, &mut rs_files)?;
+            }
+        }
+    }
+    collect_rs_files(&root.join("xtask").join("src"), &mut rs_files)?;
+    rs_files.sort();
+
+    let mut violations = Vec::new();
+    for path in rs_files {
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let line_count = content.lines().count();
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        if line_count > HARD_MAX_SRC_LINES {
+            violations.push(format!(
+                "  {} ({line_count} lines > {HARD_MAX_SRC_LINES} max)",
+                rel.display()
+            ));
+        } else if line_count > SOFT_MAX_SRC_LINES {
+            println!(
+                "    note: {} has {line_count} lines (approaching {HARD_MAX_SRC_LINES}-line cap)",
+                rel.display()
+            );
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "production source file line limit exceeded:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn cargo_bin() -> String {
     env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
 }
 
 fn run_cargo(args: &[&str]) -> Result<(), String> {
     let status = Command::new(cargo_bin())
+        .current_dir(workspace_root())
         .args(args)
         .status()
         .map_err(|e| format!("failed to spawn cargo {args:?}: {e}"))?;

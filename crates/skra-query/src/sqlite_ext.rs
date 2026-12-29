@@ -9,7 +9,7 @@ use std::panic::RefUnwindSafe;
 
 use rusqlite::Connection;
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
-use skra_model::{Decimal, IsoDate, Weekday};
+use skra_model::{Decimal, IsoDate};
 
 use crate::error::QueryError;
 
@@ -179,8 +179,10 @@ pub fn register_query_extensions(conn: &Connection) -> Result<(), QueryError> {
             let Some(ms) = ctx.get::<Option<i64>>(0)? else {
                 return Ok(None::<String>);
             };
-            let shifted_ms = ms.saturating_add(offset_min.saturating_mul(60_000));
-            let days = i32::try_from(shifted_ms.div_euclid(86_400_000)).unwrap_or(0);
+            let shifted_ms = i128::from(ms) + i128::from(offset_min) * 60_000;
+            let Ok(days) = i32::try_from(shifted_ms.div_euclid(86_400_000)) else {
+                return Ok(None::<String>);
+            };
             let Ok(d) = IsoDate::from_days_since_epoch(days) else {
                 return Ok(None::<String>);
             };
@@ -213,17 +215,26 @@ pub fn fold_diacritics_lower(input: &str) -> String {
             continue;
         }
         let folded = match ch {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
-            'ç' | 'ć' | 'č' => 'c',
-            'è' | 'é' | 'ê' | 'ë' | 'ē' => 'e',
-            'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
-            'ñ' | 'ń' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
-            'ý' | 'ÿ' => 'y',
-            'ž' | 'ź' | 'ż' => 'z',
-            'š' | 'ś' => 's',
-            'ł' => 'l',
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' => 'a',
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+            'ď' | 'đ' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+            'ĥ' | 'ħ' => 'h',
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' => 'i',
+            'ĵ' => 'j',
+            'ķ' => 'k',
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' => 'o',
+            'ŕ' | 'ŗ' | 'ř' => 'r',
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => 's',
+            'ţ' | 'ť' | 'ŧ' | 'ț' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ'
+            | 'ǜ' => 'u',
+            'ŵ' => 'w',
+            'ý' | 'ÿ' | 'ŷ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
             other => other,
         };
         out.push(folded);
@@ -234,25 +245,23 @@ pub fn fold_diacritics_lower(input: &str) -> String {
 /// Formats `date` as an ISO-8601 week (`YYYY-Www`, Monday start) or Sunday-anchored week bucket.
 #[must_use]
 pub fn format_week_bucket(date: IsoDate, week_start_sun: bool) -> String {
-    if !week_start_sun {
-        // ISO-8601 week: week belongs to the year containing its Thursday.
-        let mon = date.start_of_week(Weekday::Mon).unwrap_or(date);
-        let thu = mon.add_days(3).unwrap_or(mon);
-        let iso_year = thu.year();
-        let jan4 = IsoDate::new(iso_year, 1, 4).unwrap_or(thu);
-        let week1_mon = jan4.start_of_week(Weekday::Mon).unwrap_or(jan4);
-        let week_num = ((mon.to_days_since_epoch() - week1_mon.to_days_since_epoch()) / 7) + 1;
-        return format!("{iso_year:04}-W{week_num:02}");
-    }
-    // Sunday-start week: belongs to the year containing its Wednesday (mid-week anchor),
-    // preventing split `W00` weeks across year boundaries.
-    let sun = date.start_of_week(Weekday::Sun).unwrap_or(date);
-    let wed = sun.add_days(3).unwrap_or(sun);
-    let yr = wed.year();
-    let jan4 = IsoDate::new(yr, 1, 4).unwrap_or(wed);
-    let week1_sun = jan4.start_of_week(Weekday::Sun).unwrap_or(jan4);
-    let week_num = ((sun.to_days_since_epoch() - week1_sun.to_days_since_epoch()) / 7) + 1;
-    format!("{yr:04}-W{week_num:02}")
+    // 1970-01-01 was a Thursday:
+    // - Monday-based weekday offset (Mon=0..Sun=6): `(days + 3).rem_euclid(7)`
+    // - Sunday-based weekday offset (Sun=0..Sat=6): `(days + 4).rem_euclid(7)`
+    let epoch_bias = if week_start_sun { 4 } else { 3 };
+    let days = date.to_days_since_epoch();
+    let dow = (days + epoch_bias).rem_euclid(7);
+    let week_start_days = days - dow;
+    // Mid-week anchor (Thursday for Monday-start ISO weeks, Wednesday for Sunday-start weeks)
+    // determines which calendar year owns the week without clamping at year `0001` boundaries.
+    let mid_days = week_start_days + 3;
+    let anchor_year =
+        IsoDate::from_days_since_epoch(mid_days).map_or_else(|_| date.year(), IsoDate::year);
+    let jan4_days = IsoDate::new(anchor_year, 1, 4).map_or(mid_days, IsoDate::to_days_since_epoch);
+    let jan4_dow = (jan4_days + epoch_bias).rem_euclid(7);
+    let first_week_start = jan4_days - jan4_dow;
+    let week_num = ((week_start_days - first_week_start) / 7) + 1;
+    format!("{anchor_year:04}-W{week_num:02}")
 }
 
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {

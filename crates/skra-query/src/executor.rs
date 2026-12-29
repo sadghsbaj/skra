@@ -13,19 +13,19 @@ use rusqlite::{Connection, ErrorCode, params};
 use serde::{Deserialize, Serialize};
 use skra_model::{
     AggregateFunc, AggregateSpec, AggregateValue, BlobHash, CatalogSnapshot, CellIssue, CellValue,
-    ColumnId, ColumnRef, CountMode, Decimal, FieldType, FindFormRequest, IssueId, IssueKind,
-    IssueSeverity, MAX_PAGE_SIZE, OpaqueCursor, PageDirection, PaginationSpec, QueryContext,
-    QuerySpec, Record, RecordId, RollupAgg, SchemaVersion, SortClause, SystemColumn, TableId,
-    TypeConfig,
+    ColumnId, ColumnRef, CountMode, Decimal, FieldType, FilterExpr, FindFormRequest, IssueId,
+    IssueKind, IssueSeverity, MAX_PAGE_SIZE, OpaqueCursor, PageDirection, PaginationSpec,
+    Predicate, QueryContext, QuerySpec, Record, RecordId, RollupAgg, SchemaVersion, SortClause,
+    SystemColumn, TableId, TypeConfig,
 };
 use skra_storage::codec::{
     decode_sql_value, load_catalog, open_readonly_validated, read_schema_version,
 };
-use skra_storage::{Database, StorageError};
+use skra_storage::{CATALOG_SCHEMA_VERSION, Database, StorageError};
 
 use crate::compiler::{
     CompiledAggregateMeta, CompiledGroupKey, CompiledRollupMeta, SortKeyKind,
-    compile_aggregate_query, compile_page_query,
+    compile_aggregate_query, compile_boundary_probe, compile_page_query,
 };
 use crate::cursor::encode_cursor;
 use crate::error::QueryError;
@@ -161,6 +161,7 @@ enum ReaderSource<'a> {
 /// by `_skra_meta.schema_version`.
 pub struct QueryEngine<'a> {
     source: ReaderSource<'a>,
+    format_version: u32,
     readers: Mutex<Vec<Connection>>,
     cached_catalog: Mutex<Option<(SchemaVersion, Arc<CatalogSnapshot>)>>,
 }
@@ -232,6 +233,7 @@ impl<'a> QueryEngine<'a> {
     pub const fn new(db: &'a Database) -> Self {
         Self {
             source: ReaderSource::Database(db),
+            format_version: CATALOG_SCHEMA_VERSION.0,
             readers: Mutex::new(Vec::new()),
             cached_catalog: Mutex::new(None),
         }
@@ -244,10 +246,11 @@ impl<'a> QueryEngine<'a> {
     /// Returns [`QueryError`] if the bundle is missing, invalid, or cannot be opened read-only.
     pub fn open_readonly(root: impl AsRef<Path>) -> Result<QueryEngine<'static>, QueryError> {
         let root_buf = root.as_ref().to_path_buf();
-        let conn = open_readonly_validated(&root_buf)?;
+        let (conn, format_version) = open_readonly_validated(&root_buf)?;
         register_query_extensions(&conn)?;
         Ok(QueryEngine {
             source: ReaderSource::ReadOnlyDir(root_buf),
+            format_version,
             readers: Mutex::new(vec![conn]),
             cached_catalog: Mutex::new(None),
         })
@@ -282,7 +285,7 @@ impl<'a> QueryEngine<'a> {
         } else {
             let c = match &self.source {
                 ReaderSource::Database(db) => db.open_reader()?,
-                ReaderSource::ReadOnlyDir(dir) => open_readonly_validated(dir)?,
+                ReaderSource::ReadOnlyDir(dir) => open_readonly_validated(dir)?.0,
             };
             register_query_extensions(&c)?;
             c
@@ -331,6 +334,11 @@ impl<'a> QueryEngine<'a> {
         ctx: &QueryContext,
         opts: &QueryOptions,
     ) -> Result<QueryPage, QueryError> {
+        if self.format_version < 2 && spec.filter.as_ref().is_some_and(filter_uses_fts) {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: "full-text search requires bundle format version 2 or newer".to_owned(),
+            });
+        }
         self.with_query_reader(opts, |conn| {
             let catalog = self.load_cached_catalog(conn)?;
             let compiled = compile_page_query(&catalog, spec, ctx)?;
@@ -342,7 +350,7 @@ impl<'a> QueryEngine<'a> {
             let rollup_count = compiled.rollup_cols.len();
             let sort_count = compiled.sort_select_types.len();
 
-            let mut fetched: Vec<QueryRow> =
+            let mut fetched: Vec<(QueryRow, Vec<CellValue>)> =
                 Vec::with_capacity(usize::from(compiled.effective_limit) + 1);
 
             while let Some(r) = sql_rows.next()? {
@@ -376,23 +384,26 @@ impl<'a> QueryEngine<'a> {
                     spec.table_id,
                     catalog.schema_version,
                     &compiled.user_sort,
-                    sort_values,
+                    sort_values.clone(),
                     record_id,
                 )?;
 
-                fetched.push(QueryRow {
-                    record: Record {
-                        id: record_id,
-                        table_id: spec.table_id,
-                        created_at,
-                        updated_at,
-                        deleted_at,
-                        values,
+                fetched.push((
+                    QueryRow {
+                        record: Record {
+                            id: record_id,
+                            table_id: spec.table_id,
+                            created_at,
+                            updated_at,
+                            deleted_at,
+                            values,
+                        },
+                        rollups,
+                        issues: Vec::new(),
+                        cursor,
                     },
-                    rollups,
-                    issues: Vec::new(),
-                    cursor,
-                });
+                    sort_values,
+                ));
             }
             drop(sql_rows);
             drop(stmt);
@@ -406,11 +417,15 @@ impl<'a> QueryEngine<'a> {
                 fetched.reverse();
             }
 
+            let first_boundary = fetched.first().map(|(row, sv)| (sv.clone(), row.record.id));
+            let last_boundary = fetched.last().map(|(row, sv)| (sv.clone(), row.record.id));
+            let mut rows: Vec<QueryRow> = fetched.into_iter().map(|(row, _)| row).collect();
+
             // Eagerly attach open cell issues for returned rows when requested.
-            if spec.include_cell_issues && !fetched.is_empty() {
-                let record_ids: Vec<RecordId> = fetched.iter().map(|r| r.record.id).collect();
+            if spec.include_cell_issues && !rows.is_empty() {
+                let record_ids: Vec<RecordId> = rows.iter().map(|r| r.record.id).collect();
                 let mut by_record = load_issues_for_records(conn, spec.table_id, &record_ids)?;
-                for row in &mut fetched {
+                for row in &mut rows {
                     if let Some(list) = by_record.remove(&row.record.id) {
                         row.issues = list;
                     }
@@ -438,10 +453,10 @@ impl<'a> QueryEngine<'a> {
                 None
             };
 
-            let prev_cursor = fetched.first().map(|r| r.cursor.clone());
-            let next_cursor = fetched.last().map(|r| r.cursor.clone());
+            let prev_cursor = rows.first().map(|r| r.cursor.clone());
+            let next_cursor = rows.last().map(|r| r.cursor.clone());
 
-            let (has_next, has_prev) = if fetched.is_empty() {
+            let (has_next, has_prev) = if rows.is_empty() {
                 (false, false)
             } else if spec.pagination.cursor.is_none() {
                 if compiled.reverse_rows {
@@ -450,47 +465,41 @@ impl<'a> QueryEngine<'a> {
                     (has_extra, false)
                 }
             } else if compiled.reverse_rows {
-                let probe_spec = QuerySpec {
-                    table_id: spec.table_id,
-                    columns: Some(Vec::new()),
-                    filter: spec.filter.clone(),
-                    sort: spec.sort.clone(),
-                    pagination: PaginationSpec {
-                        limit: 1,
-                        cursor: next_cursor.clone(),
-                        direction: PageDirection::Forward,
-                    },
-                    count_mode: CountMode::None,
-                    include_deleted: spec.include_deleted,
-                    include_cell_issues: false,
+                let has_after = if let Some((ref sv, rid)) = last_boundary {
+                    let (probe_sql, probe_params) = compile_boundary_probe(
+                        &catalog,
+                        spec,
+                        ctx,
+                        PageDirection::Forward,
+                        sv,
+                        rid,
+                    )?;
+                    let mut pstmt = conn.prepare(&probe_sql)?;
+                    pstmt.exists(rusqlite::params_from_iter(probe_params.iter()))?
+                } else {
+                    false
                 };
-                let probe = compile_page_query(&catalog, &probe_spec, ctx)?;
-                let mut pstmt = conn.prepare(&probe.sql)?;
-                let has_after = pstmt.exists(rusqlite::params_from_iter(probe.params.iter()))?;
                 (has_after, has_extra)
             } else {
-                let probe_spec = QuerySpec {
-                    table_id: spec.table_id,
-                    columns: Some(Vec::new()),
-                    filter: spec.filter.clone(),
-                    sort: spec.sort.clone(),
-                    pagination: PaginationSpec {
-                        limit: 1,
-                        cursor: prev_cursor.clone(),
-                        direction: PageDirection::Backward,
-                    },
-                    count_mode: CountMode::None,
-                    include_deleted: spec.include_deleted,
-                    include_cell_issues: false,
+                let has_before = if let Some((ref sv, rid)) = first_boundary {
+                    let (probe_sql, probe_params) = compile_boundary_probe(
+                        &catalog,
+                        spec,
+                        ctx,
+                        PageDirection::Backward,
+                        sv,
+                        rid,
+                    )?;
+                    let mut pstmt = conn.prepare(&probe_sql)?;
+                    pstmt.exists(rusqlite::params_from_iter(probe_params.iter()))?
+                } else {
+                    false
                 };
-                let probe = compile_page_query(&catalog, &probe_spec, ctx)?;
-                let mut pstmt = conn.prepare(&probe.sql)?;
-                let has_before = pstmt.exists(rusqlite::params_from_iter(probe.params.iter()))?;
                 (has_extra, has_before)
             };
 
             Ok(QueryPage {
-                rows: fetched,
+                rows,
                 has_next,
                 has_prev,
                 next_cursor,
@@ -510,6 +519,11 @@ impl<'a> QueryEngine<'a> {
         ctx: &QueryContext,
         opts: &QueryOptions,
     ) -> Result<AggregateResult, QueryError> {
+        if self.format_version < 2 && spec.filter.as_ref().is_some_and(filter_uses_fts) {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: "full-text search requires bundle format version 2 or newer".to_owned(),
+            });
+        }
         self.with_query_reader(opts, |conn| {
             let catalog = self.load_cached_catalog(conn)?;
             let compiled = compile_aggregate_query(&catalog, spec, ctx)?;
@@ -564,6 +578,11 @@ impl<'a> QueryEngine<'a> {
         limit: u16,
         opts: &QueryOptions,
     ) -> Result<Vec<GlobalSearchHit>, QueryError> {
+        if self.format_version < 2 {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: "full-text search requires bundle format version 2 or newer".to_owned(),
+            });
+        }
         let Some(match_expr) = encode_fts_match(query, None) else {
             return Ok(Vec::new());
         };
@@ -646,6 +665,16 @@ impl<'a> QueryEngine<'a> {
             include_cell_issues: false,
         };
         self.query_page(&spec, ctx, opts)
+    }
+}
+
+fn filter_uses_fts(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::And(items) | FilterExpr::Or(items) => items.iter().any(filter_uses_fts),
+        FilterExpr::Not(inner) => filter_uses_fts(inner),
+        FilterExpr::Predicate(Predicate::FullTextMatch { .. }) => true,
+        FilterExpr::Predicate(Predicate::RelationMatches { filter, .. }) => filter_uses_fts(filter),
+        FilterExpr::Predicate(_) => false,
     }
 }
 

@@ -243,12 +243,7 @@ fn cmd_backup(args: &[String]) -> Result<ExitCode, String> {
     if positional.len() != 2 {
         return Err("usage: skra backup <dir> <target.sqlite>".to_owned());
     }
-    let opened =
-        Database::open(&positional[0], StoragePolicy::default()).map_err(|e| e.to_string())?;
-    opened
-        .db
-        .create_backup(&positional[1])
-        .map_err(|e| e.to_string())?;
+    Database::backup_readonly(&positional[0], &positional[1]).map_err(|e| e.to_string())?;
     println!("Backup written to {}", positional[1]);
     Ok(ExitCode::SUCCESS)
 }
@@ -359,6 +354,9 @@ fn cmd_query(args: &[String]) -> Result<ExitCode, String> {
             filter_parts.push(f);
         }
         hints.extend(parsed.hints);
+    }
+    if !hints.is_empty() {
+        return Err(format!("invalid --filter expression: {hints:?}"));
     }
     let filter = match filter_parts.len() {
         0 => None,

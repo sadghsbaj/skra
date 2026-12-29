@@ -229,3 +229,70 @@ fn cli_query_and_search_execute_readonly_with_filter_and_sort() -> TestResult {
     assert!(sentinel.exists(), "CLI query/search must stay read-only");
     Ok(())
 }
+
+#[test]
+fn cli_wave2_query_hint_exit_code_and_backup_readonly() -> TestResult {
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    // Non-ASCII UTF-8 bundle path.
+    let db_dir = tmp.path().join("Büro_CLI");
+    let backup_path = tmp.path().join("Büro_snapshot.sqlite");
+
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy(), "--name", "Büro"])
+        .output()?;
+    assert!(init.status.success(), "init failed: {init:?}");
+
+    // Plant sentinel in tmp/ to verify `skra backup` does NOT mutate bundle files.
+    let sentinel = db_dir.join("tmp").join("keep_me.tmp");
+    std::fs::write(&sentinel, b"active")?;
+
+    let backup = Command::new(bin)
+        .args([
+            "backup",
+            &db_dir.to_string_lossy(),
+            &backup_path.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        backup.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+    assert!(backup_path.exists());
+    assert!(sentinel.exists(), "skra backup must be strictly read-only");
+
+    // Create a table, then run `skra query` with an invalid `--filter` -> MUST exit non-zero!
+    {
+        use skra_model::{ApiName, Command as SkraCommand, DisplayName, SchemaOp};
+        use skra_storage::{Database, StoragePolicy};
+
+        let opened = Database::open(&db_dir, StoragePolicy::default())?;
+        opened
+            .db
+            .execute(SkraCommand::Schema(Box::new(SchemaOp::CreateTable {
+                table_id: None,
+                api_name: ApiName::new("notes")?,
+                display_name: DisplayName::new("Notes")?,
+                description: String::new(),
+                columns: vec![],
+            })))?;
+    }
+
+    let bad_filter = Command::new(bin)
+        .args([
+            "query",
+            &db_dir.to_string_lossy(),
+            "notes",
+            "--filter",
+            "unknown_col:123",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        !bad_filter.status.success(),
+        "skra query must exit non-zero on quick-filter parse hints"
+    );
+
+    Ok(())
+}
