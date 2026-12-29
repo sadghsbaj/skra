@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use skra_model::{
-    BlobHash, ColumnId, DecimalError, HlcError, ModelError, RecordId, RelationId, TableId,
-    ValidationIssue,
+    BlobHash, ColumnId, DecimalError, HlcError, ModelError, RecordId, RelationId, ScriptId,
+    TableId, ValidationIssue,
 };
 use thiserror::Error;
 
@@ -32,6 +32,12 @@ pub enum StorageError {
     /// Exact decimal error.
     #[error(transparent)]
     Decimal(#[from] DecimalError),
+    /// Formula static analysis or DAG error.
+    #[error(transparent)]
+    Formula(#[from] skra_script::FormulaError),
+    /// Sandboxed JS runtime or action script error.
+    #[error(transparent)]
+    Script(#[from] skra_script::ScriptError),
     /// Hybrid Logical Clock overflow.
     #[error(transparent)]
     Hlc(#[from] HlcError),
@@ -89,6 +95,9 @@ pub enum StorageError {
     /// Requested relation does not exist.
     #[error("relation not found: {0}")]
     RelationNotFound(RelationId),
+    /// Requested persisted script does not exist.
+    #[error("script not found: {0}")]
+    ScriptNotFound(ScriptId),
     /// Requested record does not exist or has an incompatible active/deleted state.
     #[error("record {record_id} not found in table {table_id}")]
     RecordNotFound {

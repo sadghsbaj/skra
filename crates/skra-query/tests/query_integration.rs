@@ -2792,3 +2792,422 @@ fn wave2_redteam_regression_suite() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_materialized_and_volatile_formula_queries() -> TestResult {
+    use skra_model::{FormulaConfig, FormulaResultType};
+
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("m2b_query"), &CreateConfig::new("M2bQuery"))?;
+
+    let tid = TableId::new_v7();
+    let c_netto = ColumnId::new_v7();
+    let c_due = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("invoices")?,
+        display_name: DisplayName::new("Rechnungen")?,
+        description: String::new(),
+        columns: vec![
+            col_spec(
+                c_netto,
+                "netto",
+                "Netto",
+                FieldType::Decimal,
+                TypeConfig {
+                    decimal_scale: 2,
+                    ..TypeConfig::default()
+                },
+            )?,
+            col_spec(
+                c_due,
+                "due",
+                "Fällig",
+                FieldType::Date,
+                TypeConfig::default(),
+            )?,
+        ],
+    })))?;
+
+    let c_gross = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(col_spec(
+            c_gross,
+            "gross",
+            "Brutto",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dec(row.netto).mul('1.19').round(2)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: Vec::new(),
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    let c_days_left = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(col_spec(
+            c_days_left,
+            "days_left",
+            "Tage",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dateDiffDays(row.due, today())".to_owned(),
+                    result_type: FormulaResultType::Integer,
+                    decimal_scale: 0,
+                    volatile: false, // analyzer sets volatile = true!
+                    dependencies: Vec::new(),
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    let mut rids = Vec::new();
+    for (netto, due) in [
+        ("100.00", "2027-01-05"),
+        ("50.00", "2026-12-30"),
+        ("200.00", "2027-01-10"),
+    ] {
+        let mut v = BTreeMap::new();
+        v.insert(c_netto, CellValue::Decimal(netto.parse()?));
+        v.insert(c_due, CellValue::Date(due.parse()?));
+        let rid = db
+            .execute(Command::InsertRecord {
+                table_id: tid,
+                record_id: None,
+                values: v,
+            })?
+            .record_id
+            .ok_or("rid")?;
+        rids.push(rid);
+    }
+
+    let engine = QueryEngine::new(&db);
+    let catalog = engine.catalog_snapshot()?;
+    let ctx_dec29 = ctx_de()?; // local_today = 2026-12-29
+
+    // 1. Filter (via Quick-Filter DE), sort DESC, and paginate on materialized Decimal formula `gross`!
+    let parsed = parse_quick_filter(&catalog, tid, "brutto:>100,00", &ctx_dec29);
+    assert_eq!(parsed.hints, Vec::new());
+    let page = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            filter: parsed.filter,
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_gross),
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(tid)
+        },
+        &ctx_dec29,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(page.rows.len(), 2);
+    assert_eq!(page.rows[0].record.id, rids[2]); // 238.00
+    assert_eq!(page.rows[1].record.id, rids[0]); // 119.00
+    // Volatile `days_left` computed on-demand for viewport rows using ctx_dec29 (2026-12-29)!
+    assert_eq!(
+        page.rows[0].record.values[&c_days_left],
+        CellValue::Integer(12)
+    );
+    assert_eq!(
+        page.rows[1].record.values[&c_days_left],
+        CellValue::Integer(7)
+    );
+
+    // 2. Volatile formula responds dynamically to QueryContext::local_today EVEN when `due` is not projected!
+    let ctx_jan01 = QueryContext::new(0, "2027-01-01".parse()?, 60, Locale::De);
+    let projected_vol = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            columns: Some(vec![c_days_left]),
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_gross),
+                direction: SortDirection::Desc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(tid)
+        },
+        &ctx_jan01,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(
+        projected_vol.rows[0].record.values[&c_days_left],
+        CellValue::Integer(9)
+    );
+
+    // 3. Sorting or filtering by volatile formula in SQL returns typed `IncompatiblePredicate`!
+    let bad_vol_sort = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_days_left),
+                direction: SortDirection::Asc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(tid)
+        },
+        &ctx_dec29,
+        &QueryOptions::default(),
+    );
+    assert!(matches!(
+        bad_vol_sort,
+        Err(QueryError::IncompatiblePredicate { .. })
+    ));
+
+    // 4. Exact i128 SUM aggregation on materialized Decimal formula `gross`!
+    let agg = engine.query_aggregate(
+        &AggregateSpec {
+            table_id: tid,
+            filter: None,
+            group_by: Vec::new(),
+            aggregates: vec![AggregateClause {
+                alias: "sum_gross".to_owned(),
+                func: AggregateFunc::Sum(ColumnRef::User(c_gross)),
+            }],
+            sort: Vec::new(),
+            limit: None,
+            include_deleted: false,
+        },
+        &ctx_dec29,
+        &QueryOptions::default(),
+    )?;
+    // 119.00 + 59.50 + 238.00 = 416.50
+    assert_eq!(
+        agg.groups[0].values["sum_gross"],
+        AggregateValue::Decimal("416.50".parse()?)
+    );
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_redteam_query_regressions_chained_volatile_date_filter_and_issues() -> TestResult {
+    let tmp = TempDir::new()?;
+    let db = Database::create(
+        tmp.path().join("m2b_query_rt"),
+        &CreateConfig::new("M2bQueryRT"),
+    )?;
+
+    let tid = TableId::new_v7();
+    let c_due = ColumnId::new_v7();
+    let c_due_plus_7 = ColumnId::new_v7();
+    let c_vol_days = ColumnId::new_v7();
+    let c_vol_overdue = ColumnId::new_v7();
+    let c_vol_boom = ColumnId::new_v7();
+
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("tasks")?,
+        display_name: DisplayName::new("Tasks")?,
+        description: String::new(),
+        columns: vec![col_spec(
+            c_due,
+            "due",
+            "Fällig",
+            FieldType::Date,
+            TypeConfig::default(),
+        )?],
+    })))?;
+
+    // Materialized Date formula: due_plus_7 = dateAdd(row.due, 7)
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(col_spec(
+            c_due_plus_7,
+            "due_plus_7",
+            "FälligPlus7",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(skra_model::FormulaConfig {
+                    source: "row.due ? dateAdd(row.due, 7) : null".to_owned(),
+                    result_type: skra_model::FormulaResultType::Date,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    // Chained volatile formulas: V1 = dateDiffDays(row.due, today()), V2 = row.days_left < 0!
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(col_spec(
+            c_vol_days,
+            "days_left",
+            "Tage",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(skra_model::FormulaConfig {
+                    source: "dateDiffDays(row.due, today())".to_owned(),
+                    result_type: skra_model::FormulaResultType::Integer,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(col_spec(
+            c_vol_overdue,
+            "is_overdue",
+            "Überfällig",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(skra_model::FormulaConfig {
+                    source: "row.days_left < 0".to_owned(),
+                    result_type: skra_model::FormulaResultType::Boolean,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    // Volatile formula that throws at runtime (to test synthetic `include_cell_issues`).
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: tid,
+        column: Box::new(col_spec(
+            c_vol_boom,
+            "vol_boom",
+            "Boom",
+            FieldType::Formula,
+            TypeConfig {
+                formula: Some(skra_model::FormulaConfig {
+                    source: "(() => { today(); throw new Error('volatile boom'); })()".to_owned(),
+                    result_type: skra_model::FormulaResultType::Text,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+        )?),
+    })))?;
+
+    let mut r1v = BTreeMap::new();
+    r1v.insert(c_due, CellValue::Date("2026-12-22".parse()?)); // +7 = 2026-12-29 (today!), days_left = -7
+    let r1 = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: r1v,
+        })?
+        .record_id
+        .ok_or("r1")?;
+
+    let mut r2v = BTreeMap::new();
+    r2v.insert(c_due, CellValue::Date("2027-01-10".parse()?)); // +7 = 2027-01-17, days_left = +12
+    let _r2 = db
+        .execute(Command::InsertRecord {
+            table_id: tid,
+            record_id: None,
+            values: r2v,
+        })?
+        .record_id
+        .ok_or("r2")?;
+
+    let engine = QueryEngine::new(&db);
+    let ctx_de = QueryContext::new(
+        1_798_502_400_000,
+        IsoDate::new(2026, 12, 29)?,
+        60,
+        Locale::De,
+    );
+    let catalog = db.catalog()?;
+
+    // [H4] Quick-Filter date criteria work on materialized `Date` formula (`due_plus_7:heute`)!
+    let parsed_date = parse_quick_filter(&catalog, tid, "due_plus_7:heute", &ctx_de);
+    assert_eq!(parsed_date.hints.len(), 0);
+    let date_page = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            filter: parsed_date.filter,
+            ..QuerySpec::new(tid)
+        },
+        &ctx_de,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(date_page.rows.len(), 1);
+    assert_eq!(date_page.rows[0].record.id, r1);
+
+    // [M1] Volatile formula `!` / `*` shorthand returns ParseHint cleanly instead of compiling!
+    let parsed_vol_empty = parse_quick_filter(&catalog, tid, "days_left:!", &ctx_de);
+    assert!(parsed_vol_empty.filter.is_none());
+    assert_ne!(parsed_vol_empty.hints.len(), 0);
+
+    // [H2] Chained volatile formula `is_overdue` evaluates `days_left` upstream even when ONLY
+    // `is_overdue` is projected!
+    let chained_page = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            columns: Some(vec![c_vol_overdue]),
+            sort: vec![SortClause {
+                column: ColumnRef::User(c_due),
+                direction: SortDirection::Asc,
+                nulls: NullsOrder::Last,
+                case_insensitive: false,
+            }],
+            ..QuerySpec::new(tid)
+        },
+        &ctx_de,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(chained_page.rows.len(), 2);
+    assert_eq!(
+        chained_page.rows[0].record.values[&c_vol_overdue],
+        CellValue::Boolean(true)
+    );
+    assert_eq!(
+        chained_page.rows[1].record.values[&c_vol_overdue],
+        CellValue::Boolean(false)
+    );
+    // Unprojected upstream volatile `days_left` was evaluated internally without polluting output!
+    assert!(!chained_page.rows[0].record.values.contains_key(&c_vol_days));
+
+    // [H5] Volatile formula runtime errors surface as synthetic `IssueKind::FormulaError` warnings
+    // when `include_cell_issues: true`!
+    let issue_page = engine.query_page(
+        &QuerySpec {
+            table_id: tid,
+            columns: Some(vec![c_vol_boom]),
+            include_cell_issues: true,
+            ..QuerySpec::new(tid)
+        },
+        &ctx_de,
+        &QueryOptions::default(),
+    )?;
+    assert_eq!(
+        issue_page.rows[0].record.values[&c_vol_boom],
+        CellValue::Null
+    );
+    assert!(issue_page.rows[0].issues.iter().any(|i| {
+        i.column_id == c_vol_boom
+            && i.issue_kind == IssueKind::FormulaError
+            && i.severity == IssueSeverity::Warning
+    }));
+
+    Ok(())
+}

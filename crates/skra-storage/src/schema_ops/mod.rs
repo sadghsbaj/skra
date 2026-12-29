@@ -2,6 +2,7 @@
 //! fast-path DDL, and SQLite's atomic 12-step table rebuild with crash-safe backups.
 
 mod fast_ops;
+mod formula_guards;
 mod preview;
 mod rebuild;
 mod rollup_guards;
@@ -20,6 +21,11 @@ use crate::bundle::{BundlePaths, create_online_backup};
 use crate::catalog::{self, now_ms};
 use crate::error::StorageError;
 use fast_ops::apply_fast_schema_op;
+use formula_guards::{
+    analyze_and_validate_formula_config, ensure_no_active_formula_depends_on_column,
+    ensure_no_active_formula_depends_on_relation, ensure_no_active_formula_depends_on_table,
+    ensure_no_materialized_formula_depends_on_column, validate_script_schema_op,
+};
 use preview::inspect_column_conversion;
 use rebuild::apply_rebuild_schema_op;
 use validation::{
@@ -134,6 +140,14 @@ pub(super) fn validate_schema_op_preconditions(
                 });
             }
             validate_column_spec(conn, Some(*table_id), column)?;
+            let cand_cid = column.column_id.unwrap_or_else(ColumnId::new_v7);
+            let _ = analyze_and_validate_formula_config(
+                conn,
+                *table_id,
+                cand_cid,
+                column.field_type,
+                &column.type_config,
+            )?;
         }
         SchemaOp::PurgeTable {
             table_id,
@@ -196,9 +210,25 @@ pub(super) fn validate_schema_op_preconditions(
                     code: "use_relation_ops_for_relations",
                 });
             }
+            if col.field_type == skra_model::FieldType::Formula
+                || *new_type == skra_model::FieldType::Formula
+            {
+                return Err(StorageError::InvalidState {
+                    code: "cannot_change_formula_column_type",
+                });
+            }
             validate_type_config(*new_type, new_config)?;
             validate_rollup_type_config(conn, *table_id, *new_type, new_config)?;
             ensure_rollups_compatible_with_type_change(conn, *table_id, *column_id, *new_type)?;
+            ensure_no_active_formula_depends_on_column(conn, *table_id, *column_id)?;
+        }
+        SchemaOp::RenameColumnApi {
+            table_id,
+            column_id,
+            ..
+        } => {
+            let _ = load_column(conn, *table_id, *column_id)?;
+            ensure_no_active_formula_depends_on_column(conn, *table_id, *column_id)?;
         }
         SchemaOp::UpdateColumnConfig {
             table_id,
@@ -219,6 +249,22 @@ pub(super) fn validate_schema_op_preconditions(
             }
             validate_type_config(col.field_type, new_config)?;
             validate_rollup_type_config(conn, *table_id, col.field_type, new_config)?;
+            if let Some(analyzed_cfg) = analyze_and_validate_formula_config(
+                conn,
+                *table_id,
+                *column_id,
+                col.field_type,
+                new_config,
+            )? {
+                let was_materialized = col
+                    .type_config
+                    .formula
+                    .as_ref()
+                    .is_some_and(|f| !f.volatile);
+                if was_materialized && analyzed_cfg.volatile {
+                    ensure_no_materialized_formula_depends_on_column(conn, *table_id, *column_id)?;
+                }
+            }
             if is_relation_field(col.field_type)
                 && (new_config.target_table_id != col.type_config.target_table_id
                     || new_config.relation_id != col.type_config.relation_id)
@@ -271,6 +317,7 @@ pub(super) fn validate_schema_op_preconditions(
                 });
             }
             ensure_no_active_rollup_depends_on_relation(conn, *relation_id)?;
+            ensure_no_active_formula_depends_on_relation(conn, *relation_id)?;
         }
         SchemaOp::ArchiveTable { table_id } => {
             let tbl = catalog::load_table(conn, *table_id)?;
@@ -280,6 +327,7 @@ pub(super) fn validate_schema_op_preconditions(
                 });
             }
             ensure_no_active_rollup_depends_on_table(conn, *table_id)?;
+            ensure_no_active_formula_depends_on_table(conn, *table_id)?;
         }
         SchemaOp::ArchiveColumn {
             table_id,
@@ -292,6 +340,13 @@ pub(super) fn validate_schema_op_preconditions(
                 });
             }
             ensure_no_active_rollup_depends_on_column(conn, *table_id, *column_id)?;
+            ensure_no_active_formula_depends_on_column(conn, *table_id, *column_id)?;
+        }
+        SchemaOp::CreateScript { .. }
+        | SchemaOp::UpdateScript { .. }
+        | SchemaOp::SetScriptTrust { .. }
+        | SchemaOp::ArchiveScript { .. } => {
+            validate_script_schema_op(conn, op)?;
         }
         _ => {}
     }

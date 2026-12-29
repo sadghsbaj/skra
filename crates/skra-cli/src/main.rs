@@ -9,7 +9,7 @@ use skra_model::{
     PaginationSpec, QueryContext, QuerySpec, SortClause, SortDirection, SystemColumn, TableDef,
 };
 use skra_query::{MAX_PAGE_SIZE, QueryEngine, QueryOptions, parse_quick_filter};
-use skra_script::ScriptLimits;
+use skra_script::{ScriptLimits, generate_typescript_defs};
 use skra_storage::{
     CATALOG_SCHEMA_VERSION, CreateConfig, Database, INLINE_BLOB_THRESHOLD_BYTES, StoragePolicy,
     read_manifest,
@@ -45,6 +45,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         Some("backup") => cmd_backup(&args[1..]),
         Some("query") => cmd_query(&args[1..]),
         Some("search") => cmd_search(&args[1..]),
+        Some("schema") => cmd_schema(&args[1..]),
         Some("--version" | "-V") => {
             println!("skra {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -641,6 +642,68 @@ fn print_info() {
     println!("  script_timeout_ms      : {}", limits.timeout_ms);
 }
 
+fn cmd_schema(args: &[String]) -> Result<ExitCode, String> {
+    match args.first().map(String::as_str) {
+        Some("types") => cmd_schema_types(&args[1..]),
+        None | Some("-h" | "--help" | "help") => {
+            println!("Usage: skra schema types <dir> [--out <file>]");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(other) => Err(format!("unknown schema subcommand: `{other}`")),
+    }
+}
+
+fn cmd_schema_types(args: &[String]) -> Result<ExitCode, String> {
+    let mut dir: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut end_of_opts = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_opts {
+            match arg {
+                "--" => {
+                    end_of_opts = true;
+                    i += 1;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    println!("Usage: skra schema types <dir> [--out <file>]");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                "--out" => {
+                    let val = args.get(i + 1).ok_or("--out requires a file path")?;
+                    out_path = Some(PathBuf::from(val));
+                    i += 2;
+                    continue;
+                }
+                flag if flag.starts_with('-') => return Err(format!("unknown flag: {flag}")),
+                _ => {}
+            }
+        }
+        if dir.is_some() {
+            return Err(format!("unexpected extra argument: {arg}"));
+        }
+        dir = Some(arg.to_owned());
+        i += 1;
+    }
+
+    let dir_str = dir.ok_or("usage: skra schema types <dir> [--out <file>]")?;
+    let (conn, _ver) =
+        skra_storage::codec::open_readonly_validated(&dir_str).map_err(|e| e.to_string())?;
+    let catalog = skra_storage::codec::load_catalog(&conn).map_err(|e| e.to_string())?;
+    let dts = generate_typescript_defs(&catalog);
+
+    if let Some(path) = out_path {
+        std::fs::write(&path, dts)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    } else {
+        print!("{dts}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_usage() {
     println!(
         "Skra v{} — local-first relational database engine",
@@ -656,6 +719,9 @@ fn print_usage() {
     println!("  skra query <dir> <table> [options]              Run a read-only table query");
     println!(
         "  skra search <dir> <query> [--limit N] [--json]  Run a read-only global FTS5 search"
+    );
+    println!(
+        "  skra schema types <dir> [--out <file>]          Emit deterministic TypeScript .d.ts"
     );
     println!("  skra --version                                  Print version");
 }

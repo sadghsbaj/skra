@@ -1,0 +1,190 @@
+//! On-demand viewport evaluation of volatile `FieldType::Formula` columns (`today()`, `now()`).
+//!
+//! Volatile formulas are never persisted in SQLite and are evaluated strictly for the returned
+//! viewport rows (`<= MAX_PAGE_SIZE`) in topological DAG order using the caller's deterministic
+//! [`QueryContext`], honoring live cancellation, remaining query timeout, chained local volatile
+//! dependencies, and `QuerySpec::include_cell_issues`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use rusqlite::Connection;
+use skra_model::{
+    CatalogSnapshot, CellIssue, CellValue, ColumnDef, ColumnId, FieldType, IssueId, IssueKind,
+    IssueSeverity, QueryContext, TableId,
+};
+use skra_script::{FormulaDag, QuickJsRuntime, ScriptCancelToken, ScriptError, ScriptLimits};
+use skra_storage::codec::{build_formula_row_input, load_record_readonly};
+
+use crate::error::QueryError;
+use crate::executor::{QueryOptions, QueryRow};
+
+/// Evaluates all projected volatile formula columns (plus any unprojected upstream local
+/// volatile formula dependencies) in topological DAG order on the returned viewport `rows`.
+///
+/// No-op in O(1) when no volatile formula columns are projected.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn evaluate_volatile_formulas_for_page(
+    conn: &Connection,
+    catalog: &CatalogSnapshot,
+    table_id: TableId,
+    physical_cols: &[ColumnDef],
+    rows: &mut [QueryRow],
+    ctx: &QueryContext,
+    opts: &QueryOptions,
+    query_start: Instant,
+    include_cell_issues: bool,
+) -> Result<(), QueryError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let projected_volatile_ids: Vec<ColumnId> = physical_cols
+        .iter()
+        .filter(|c| {
+            c.field_type == FieldType::Formula
+                && c.type_config.formula.as_ref().is_some_and(|f| f.volatile)
+        })
+        .map(|c| c.id)
+        .collect();
+
+    if projected_volatile_ids.is_empty() {
+        return Ok(());
+    }
+
+    let projected_set: HashSet<ColumnId> = projected_volatile_ids.iter().copied().collect();
+    let dag = FormulaDag::from_catalog(catalog).map_err(|e| QueryError::IncompatiblePredicate {
+        detail: format!("invalid formula DAG: {e}"),
+    })?;
+    let eval_order = dag.volatile_formulas_topo(table_id, &projected_volatile_ids);
+    if eval_order.is_empty() {
+        return Ok(());
+    }
+
+    let col_by_id: HashMap<ColumnId, &ColumnDef> = catalog
+        .columns
+        .iter()
+        .filter(|c| c.table_id == table_id && c.archived_at.is_none())
+        .map(|c| (c.id, c))
+        .collect();
+
+    // Share the caller's live `AtomicBool` so mid-batch cancellation interrupts QuickJS immediately!
+    let script_cancel = opts
+        .cancel_token
+        .as_ref()
+        .map(|t| ScriptCancelToken::from_arc(t.raw_flag()));
+
+    // Load authoritative full records for the bounded viewport (<= MAX_PAGE_SIZE) so volatile
+    // formulas see every declared dependency even when `spec.columns` omits some columns.
+    let mut full_records = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        let full = load_record_readonly(conn, table_id, row.record.id, true)?
+            .unwrap_or_else(|| row.record.clone());
+        full_records.push(full);
+    }
+
+    let rt = QuickJsRuntime::new();
+    let base_limits = ScriptLimits::formula_default();
+
+    for col_id in eval_order {
+        if script_cancel
+            .as_ref()
+            .is_some_and(ScriptCancelToken::is_cancelled)
+        {
+            return Err(QueryError::Cancelled);
+        }
+
+        let Some(&col) = col_by_id.get(&col_id) else {
+            continue;
+        };
+        let Some(ref fcfg) = col.type_config.formula else {
+            continue;
+        };
+
+        // Enforce remaining `opts.timeout_ms` across the entire viewport batch.
+        let mut limits = base_limits;
+        if opts.timeout_ms > 0 {
+            let elapsed_ms = u64::try_from(query_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let remaining = opts.timeout_ms.saturating_sub(elapsed_ms);
+            if remaining == 0 {
+                return Err(QueryError::Timeout {
+                    timeout_ms: opts.timeout_ms,
+                });
+            }
+            limits.timeout_ms = limits.timeout_ms.min(remaining).max(1);
+        }
+
+        let mut inputs = Vec::with_capacity(full_records.len());
+        for rec in &full_records {
+            inputs.push(build_formula_row_input(
+                conn,
+                catalog,
+                table_id,
+                rec,
+                &fcfg.dependencies,
+            )?);
+        }
+
+        let batch = rt
+            .eval_formula_batch(
+                &fcfg.source,
+                &inputs,
+                fcfg.result_type,
+                fcfg.decimal_scale,
+                ctx,
+                limits,
+                script_cancel.as_ref(),
+            )
+            .map_err(|err| match err {
+                ScriptError::Cancelled => QueryError::Cancelled,
+                ScriptError::Timeout { timeout_ms } => QueryError::Timeout { timeout_ms },
+                other => QueryError::IncompatiblePredicate {
+                    detail: format!(
+                        "volatile formula `{}` failed: {other}",
+                        col.api_name.as_str()
+                    ),
+                },
+            })?;
+
+        for ((row, full_rec), outcome) in rows.iter_mut().zip(full_records.iter_mut()).zip(batch) {
+            match outcome {
+                Ok(val) => {
+                    // Feed evaluated value into `full_rec` so chained volatile formulas see it!
+                    full_rec.values.insert(col.id, val.clone());
+                    if projected_set.contains(&col.id) {
+                        row.record.values.insert(col.id, val);
+                    }
+                }
+                Err(ScriptError::Cancelled) => return Err(QueryError::Cancelled),
+                Err(ScriptError::Timeout { timeout_ms }) => {
+                    return Err(QueryError::Timeout { timeout_ms });
+                }
+                Err(other) => {
+                    full_rec.values.insert(col.id, CellValue::Null);
+                    if projected_set.contains(&col.id) {
+                        row.record.values.insert(col.id, CellValue::Null);
+                        if include_cell_issues {
+                            let details_json = serde_json::to_string(&serde_json::json!({
+                                "message": other.to_string(),
+                            }))
+                            .unwrap_or_else(|_| "{}".to_owned());
+                            row.issues.push(CellIssue {
+                                id: IssueId::new_v7(),
+                                table_id,
+                                record_id: row.record.id,
+                                column_id: col.id,
+                                raw_value_json: "null".to_owned(),
+                                issue_kind: IssueKind::FormulaError,
+                                severity: IssueSeverity::Warning,
+                                details_json,
+                                created_at: ctx.now_utc_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

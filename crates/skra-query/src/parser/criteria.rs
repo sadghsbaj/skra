@@ -23,7 +23,24 @@ pub(super) fn parse_field_criterion(
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
 
-    // Universal empty / non-empty shorthands.
+    let effective_ft = if col.field_type == FieldType::Formula {
+        match col.type_config.formula.as_ref() {
+            Some(fcfg) if !fcfg.volatile => fcfg.result_type.to_field_type(),
+            _ => {
+                hints.push(ParseHint::InvalidValueForType {
+                    start: val_start,
+                    end: val_end,
+                    expected: "materialized_formula".to_owned(),
+                    raw: trimmed.to_owned(),
+                });
+                return None;
+            }
+        }
+    } else {
+        col.field_type
+    };
+
+    // Universal empty / non-empty shorthands (only after verifying volatile formulas are rejected).
     if matches!(lower.as_str(), "!" | "empty" | "leer" | "null") {
         return Some(FilterExpr::Predicate(Predicate::IsEmpty {
             column: ColumnRef::User(col.id),
@@ -35,7 +52,7 @@ pub(super) fn parse_field_criterion(
         }));
     }
 
-    match col.field_type {
+    match effective_ft {
         FieldType::Text => {
             if let Some(eq) = trimmed
                 .strip_prefix("==")
@@ -131,7 +148,7 @@ pub(super) fn parse_field_criterion(
         }
         FieldType::Date | FieldType::DateTime => parse_date_criterion(
             ColumnRef::User(col.id),
-            col.field_type,
+            effective_ft,
             trimmed,
             val_start,
             val_end,

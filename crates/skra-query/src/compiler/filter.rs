@@ -15,7 +15,7 @@ use super::relation::{compile_relation_has_all, compile_relation_in, compile_rel
 use super::rollup::validate_rollup_column;
 use super::{
     CompileState, MAX_FILTER_DEPTH, MAX_IN_LIST_LEN, MAX_RELATION_DEPTH, cmp_op_sql,
-    resolve_date_range, validate_json_path, validate_physical_ident,
+    effective_sql_field_type, resolve_date_range, validate_json_path, validate_physical_ident,
 };
 use crate::error::QueryError;
 use crate::fts_query::{encode_fts_match, extract_plain_search_terms};
@@ -281,8 +281,9 @@ fn compile_predicate(
                         };
                         (expr, ft)
                     } else {
+                        let (eff_ft, _) = effective_sql_field_type(col)?;
                         let cq = validate_physical_ident(&col.physical_name)?;
-                        (format!("{alias}.{cq}"), col.field_type)
+                        (format!("{alias}.{cq}"), eff_ft)
                     };
                     match eff_ft {
                         FieldType::Date => {
@@ -316,12 +317,10 @@ fn compile_predicate(
         // --- Boolean ---
         Predicate::BoolIs { column, value } => {
             let col = st.active_column(table_id, *column)?;
-            if col.field_type != FieldType::Boolean {
+            let (eff_ft, _) = effective_sql_field_type(col)?;
+            if eff_ft != FieldType::Boolean {
                 return Err(QueryError::IncompatiblePredicate {
-                    detail: format!(
-                        "BoolIs requires Boolean column, got {}",
-                        col.field_type.as_tag()
-                    ),
+                    detail: format!("BoolIs requires Boolean column, got {}", eff_ft.as_tag()),
                 });
             }
             let cq = validate_physical_ident(&col.physical_name)?;
@@ -552,11 +551,12 @@ fn compile_predicate(
         Predicate::JsonPathExists { column, path } => {
             validate_json_path(path)?;
             let col = st.active_column(table_id, *column)?;
-            if col.field_type != FieldType::Json {
+            let (eff_ft, _) = effective_sql_field_type(col)?;
+            if eff_ft != FieldType::Json {
                 return Err(QueryError::IncompatiblePredicate {
                     detail: format!(
                         "JsonPathExists requires Json column, got {}",
-                        col.field_type.as_tag()
+                        eff_ft.as_tag()
                     ),
                 });
             }
@@ -573,12 +573,10 @@ fn compile_predicate(
         } => {
             validate_json_path(path)?;
             let col = st.active_column(table_id, *column)?;
-            if col.field_type != FieldType::Json {
+            let (eff_ft, _) = effective_sql_field_type(col)?;
+            if eff_ft != FieldType::Json {
                 return Err(QueryError::IncompatiblePredicate {
-                    detail: format!(
-                        "JsonPathEq requires Json column, got {}",
-                        col.field_type.as_tag()
-                    ),
+                    detail: format!("JsonPathEq requires Json column, got {}", eff_ft.as_tag()),
                 });
             }
             let cq = validate_physical_ident(&col.physical_name)?;
@@ -676,8 +674,9 @@ fn compile_predicate(
                 let mut scoped_cols: Vec<&ColumnDef> = Vec::with_capacity(col_ids.len());
                 for cid in col_ids {
                     let col = st.active_column(table_id, *cid)?;
+                    let (eff_ft, _) = effective_sql_field_type(col)?;
                     if matches!(
-                        col.field_type,
+                        eff_ft,
                         FieldType::Float
                             | FieldType::Boolean
                             | FieldType::DateTime
@@ -691,7 +690,7 @@ fn compile_predicate(
                         return Err(QueryError::IncompatiblePredicate {
                             detail: format!(
                                 "column-scoped FullTextMatch not supported on {}",
-                                col.field_type.as_tag()
+                                eff_ft.as_tag()
                             ),
                         });
                     }
@@ -703,7 +702,8 @@ fn compile_predicate(
                     let mut per_col: Vec<String> = Vec::new();
                     for col in &scoped_cols {
                         let cq = validate_physical_ident(&col.physical_name)?;
-                        match col.field_type {
+                        let (eff_ft, eff_scale) = effective_sql_field_type(col)?;
+                        match eff_ft {
                             FieldType::SingleSelect => {
                                 let matching_ids: Vec<&str> = col
                                     .type_config
@@ -745,7 +745,7 @@ fn compile_predicate(
                             }
                             FieldType::Decimal => {
                                 let tp = st.bind(SqlValue::Text(term.clone()))?;
-                                let sc = i64::from(col.type_config.decimal_scale);
+                                let sc = i64::from(eff_scale);
                                 per_col.push(format!(
                                     "skra_contains_folded(skra_dec_fmt({alias}.{cq}, {sc}), {tp}) = 1"
                                 ));
@@ -778,11 +778,12 @@ fn text_col_expr(
     column: ColumnId,
 ) -> Result<String, QueryError> {
     let col = st.active_column(table_id, column)?;
-    if col.field_type != FieldType::Text {
+    let (eff_ft, _) = effective_sql_field_type(col)?;
+    if eff_ft != FieldType::Text {
         return Err(QueryError::IncompatiblePredicate {
             detail: format!(
                 "text predicate requires Text column, got {}",
-                col.field_type.as_tag()
+                eff_ft.as_tag()
             ),
         });
     }
@@ -828,9 +829,10 @@ fn compile_ordered_cmp(
                 return compile_rollup_cmp(st, &expr, &vr, op, value);
             }
 
+            let (eff_ft, eff_scale) = effective_sql_field_type(col)?;
             let cq = validate_physical_ident(&col.physical_name)?;
             let expr = format!("{alias}.{cq}");
-            match (col.field_type, value) {
+            match (eff_ft, value) {
                 (FieldType::Integer, FilterValue::Integer(n))
                 | (FieldType::DateTime, FilterValue::DateTime(n) | FilterValue::Integer(n))
                 | (FieldType::Duration, FilterValue::Duration(n) | FilterValue::Integer(n)) => {
@@ -847,11 +849,11 @@ fn compile_ordered_cmp(
                     Ok(format!("{expr} {} {p}", cmp_op_sql(op)))
                 }
                 (FieldType::Decimal, FilterValue::Decimal(d)) => {
-                    compile_decimal_i64_cmp(st, &expr, col.type_config.decimal_scale, op, *d)
+                    compile_decimal_i64_cmp(st, &expr, eff_scale, op, *d)
                 }
                 (FieldType::Decimal, FilterValue::Integer(n)) => {
                     let d = Decimal::new(i128::from(*n), 0)?;
-                    compile_decimal_i64_cmp(st, &expr, col.type_config.decimal_scale, op, d)
+                    compile_decimal_i64_cmp(st, &expr, eff_scale, op, d)
                 }
                 (FieldType::Date, FilterValue::Date(d)) => {
                     let p = st.bind(SqlValue::Text(d.to_string()))?;
@@ -864,7 +866,7 @@ fn compile_ordered_cmp(
                 _ => Err(QueryError::IncompatiblePredicate {
                     detail: format!(
                         "value {value:?} incompatible with column type {}",
-                        col.field_type.as_tag()
+                        eff_ft.as_tag()
                     ),
                 }),
             }

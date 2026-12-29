@@ -823,6 +823,31 @@ fn compile_page_query_inner(
 ///
 /// # Errors
 /// Returns [`QueryError`] on invalid columns, incompatible aggregates, or exceeded limits.
+/// Returns the effective SQLite scalar `(FieldType, decimal_scale)` of a column for SQL
+/// filtering, sorting, aggregation, and keyset encoding.
+///
+/// Materialized (`!volatile`) `FieldType::Formula` columns resolve to their declared
+/// `FormulaResultType`; volatile formulas are rejected with [`QueryError::IncompatiblePredicate`].
+pub(super) fn effective_sql_field_type(col: &ColumnDef) -> Result<(FieldType, u8), QueryError> {
+    if col.field_type == FieldType::Formula {
+        let Some(ref fcfg) = col.type_config.formula else {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: "formula column missing configuration".to_owned(),
+            });
+        };
+        if fcfg.volatile {
+            return Err(QueryError::IncompatiblePredicate {
+                detail: format!(
+                    "volatile formula `{}` cannot be filtered, sorted, or aggregated in SQL",
+                    col.api_name.as_str()
+                ),
+            });
+        }
+        return Ok((fcfg.result_type.to_field_type(), fcfg.decimal_scale));
+    }
+    Ok((col.field_type, col.type_config.decimal_scale))
+}
+
 pub(super) const fn cmp_op_sql(op: CmpOp) -> &'static str {
     match op {
         CmpOp::Eq => "=",

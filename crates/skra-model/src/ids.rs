@@ -138,6 +138,10 @@ define_uuid_id!(
     /// Unique 128-bit sync conflict entry identifier.
     ConflictId
 );
+define_uuid_id!(
+    /// Unique 128-bit persisted script or trigger identifier.
+    ScriptId
+);
 
 impl TableId {
     /// Returns the stable physical SQLite table name (`t_<32hex>`).

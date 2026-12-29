@@ -7,9 +7,11 @@ mod catalog;
 mod convert;
 mod ddl;
 pub mod error;
+pub mod formulas;
 pub mod fts;
 pub mod records;
 mod schema_ops;
+mod script_host;
 mod undo;
 pub mod verify;
 
@@ -17,6 +19,7 @@ pub mod verify;
 pub mod codec {
     pub use crate::convert::{decode_sql_value, encode_cell_value};
     pub use crate::ddl::quote_ident;
+    pub use crate::formulas::build_formula_row_input;
     pub use crate::fts::{FTS_MAP_TABLE_NAME, FTS_TABLE_NAME, table_fts_token};
 
     use rusqlite::Connection;
@@ -38,6 +41,20 @@ pub mod codec {
     /// Returns [`StorageError`] if catalog rows cannot be read or decoded.
     pub fn load_catalog(conn: &Connection) -> Result<CatalogSnapshot, StorageError> {
         crate::catalog::load_catalog(conn)
+    }
+
+    /// Loads a single record by ID from an existing SQLite connection (used for volatile
+    /// formula viewport evaluation in `skra-query`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the table/record cannot be queried or decoded.
+    pub fn load_record_readonly(
+        conn: &Connection,
+        table_id: skra_model::TableId,
+        record_id: skra_model::RecordId,
+        include_deleted: bool,
+    ) -> Result<Option<skra_model::Record>, StorageError> {
+        crate::records::get_record(conn, table_id, record_id, include_deleted)
     }
 
     /// Validates a Skra bundle's SQLite header strictly read-only and returns an open
@@ -236,6 +253,23 @@ impl Database {
         }
     }
 
+    /// Executes a persisted trusted Stage-2 action script inside a single atomic SQLite
+    /// transaction with unified Undo and automatic rollback on any error or limit violation.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the script is missing, archived, untrusted, fails validation,
+    /// hits resource limits, or throws a JS error.
+    pub fn run_action_script(
+        &self,
+        script_id: skra_model::ScriptId,
+        input: &serde_json::Value,
+        qctx: &skra_model::QueryContext,
+        cancel_token: Option<&skra_script::ScriptCancelToken>,
+    ) -> Result<serde_json::Value, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        script_host::run_action_script_tx(&mut conn, script_id, input, qctx, cancel_token)
+    }
+
     /// Loads the current logical catalog snapshot.
     ///
     /// # Errors
@@ -407,6 +441,6 @@ mod tests {
         assert!(policy.wal_mode);
         assert!(policy.enforce_foreign_keys);
         assert!(policy.verify_on_open);
-        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(2));
+        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(3));
     }
 }

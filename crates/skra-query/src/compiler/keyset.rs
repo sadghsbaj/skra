@@ -10,7 +10,7 @@ use skra_model::{
 use skra_storage::codec::encode_cell_value;
 
 use super::rollup::{ValidatedRollup, validate_rollup_column};
-use super::{CompileState, validate_physical_ident};
+use super::{CompileState, effective_sql_field_type, validate_physical_ident};
 use crate::error::QueryError;
 use crate::sqlite_ext::{SKRA_NOCASE_COLLATION, encode_order_preserving_i128};
 
@@ -32,23 +32,30 @@ pub(super) fn validate_sort_column(
         }
         ColumnRef::User(cid) => {
             let col = st.active_column(table_id, cid)?;
-            if !col.field_type.has_physical_column() || col.field_type == FieldType::Formula {
+            if !col.field_type.has_physical_column() {
                 return Err(QueryError::IncompatiblePredicate {
                     detail: format!("cannot sort on column type {}", col.field_type.as_tag()),
                 });
             }
-            if clause.case_insensitive && col.field_type != FieldType::Text {
-                return Err(QueryError::IncompatiblePredicate {
-                    detail: "case_insensitive sort only supported on Text columns".to_owned(),
-                });
-            }
             if col.field_type == FieldType::Rollup {
+                if clause.case_insensitive {
+                    return Err(QueryError::IncompatiblePredicate {
+                        detail: "case_insensitive sort only supported on Text columns".to_owned(),
+                    });
+                }
                 let vr = validate_rollup_column(st, table_id, col)?;
                 if matches!(vr.config.agg, RollupAgg::LookupList) {
                     return Err(QueryError::IncompatiblePredicate {
                         detail: "cannot sort on LookupList rollup".to_owned(),
                     });
                 }
+                return Ok(());
+            }
+            let (eff_ft, _) = effective_sql_field_type(col)?;
+            if clause.case_insensitive && eff_ft != FieldType::Text {
+                return Err(QueryError::IncompatiblePredicate {
+                    detail: "case_insensitive sort only supported on Text columns".to_owned(),
+                });
             }
             Ok(())
         }
@@ -74,13 +81,16 @@ pub(super) fn sort_key_sql_expr(
                     detail: format!("rollup {cid} cannot be evaluated in this context"),
                 });
             }
-            if !col.field_type.has_physical_column() || col.field_type == FieldType::Formula {
+            if !col.field_type.has_physical_column() {
                 return Err(QueryError::IncompatiblePredicate {
                     detail: format!(
                         "column type {} cannot be referenced directly as a scalar column",
                         col.field_type.as_tag()
                     ),
                 });
+            }
+            if col.field_type == FieldType::Formula {
+                let _ = effective_sql_field_type(col)?;
             }
             let cq = validate_physical_ident(&col.physical_name)?;
             Ok(format!("{alias}.{cq}"))

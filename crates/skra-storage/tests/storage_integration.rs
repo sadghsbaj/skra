@@ -2552,3 +2552,897 @@ fn wave2_redteam_rollup_filter_preview_utf8_and_fts_parity() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_formulas_dag_cross_table_actions_triggers_and_v2_to_v3_migration() -> TestResult {
+    use skra_model::{
+        FormulaConfig, FormulaResultType, IsoDate, Locale, QueryContext, ScriptId, ScriptKind,
+        ScriptTrust, TriggerEvent,
+    };
+
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("m2b_full");
+    let db = Database::create(&db_dir, &CreateConfig::new("M2bFull"))?;
+
+    // Tables: `customers` (with tax_rate & reverse-relation total formula) and `orders` (with chained formulas).
+    let c_cust_name = ColumnId::new_v7();
+    let c_cust_tax = ColumnId::new_v7();
+    let t_customers = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("customers")?,
+            display_name: disp("Customers")?,
+            description: String::new(),
+            columns: vec![
+                ColumnSpec {
+                    column_id: Some(c_cust_name),
+                    api_name: api("name")?,
+                    display_name: disp("Name")?,
+                    field_type: FieldType::Text,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_cust_tax),
+                    api_name: api("tax_rate")?,
+                    display_name: disp("Tax Rate")?,
+                    field_type: FieldType::Decimal,
+                    type_config: TypeConfig {
+                        decimal_scale: 2,
+                        ..TypeConfig::default()
+                    },
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+            ],
+        })))?
+        .table_id
+        .ok_or("t_customers")?;
+
+    let c_netto = ColumnId::new_v7();
+    let c_qty = ColumnId::new_v7();
+    let t_orders = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("orders")?,
+            display_name: disp("Orders")?,
+            description: String::new(),
+            columns: vec![
+                ColumnSpec {
+                    column_id: Some(c_netto),
+                    api_name: api("netto")?,
+                    display_name: disp("Netto")?,
+                    field_type: FieldType::Decimal,
+                    type_config: TypeConfig {
+                        decimal_scale: 2,
+                        ..TypeConfig::default()
+                    },
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_qty),
+                    api_name: api("qty")?,
+                    display_name: disp("Qty")?,
+                    field_type: FieldType::Integer,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+            ],
+        })))?
+        .table_id
+        .ok_or("t_orders")?;
+
+    let rel_id = RelationId::new_v7();
+    let c_customer_fk = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: Some(rel_id),
+        source_column_id: Some(c_customer_fk),
+        source_table_id: t_orders,
+        target_table_id: t_customers,
+        api_name: api("customer")?,
+        display_name: disp("Customer")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::Restrict,
+        reverse_api_name: Some(api("orders")?),
+        reverse_display_name: Some(disp("Orders")?),
+    })))?;
+
+    // Insert 1 customer + 1 order BEFORE adding formulas to verify AddColumn backfill!
+    let mut cv = BTreeMap::new();
+    cv.insert(c_cust_name, CellValue::Text("Acme".to_owned()));
+    cv.insert(c_cust_tax, CellValue::Decimal("1.19".parse()?));
+    let cust_id = db
+        .execute(Command::InsertRecord {
+            table_id: t_customers,
+            record_id: None,
+            values: cv,
+        })?
+        .record_id
+        .ok_or("cust_id")?;
+
+    let mut ov = BTreeMap::new();
+    ov.insert(c_customer_fk, CellValue::Relation(cust_id));
+    ov.insert(c_netto, CellValue::Decimal("100.00".parse()?));
+    ov.insert(c_qty, CellValue::Integer(2));
+    let ord_id = db
+        .execute(Command::InsertRecord {
+            table_id: t_orders,
+            record_id: None,
+            values: ov,
+        })?
+        .record_id
+        .ok_or("ord_id")?;
+
+    // 1. Add chained materialized formulas: `subtotal` and `gross` (1-hop `row.customer.tax_rate`)!
+    let c_subtotal = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_orders,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_subtotal),
+            api_name: api("subtotal")?,
+            display_name: disp("Subtotal")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dec(row.netto).mul(row.qty).round(2)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: Vec::new(),
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    let c_gross = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_orders,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_gross),
+            api_name: api("gross")?,
+            display_name: disp("Gross")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dec(row.subtotal).mul(row.customer.tax_rate).round(2)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: Vec::new(),
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    // Verify backfilled values: subtotal = 200.00, gross = 238.00!
+    let ord = db.get_record(t_orders, ord_id, false)?.ok_or("ord")?;
+    assert_eq!(
+        ord.values[&c_subtotal],
+        CellValue::Decimal("200.00".parse()?)
+    );
+    assert_eq!(ord.values[&c_gross], CellValue::Decimal("238.00".parse()?));
+
+    // Direct writes to a Formula column are rejected!
+    let mut bad_patch = BTreeMap::new();
+    bad_patch.insert(c_gross, CellValue::Decimal("999.00".parse()?));
+    assert!(matches!(
+        db.execute(Command::UpdateRecord {
+            table_id: t_orders,
+            record_id: ord_id,
+            patch: bad_patch,
+        }),
+        Err(StorageError::InvalidState {
+            code: "formula_column_read_only"
+        })
+    ));
+
+    // 2. Updating customer's `tax_rate` from 1.19 -> 1.07 propagates 1-hop cross-table to `orders.gross`!
+    let mut tax_patch = BTreeMap::new();
+    tax_patch.insert(c_cust_tax, CellValue::Decimal("1.07".parse()?));
+    db.execute(Command::UpdateRecord {
+        table_id: t_customers,
+        record_id: cust_id,
+        patch: tax_patch,
+    })?;
+    let ord_after_tax = db.get_record(t_orders, ord_id, false)?.ok_or("ord")?;
+    assert_eq!(
+        ord_after_tax.values[&c_gross],
+        CellValue::Decimal("214.00".parse()?)
+    );
+
+    // Undo restores customer tax_rate AND reverts cross-table `orders.gross` back to 238.00!
+    db.execute(Command::Undo)?;
+    let ord_after_undo = db.get_record(t_orders, ord_id, false)?.ok_or("ord")?;
+    assert_eq!(
+        ord_after_undo.values[&c_gross],
+        CellValue::Decimal("238.00".parse()?)
+    );
+
+    // 3. Runtime FormulaError (e.g. `netto = NULL` -> `dec(null)` throws) MUST NOT block save!
+    let mut null_patch = BTreeMap::new();
+    null_patch.insert(c_netto, CellValue::Null);
+    let warn_out = db.execute(Command::UpdateRecord {
+        table_id: t_orders,
+        record_id: ord_id,
+        patch: null_patch,
+    })?;
+    assert!(warn_out.soft_warnings >= 1);
+    let ord_err = db.get_record(t_orders, ord_id, false)?.ok_or("ord")?;
+    assert_eq!(ord_err.values[&c_subtotal], CellValue::Null);
+    assert!(
+        db.list_cell_issues(Some(t_orders))?
+            .iter()
+            .any(|i| i.issue_kind == IssueKind::FormulaError)
+    );
+    db.execute(Command::Undo)?;
+
+    // 4. Schema guards block archiving/renaming `netto` while referenced by `subtotal`!
+    assert!(matches!(
+        db.preview_schema_op(&SchemaOp::ArchiveColumn {
+            table_id: t_orders,
+            column_id: c_netto,
+        }),
+        Err(StorageError::InvalidState {
+            code: "column_referenced_by_formula"
+        })
+    ));
+    assert!(matches!(
+        db.execute(Command::Schema(Box::new(SchemaOp::RenameColumnApi {
+            table_id: t_orders,
+            column_id: c_netto,
+            new_api_name: api("net_amount")?,
+        }))),
+        Err(StorageError::InvalidState {
+            code: "column_referenced_by_formula"
+        })
+    ));
+
+    // 5. Stage-2 Action script: Untrusted blocked; Trusted commits atomically & rolls back on throw!
+    let sid_action = ScriptId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(sid_action),
+        table_id: Some(t_orders),
+        api_name: api("bump_order")?,
+        display_name: disp("Bump Order")?,
+        kind: ScriptKind::Action,
+        trigger_event: None,
+        source: r#"
+            const r = db.get("orders", input.id);
+            db.update("orders", input.id, { qty: r.qty + input.delta });
+            if (input.fail) { throw new Error("abort!"); }
+            return { new_qty: r.qty + input.delta };
+        "#
+        .to_owned(),
+        trust_state: ScriptTrust::Untrusted,
+        enabled: true,
+    })))?;
+
+    let qctx = QueryContext::new(0, IsoDate::new(2026, 12, 29)?, 0, Locale::En);
+    assert!(matches!(
+        db.run_action_script(
+            sid_action,
+            &serde_json::json!({ "id": ord_id.to_string(), "delta": 3, "fail": false }),
+            &qctx,
+            None,
+        ),
+        Err(StorageError::Script(
+            skra_script::ScriptError::UntrustedScript
+        ))
+    ));
+
+    db.execute(Command::Schema(Box::new(SchemaOp::SetScriptTrust {
+        script_id: sid_action,
+        trust_state: ScriptTrust::Trusted,
+    })))?;
+
+    // Failing action rolls back the `db.update` cleanly!
+    assert!(
+        db.run_action_script(
+            sid_action,
+            &serde_json::json!({ "id": ord_id.to_string(), "delta": 3, "fail": true }),
+            &qctx,
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        db.get_record(t_orders, ord_id, false)?.ok_or("ord")?.values[&c_qty],
+        CellValue::Integer(2)
+    );
+
+    // Succeeding action updates `qty` -> 5, recomputes `subtotal` -> 500.00 & `gross` -> 595.00, and is 1x Undoable!
+    let ret = db.run_action_script(
+        sid_action,
+        &serde_json::json!({ "id": ord_id.to_string(), "delta": 3, "fail": false }),
+        &qctx,
+        None,
+    )?;
+    assert_eq!(ret["new_qty"], 5);
+    assert_eq!(
+        db.get_record(t_orders, ord_id, false)?.ok_or("ord")?.values[&c_gross],
+        CellValue::Decimal("595.00".parse()?)
+    );
+    db.execute(Command::Undo)?;
+    assert_eq!(
+        db.get_record(t_orders, ord_id, false)?.ok_or("ord")?.values[&c_qty],
+        CellValue::Integer(2)
+    );
+
+    // 6. Trigger re-entrancy guard (infinite AfterUpdate self-trigger rolls back cleanly at depth 8)!
+    let sid_trig = ScriptId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(sid_trig),
+        table_id: Some(t_orders),
+        api_name: api("loop_trig")?,
+        display_name: disp("Loop Trigger")?,
+        kind: ScriptKind::Trigger,
+        trigger_event: Some(TriggerEvent::AfterUpdate),
+        source: r#"
+            const r = db.get("orders", input.record_id);
+            db.update("orders", input.record_id, { qty: r.qty + 1 });
+        "#
+        .to_owned(),
+        trust_state: ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+    let mut trig_patch = BTreeMap::new();
+    trig_patch.insert(c_qty, CellValue::Integer(10));
+    let loop_res = db.execute(Command::UpdateRecord {
+        table_id: t_orders,
+        record_id: ord_id,
+        patch: trig_patch,
+    });
+    assert!(matches!(
+        loop_res,
+        Err(StorageError::Script(
+            skra_script::ScriptError::TriggerReentrancyExceeded { .. }
+        ))
+    ));
+    // Transaction rolled back -> qty is still 2!
+    assert_eq!(
+        db.get_record(t_orders, ord_id, false)?.ok_or("ord")?.values[&c_qty],
+        CellValue::Integer(2)
+    );
+
+    // Archive trigger, verify database, and test v2 -> v3 engine migration!
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveScript {
+        script_id: sid_trig,
+    })))?;
+    assert!(db.verify()?.ok);
+    drop(db);
+
+    // Simulate a v2 bundle (no `_skra_scripts`, `user_version = 2`) and reopen to verify v2->v3 upgrade!
+    {
+        let raw = Connection::open(db_dir.join("data.sqlite"))?;
+        raw.execute_batch("DROP TABLE _skra_scripts; PRAGMA user_version = 2;")?;
+    }
+    let reopened = Database::open(&db_dir, StoragePolicy::default())?;
+    assert_eq!(reopened.db.manifest().format_version, 3);
+    assert!(reopened.db.verify()?.ok);
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m2b_redteam_storage_regressions() -> TestResult {
+    use skra_model::{
+        FormulaConfig, FormulaResultType, Locale, QueryContext, ScriptId, ScriptKind, ScriptTrust,
+        TriggerEvent,
+    };
+
+    let tmp = TempDir::new()?;
+    let db = Database::create(tmp.path().join("m2b_rt"), &CreateConfig::new("M2bRedTeam"))?;
+
+    // Tables: parents, children (1:N SetNull -> parents), tags (M:N <-> parents), audit_log.
+    let c_p_name = ColumnId::new_v7();
+    let c_p_price = ColumnId::new_v7();
+    let t_parents = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("parents")?,
+            display_name: disp("Parents")?,
+            description: String::new(),
+            columns: vec![
+                ColumnSpec {
+                    column_id: Some(c_p_name),
+                    api_name: api("name")?,
+                    display_name: disp("Name")?,
+                    field_type: FieldType::Text,
+                    type_config: TypeConfig::default(),
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+                ColumnSpec {
+                    column_id: Some(c_p_price),
+                    api_name: api("price")?,
+                    display_name: disp("Price")?,
+                    field_type: FieldType::Decimal,
+                    type_config: TypeConfig {
+                        decimal_scale: 2,
+                        ..TypeConfig::default()
+                    },
+                    constraints: ColumnConstraints::default(),
+                    default_value: None,
+                },
+            ],
+        })))?
+        .table_id
+        .ok_or("t_parents")?;
+
+    let c_c_note = ColumnId::new_v7();
+    let t_children = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("children")?,
+            display_name: disp("Children")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_c_note),
+                api_name: api("note")?,
+                display_name: disp("Note")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("t_children")?;
+
+    let c_t_label = ColumnId::new_v7();
+    let t_tags = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("tags")?,
+            display_name: disp("Tags")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_t_label),
+                api_name: api("label")?,
+                display_name: disp("Label")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("t_tags")?;
+
+    let c_a_msg = ColumnId::new_v7();
+    let t_audit = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("audit")?,
+            display_name: disp("Audit")?,
+            description: String::new(),
+            columns: vec![ColumnSpec {
+                column_id: Some(c_a_msg),
+                api_name: api("msg")?,
+                display_name: disp("Msg")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            }],
+        })))?
+        .table_id
+        .ok_or("t_audit")?;
+
+    let c_fk = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+        relation_id: None,
+        source_column_id: Some(c_fk),
+        source_table_id: t_children,
+        target_table_id: t_parents,
+        api_name: api("parent")?,
+        display_name: disp("Parent")?,
+        kind: RelationKind::Reference1ToN,
+        on_delete: OnDeletePolicy::SetNull,
+        reverse_api_name: Some(api("kids")?),
+        reverse_display_name: Some(disp("Kids")?),
+    })))?;
+
+    let rel_mn = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateRelation {
+            relation_id: None,
+            source_column_id: None,
+            source_table_id: t_parents,
+            target_table_id: t_tags,
+            api_name: api("tags")?,
+            display_name: disp("Tags")?,
+            kind: RelationKind::ManyToMany,
+            on_delete: OnDeletePolicy::Cascade,
+            reverse_api_name: Some(api("tagged_parents")?),
+            reverse_display_name: Some(disp("Tagged Parents")?),
+        })))?
+        .relation_id
+        .ok_or("rel_mn")?;
+
+    // Materialized formulas:
+    // - children.parent_price = row.parent ? row.parent.price : dec(0)
+    // - parents.kid_count = rel.kids.length
+    // - parents.tag_count = rel.tags.length
+    // - parents.price_tax = dec(row.price).mul("1.10").round(2)
+    let c_child_f = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_children,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_child_f),
+            api_name: api("parent_price")?,
+            display_name: disp("Parent Price")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "row.parent ? row.parent.price : dec(0)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    let c_parent_kids = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_parents,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_parent_kids),
+            api_name: api("kid_count")?,
+            display_name: disp("Kid Count")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "rel.kids.length".to_owned(),
+                    result_type: FormulaResultType::Integer,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    let c_parent_tags = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_parents,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_parent_tags),
+            api_name: api("tag_count")?,
+            display_name: disp("Tag Count")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "rel.tags.length".to_owned(),
+                    result_type: FormulaResultType::Integer,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    let c_parent_tax = ColumnId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::AddColumn {
+        table_id: t_parents,
+        column: Box::new(ColumnSpec {
+            column_id: Some(c_parent_tax),
+            api_name: api("price_tax")?,
+            display_name: disp("Price Tax")?,
+            field_type: FieldType::Formula,
+            type_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "dec(row.price).mul('1.10').round(2)".to_owned(),
+                    result_type: FormulaResultType::Decimal,
+                    decimal_scale: 2,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }),
+    })))?;
+
+    // [C4] Disallow ChangeColumnType to/from FieldType::Formula!
+    assert!(matches!(
+        db.execute(Command::Schema(Box::new(SchemaOp::ChangeColumnType {
+            table_id: t_parents,
+            column_id: c_parent_tax,
+            new_type: FieldType::Text,
+            new_config: TypeConfig::default(),
+        }))),
+        Err(StorageError::InvalidState {
+            code: "cannot_change_formula_column_type"
+        })
+    ));
+    assert!(matches!(
+        db.execute(Command::Schema(Box::new(SchemaOp::ChangeColumnType {
+            table_id: t_parents,
+            column_id: c_p_name,
+            new_type: FieldType::Formula,
+            new_config: TypeConfig {
+                formula: Some(FormulaConfig {
+                    source: "'x'".to_owned(),
+                    result_type: FormulaResultType::Text,
+                    decimal_scale: 0,
+                    volatile: false,
+                    dependencies: vec![],
+                }),
+                ..TypeConfig::default()
+            },
+        }))),
+        Err(StorageError::InvalidState {
+            code: "cannot_change_formula_column_type"
+        })
+    ));
+
+    // Seed parents p1 (10.00), p2 (20.00), tag1, child1 -> p1.
+    let mut p1v = BTreeMap::new();
+    p1v.insert(c_p_name, CellValue::Text("P1".to_owned()));
+    p1v.insert(c_p_price, CellValue::Decimal("10.00".parse()?));
+    let p1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_parents,
+            record_id: None,
+            values: p1v,
+        })?
+        .record_id
+        .ok_or("p1")?;
+
+    let mut p2v = BTreeMap::new();
+    p2v.insert(c_p_name, CellValue::Text("P2".to_owned()));
+    p2v.insert(c_p_price, CellValue::Decimal("20.00".parse()?));
+    let p2 = db
+        .execute(Command::InsertRecord {
+            table_id: t_parents,
+            record_id: None,
+            values: p2v,
+        })?
+        .record_id
+        .ok_or("p2")?;
+
+    let mut tv = BTreeMap::new();
+    tv.insert(c_t_label, CellValue::Text("VIP".to_owned()));
+    let tag1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_tags,
+            record_id: None,
+            values: tv,
+        })?
+        .record_id
+        .ok_or("tag1")?;
+
+    db.execute(Command::LinkRecords {
+        relation_id: rel_mn,
+        source_id: p2,
+        target_id: tag1,
+        sort_order: 0,
+    })?;
+    assert_eq!(
+        db.get_record(t_parents, p2, false)?.ok_or("p2")?.values[&c_parent_tags],
+        CellValue::Integer(1)
+    );
+
+    let mut cv = BTreeMap::new();
+    cv.insert(c_c_note, CellValue::Text("C1".to_owned()));
+    cv.insert(c_fk, CellValue::Relation(p1));
+    let child1 = db
+        .execute(Command::InsertRecord {
+            table_id: t_children,
+            record_id: None,
+            values: cv,
+        })?
+        .record_id
+        .ok_or("child1")?;
+    assert_eq!(
+        db.get_record(t_children, child1, false)?
+            .ok_or("c1")?
+            .values[&c_child_f],
+        CellValue::Decimal("10.00".parse()?)
+    );
+    assert_eq!(
+        db.get_record(t_parents, p1, false)?.ok_or("p1")?.values[&c_parent_kids],
+        CellValue::Integer(1)
+    );
+
+    // [L1] Readable SQLite VIEW divides materialized Decimal formula by 10^scale (11.0, not 1100)!
+    let view_val: f64 = db.with_reader(|conn| {
+        Ok(conn.query_row(
+            "SELECT \"Price Tax\" FROM \"Parents\" WHERE \"Name\" = 'P1'",
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert!((view_val - 11.0).abs() < 1e-6);
+
+    // [H1] Reassign child1 FK p1 -> p2, then Undo: p2.kid_count MUST drop back to 0!
+    let mut fk_patch = BTreeMap::new();
+    fk_patch.insert(c_fk, CellValue::Relation(p2));
+    db.execute(Command::UpdateRecord {
+        table_id: t_children,
+        record_id: child1,
+        patch: fk_patch,
+    })?;
+    assert_eq!(
+        db.get_record(t_parents, p1, false)?.ok_or("p1")?.values[&c_parent_kids],
+        CellValue::Integer(0)
+    );
+    assert_eq!(
+        db.get_record(t_parents, p2, false)?.ok_or("p2")?.values[&c_parent_kids],
+        CellValue::Integer(1)
+    );
+    db.execute(Command::Undo)?;
+    assert_eq!(
+        db.get_record(t_parents, p1, false)?.ok_or("p1")?.values[&c_parent_kids],
+        CellValue::Integer(1)
+    );
+    assert_eq!(
+        db.get_record(t_parents, p2, false)?.ok_or("p2")?.values[&c_parent_kids],
+        CellValue::Integer(0)
+    );
+
+    // [C2] + [M3]: AfterUpdate trigger on `children`, then soft-delete `p1` (SetNull) and `tag1` (M:N):
+    // - child1.parent_price recomputes to 0.00 AND AfterUpdate trigger writes to `audit`!
+    // - p2.tag_count recomputes from 1 to 0!
+    let sid_child_upd = ScriptId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(sid_child_upd),
+        table_id: Some(t_children),
+        api_name: api("on_child_upd")?,
+        display_name: disp("On Child Update")?,
+        kind: ScriptKind::Trigger,
+        trigger_event: Some(TriggerEvent::AfterUpdate),
+        source: "db.insert('audit', { msg: 'child_updated:' + input.record_id });".to_owned(),
+        trust_state: ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+    // [M2] Creating a script fences undo history!
+    assert!(matches!(
+        db.execute(Command::Undo),
+        Err(StorageError::EmptyHistory { direction: "undo" })
+    ));
+
+    db.execute(Command::SoftDeleteRecord {
+        table_id: t_parents,
+        record_id: p1,
+    })?;
+    assert_eq!(
+        db.get_record(t_children, child1, false)?
+            .ok_or("c1")?
+            .values[&c_child_f],
+        CellValue::Decimal("0.00".parse()?)
+    );
+    let audit_rows: i64 = db.with_reader(|conn| {
+        let tbl = db
+            .catalog()?
+            .tables
+            .into_iter()
+            .find(|t| t.id == t_audit)
+            .ok_or(StorageError::TableNotFound(t_audit))?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM \"{}\" WHERE _deleted_at IS NULL",
+                tbl.physical_name
+            ),
+            [],
+            |r| r.get(0),
+        )?)
+    })?;
+    assert_eq!(audit_rows, 1);
+
+    db.execute(Command::SoftDeleteRecord {
+        table_id: t_tags,
+        record_id: tag1,
+    })?;
+    assert_eq!(
+        db.get_record(t_parents, p2, false)?.ok_or("p2")?.values[&c_parent_tags],
+        CellValue::Integer(0)
+    );
+
+    // [C3] Caught error in `TxScriptHost` (`try { db.softDelete(...) } catch (e) {}`) rolls back
+    // failed host op via SAVEPOINT so partial mutations never leak!
+    let sid_savepoint = ScriptId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(sid_savepoint),
+        table_id: None,
+        api_name: api("try_catch_host")?,
+        display_name: disp("Try Catch Host")?,
+        kind: ScriptKind::Action,
+        trigger_event: None,
+        source: r#"
+            try { db.insert("audit", { unknown_col: "boom" }); } catch (_) {}
+            const okId = db.insert("audit", { msg: "clean_after_catch" });
+            return { okId };
+        "#
+        .to_owned(),
+        trust_state: ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+    let qctx = QueryContext::new(
+        1_798_502_400_000,
+        IsoDate::new(2026, 12, 29)?,
+        0,
+        Locale::En,
+    );
+    let act_out = db.run_action_script(sid_savepoint, &serde_json::Value::Null, &qctx, None)?;
+    assert!(act_out["okId"].is_string());
+
+    // [H3] ArchiveColumn + RestoreColumn re-validates and backfills formula!
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveColumn {
+        table_id: t_parents,
+        column_id: c_parent_tax,
+    })))?;
+    let mut p2_price_patch = BTreeMap::new();
+    p2_price_patch.insert(c_p_price, CellValue::Decimal("50.00".parse()?));
+    db.execute(Command::UpdateRecord {
+        table_id: t_parents,
+        record_id: p2,
+        patch: p2_price_patch,
+    })?;
+    db.execute(Command::Schema(Box::new(SchemaOp::RestoreColumn {
+        table_id: t_parents,
+        column_id: c_parent_tax,
+    })))?;
+    // 50.00 * 1.10 = 55.00 backfilled automatically on RestoreColumn!
+    assert_eq!(
+        db.get_record(t_parents, p2, false)?.ok_or("p2")?.values[&c_parent_tax],
+        CellValue::Decimal("55.00".parse()?)
+    );
+
+    // [C1] PurgeTable succeeds cleanly even when the archived table owns scripts!
+    let t_temp = db
+        .execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+            table_id: None,
+            api_name: api("temp_scripted")?,
+            display_name: disp("Temp Scripted")?,
+            description: String::new(),
+            columns: vec![],
+        })))?
+        .table_id
+        .ok_or("t_temp")?;
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: None,
+        table_id: Some(t_temp),
+        api_name: api("temp_trig")?,
+        display_name: disp("Temp Trig")?,
+        kind: ScriptKind::Trigger,
+        trigger_event: Some(TriggerEvent::AfterInsert),
+        source: "return null;".to_owned(),
+        trust_state: ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::ArchiveTable {
+        table_id: t_temp,
+    })))?;
+    db.execute(Command::Schema(Box::new(SchemaOp::PurgeTable {
+        table_id: t_temp,
+        confirm_irreversible: true,
+    })))?;
+
+    assert!(db.verify()?.ok);
+    Ok(())
+}

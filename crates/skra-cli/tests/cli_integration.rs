@@ -294,5 +294,39 @@ fn cli_wave2_query_hint_exit_code_and_backup_readonly() -> TestResult {
         "skra query must exit non-zero on quick-filter parse hints"
     );
 
+    // Re-plant sentinel after read-write `Database::open` so we verify `schema types` is read-only!
+    std::fs::write(&sentinel, b"active")?;
+
+    // `skra schema types <dir>` emits deterministic `.d.ts` strictly read-only!
+    let dts_out = Command::new(bin)
+        .args(["schema", "types", &db_dir.to_string_lossy()])
+        .output()?;
+    assert!(
+        dts_out.status.success(),
+        "schema types failed: {}",
+        String::from_utf8_lossy(&dts_out.stderr)
+    );
+    let dts_str = String::from_utf8(dts_out.stdout)?;
+    assert!(dts_str.contains("export interface NotesRow"));
+    assert!(dts_str.contains("export interface SkraDecimal"));
+    assert!(dts_str.contains("export interface SkraTableMap"));
+    assert!(
+        sentinel.exists(),
+        "schema types must stay strictly read-only"
+    );
+
+    let out_file = tmp.path().join("skra.d.ts");
+    let dts_file_cmd = Command::new(bin)
+        .args([
+            "schema",
+            "types",
+            &db_dir.to_string_lossy(),
+            "--out",
+            &out_file.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(dts_file_cmd.status.success());
+    assert_eq!(std::fs::read_to_string(&out_file)?, dts_str);
+
     Ok(())
 }

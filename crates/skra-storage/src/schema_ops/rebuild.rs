@@ -116,6 +116,10 @@ pub(super) fn apply_rebuild_schema_op(
                 new_config,
                 &mut preview,
             )?;
+            let fw = crate::formulas::backfill_dependent_formulas_for_column(
+                &tx, *table_id, *column_id, true,
+            )?;
+            extra_soft_warnings = extra_soft_warnings.saturating_add(fw);
             (Some(*table_id), Some(*column_id), None)
         }
         SchemaOp::PurgeColumn {
@@ -169,6 +173,10 @@ pub(super) fn apply_rebuild_schema_op(
             }
             tx.execute(
                 "DELETE FROM _skra_cell_issues WHERE table_id = ?1",
+                params![table_id.as_bytes().as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM _skra_scripts WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
             )?;
             tx.execute(
@@ -262,6 +270,11 @@ fn rebuild_for_type_change(
     if is_relation_field(old_col.field_type) || is_relation_field(new_type) {
         return Err(StorageError::InvalidState {
             code: "use_relation_ops_for_relations",
+        });
+    }
+    if old_col.field_type == FieldType::Formula || new_type == FieldType::Formula {
+        return Err(StorageError::InvalidState {
+            code: "cannot_change_formula_column_type",
         });
     }
     validate_type_config(new_type, new_config)?;

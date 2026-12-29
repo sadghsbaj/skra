@@ -1,11 +1,11 @@
 //! Recursive soft-delete cascade closure, referential policies, and record restoration.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use skra_model::{
-    CellValue, CommandOutcome, Enforcement, IssueKind, IssueSeverity, OnDeletePolicy, RecordId,
-    RelationDef, RelationKind, TableId, ValidationCode, ValidationIssue,
+    CellValue, ColumnId, CommandOutcome, Enforcement, IssueKind, IssueSeverity, OnDeletePolicy,
+    RecordId, RelationDef, RelationKind, TableId, ValidationCode, ValidationIssue,
 };
 
 use super::get_record;
@@ -19,46 +19,24 @@ use crate::ddl::quote_ident;
 use crate::error::StorageError;
 use crate::undo::{SavedCellIssue, UndoAction, record_undo_tx};
 
-/// (`Restrict`, `SetNull`, `Cascade`), preserving `Quarantine` values and recording full Undo.
+/// Soft-deletes a record enforcing all referential policies (`Restrict`, `SetNull`, `Cascade`),
+/// preserving `Quarantine` values, recomputing cross-table formulas, firing trusted
+/// `AfterSoftDelete` triggers, and recording full Undo.
 pub(crate) fn soft_delete_record(
     conn: &mut Connection,
     table_id: TableId,
     record_id: RecordId,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let table = catalog::load_table(&tx, table_id)?;
-    if table.archived_at.is_some() {
-        return Err(StorageError::InvalidState {
-            code: "table_is_archived",
-        });
-    }
-    let _ = get_record(&tx, table_id, record_id, false)?.ok_or(StorageError::RecordNotFound {
-        table_id,
-        record_id,
-    })?;
-
-    // Phase 1: Compute the complete transitive `Cascade` closure up front so diamond
-    // graphs with mixed `Cascade` + `Restrict` edges evaluate deterministically regardless
-    // of relation creation order.
-    let rels = catalog::load_all_relations(&tx)?;
-    let cascade_set = collect_cascade_closure(&tx, &rels, table_id, record_id)?;
-
-    // Phase 2: Execute referential rules & soft-deletes using `cascade_set`.
-    let mut visited: HashSet<(TableId, RecordId)> = HashSet::new();
     let mut forward_actions: Vec<UndoAction> = Vec::new();
     let mut inverse_actions: Vec<UndoAction> = Vec::new();
-    let mut soft_warnings_created: u64 = 0;
-
-    soft_delete_recursive(
+    let soft_warnings_created = soft_delete_record_in_tx(
         &tx,
-        &rels,
-        &cascade_set,
         table_id,
         record_id,
-        &mut visited,
         &mut forward_actions,
         &mut inverse_actions,
-        &mut soft_warnings_created,
+        0,
     )?;
 
     // Reverse inverse order so parent records are restored BEFORE child FK/link/issue restorations.
@@ -81,6 +59,130 @@ pub(crate) fn soft_delete_record(
         soft_warnings: soft_warnings_created,
         schema_impact: None,
     })
+}
+
+/// Soft-deletes a record inside an active SQLite transaction (shared with Stage-2 script host).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn soft_delete_record_in_tx(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+    forward_actions: &mut Vec<UndoAction>,
+    inverse_actions: &mut Vec<UndoAction>,
+    trigger_depth: usize,
+) -> Result<u64, StorageError> {
+    let table = catalog::load_table(tx, table_id)?;
+    if table.archived_at.is_some() {
+        return Err(StorageError::InvalidState {
+            code: "table_is_archived",
+        });
+    }
+    let _ = get_record(tx, table_id, record_id, false)?.ok_or(StorageError::RecordNotFound {
+        table_id,
+        record_id,
+    })?;
+
+    // Phase 1: Compute the complete transitive `Cascade` closure up front so diamond
+    // graphs with mixed `Cascade` + `Restrict` edges evaluate deterministically regardless
+    // of relation creation order.
+    let rels = catalog::load_all_relations(tx)?;
+    let cascade_set = collect_cascade_closure(tx, &rels, table_id, record_id)?;
+
+    // Phase 2: Execute referential rules & soft-deletes using `cascade_set`.
+    let mut visited: HashSet<(TableId, RecordId)> = HashSet::new();
+    let mut set_null_children: Vec<(TableId, RecordId, ColumnId)> = Vec::new();
+    let mut unlinked_mn_peers: HashMap<(TableId, RecordId), Vec<(TableId, RecordId)>> =
+        HashMap::new();
+    let mut soft_warnings_created: u64 = 0;
+
+    soft_delete_recursive(
+        tx,
+        &rels,
+        &cascade_set,
+        table_id,
+        record_id,
+        &mut visited,
+        &mut set_null_children,
+        &mut unlinked_mn_peers,
+        forward_actions,
+        inverse_actions,
+        &mut soft_warnings_created,
+    )?;
+
+    // Recompute local & cross-table materialized formulas + FTS5 on SetNull child rows.
+    let mut updated_children: Vec<(TableId, RecordId)> = Vec::new();
+    let mut seen_updated_children: HashSet<(TableId, RecordId)> = HashSet::new();
+    for &(child_tbl, child_rid, fk_col) in &set_null_children {
+        if visited.contains(&(child_tbl, child_rid)) {
+            continue;
+        }
+        let (lw, lchanged) = crate::formulas::recompute_record_formulas(
+            tx,
+            child_tbl,
+            child_rid,
+            Some(&[fk_col]),
+            None,
+        )?;
+        let cw = crate::formulas::recompute_cross_table_formulas(
+            tx,
+            child_tbl,
+            child_rid,
+            Some(&[fk_col]),
+            &[],
+        )?;
+        soft_warnings_created = soft_warnings_created.saturating_add(lw).saturating_add(cw);
+        if lchanged {
+            crate::fts::upsert_record_fts(tx, child_tbl, child_rid)?;
+        }
+        if seen_updated_children.insert((child_tbl, child_rid)) {
+            updated_children.push((child_tbl, child_rid));
+        }
+    }
+
+    for &(vtbl, vrid) in &visited {
+        let extra_peers: Vec<(TableId, RecordId)> = unlinked_mn_peers
+            .get(&(vtbl, vrid))
+            .map(|peers| {
+                peers
+                    .iter()
+                    .copied()
+                    .filter(|p| !visited.contains(p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cw =
+            crate::formulas::recompute_cross_table_formulas(tx, vtbl, vrid, None, &extra_peers)?;
+        soft_warnings_created = soft_warnings_created.saturating_add(cw);
+    }
+
+    // Fire AfterUpdate triggers on surviving SetNull children, then AfterSoftDelete on deleted rows.
+    for &(child_tbl, child_rid) in &updated_children {
+        crate::script_host::fire_record_triggers(
+            tx,
+            child_tbl,
+            child_rid,
+            skra_model::TriggerEvent::AfterUpdate,
+            forward_actions,
+            inverse_actions,
+            &mut soft_warnings_created,
+            trigger_depth,
+        )?;
+    }
+
+    for &(vtbl, vrid) in &visited {
+        crate::script_host::fire_record_triggers(
+            tx,
+            vtbl,
+            vrid,
+            skra_model::TriggerEvent::AfterSoftDelete,
+            forward_actions,
+            inverse_actions,
+            &mut soft_warnings_created,
+            trigger_depth,
+        )?;
+    }
+
+    Ok(soft_warnings_created)
 }
 
 /// Phase 1 BFS collecting every `(TableId, RecordId)` reachable via active `Cascade` edges.
@@ -136,6 +238,8 @@ fn soft_delete_recursive(
     table_id: TableId,
     record_id: RecordId,
     visited: &mut HashSet<(TableId, RecordId)>,
+    set_null_children: &mut Vec<(TableId, RecordId, ColumnId)>,
+    unlinked_mn_peers: &mut HashMap<(TableId, RecordId), Vec<(TableId, RecordId)>>,
     forward_actions: &mut Vec<UndoAction>,
     inverse_actions: &mut Vec<UndoAction>,
     soft_warnings_created: &mut u64,
@@ -267,6 +371,11 @@ fn soft_delete_recursive(
                                 record_id: child_id,
                                 values: restore_patch,
                             });
+                            set_null_children.push((
+                                rel.source_table_id,
+                                child_id,
+                                rel.source_column_id,
+                            ));
                         }
                     }
                     OnDeletePolicy::Cascade => {
@@ -279,6 +388,8 @@ fn soft_delete_recursive(
                                 rel.source_table_id,
                                 child_id,
                                 visited,
+                                set_null_children,
+                                unlinked_mn_peers,
                                 forward_actions,
                                 inverse_actions,
                                 soft_warnings_created,
@@ -309,6 +420,18 @@ fn soft_delete_recursive(
         )?;
         for (src_id, dst_id, sort_order) in links {
             apply_unlink_raw(tx, rel.id, src_id, dst_id)?;
+            if rel.source_table_id == table_id && src_id == record_id {
+                unlinked_mn_peers
+                    .entry((table_id, record_id))
+                    .or_default()
+                    .push((rel.target_table_id, dst_id));
+            }
+            if rel.target_table_id == table_id && dst_id == record_id {
+                unlinked_mn_peers
+                    .entry((table_id, record_id))
+                    .or_default()
+                    .push((rel.source_table_id, src_id));
+            }
             forward_actions.push(UndoAction::UnlinkRaw {
                 relation_id: rel.id,
                 source_id: src_id,
@@ -481,6 +604,11 @@ pub(crate) fn restore_record(
     ];
 
     let tx_id = record_undo_tx(&tx, "record.restore", &forward, &inverse)?;
+    let (local_fw, _) =
+        crate::formulas::recompute_record_formulas(&tx, table_id, record_id, None, None)?;
+    let cross_fw =
+        crate::formulas::recompute_cross_table_formulas(&tx, table_id, record_id, None, &[])?;
+    crate::fts::upsert_record_fts(&tx, table_id, record_id)?;
     tx.commit()?;
 
     Ok(CommandOutcome {
@@ -489,7 +617,7 @@ pub(crate) fn restore_record(
         column_id: None,
         relation_id: None,
         record_id: Some(record_id),
-        soft_warnings: soft_count,
+        soft_warnings: soft_count.saturating_add(local_fw).saturating_add(cross_fw),
         schema_impact: None,
     })
 }

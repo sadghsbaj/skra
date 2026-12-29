@@ -4,7 +4,7 @@ mod cascade;
 mod links;
 mod validation;
 
-pub(crate) use cascade::{restore_record, soft_delete_record};
+pub(crate) use cascade::{restore_record, soft_delete_record, soft_delete_record_in_tx};
 pub(crate) use links::{
     apply_link_raw, apply_patch_raw, apply_restore_raw, apply_soft_delete_raw, apply_unlink_raw,
     link_records, list_linked_targets, unlink_records,
@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, TransactionBehavior, params};
 use skra_model::{
-    CellValue, ColumnDef, ColumnId, CommandOutcome, Enforcement, Record, RecordId, SyncOpKind,
-    TableId, ValidationCode, ValidationIssue,
+    CellValue, ColumnDef, ColumnId, CommandOutcome, Enforcement, FieldType, Record, RecordId,
+    SyncOpKind, TableId, ValidationCode, ValidationIssue,
 };
 
 use crate::catalog::{self, now_ms};
@@ -138,8 +138,8 @@ pub(super) fn decode_record_row(
     })
 }
 
-/// Inserts a new record, applying column defaults, hard/soft constraints, Undo, and OpLog.
-#[allow(clippy::too_many_lines)]
+/// Inserts a new record, applying column defaults, hard/soft constraints, formulas, triggers,
+/// Undo, and OpLog.
 pub(crate) fn insert_record(
     conn: &mut Connection,
     table_id: TableId,
@@ -147,13 +147,50 @@ pub(crate) fn insert_record(
     values: &BTreeMap<ColumnId, CellValue>,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let table = catalog::load_table(&tx, table_id)?;
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
+    let (rid, soft_warnings) = insert_record_in_tx(
+        &tx,
+        table_id,
+        record_id,
+        values,
+        &mut forward,
+        &mut inverse,
+        0,
+    )?;
+    inverse.reverse();
+    let tx_id = record_undo_tx(&tx, "record.insert", &forward, &inverse)?;
+    tx.commit()?;
+    Ok(CommandOutcome {
+        tx_id: Some(tx_id),
+        table_id: Some(table_id),
+        column_id: None,
+        relation_id: None,
+        record_id: Some(rid),
+        soft_warnings,
+        schema_impact: None,
+    })
+}
+
+/// Inserts a new record inside an active SQLite transaction, appending Undo actions and firing
+/// trusted `AfterInsert` triggers with re-entrancy depth tracking.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn insert_record_in_tx(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: Option<RecordId>,
+    values: &BTreeMap<ColumnId, CellValue>,
+    forward_out: &mut Vec<UndoAction>,
+    inverse_out: &mut Vec<UndoAction>,
+    trigger_depth: usize,
+) -> Result<(RecordId, u64), StorageError> {
+    let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
         });
     }
-    let cols = active_physical_columns(&tx, table_id)?;
+    let cols = active_physical_columns(tx, table_id)?;
     let rid = record_id.unwrap_or_else(RecordId::new_v7);
     let ts = now_ms();
 
@@ -178,12 +215,18 @@ pub(crate) fn insert_record(
         }]));
     }
 
-    // Ensure every caller-supplied column exists and is active.
-    for col_id in values.keys() {
-        if !cols.iter().any(|c| &c.id == col_id) {
-            return Err(StorageError::ColumnNotFound {
+    // Ensure every caller-supplied column exists, is active, and is not a read-only Formula/Rollup.
+    for (col_id, val) in values {
+        let col = cols
+            .iter()
+            .find(|c| &c.id == col_id)
+            .ok_or(StorageError::ColumnNotFound {
                 table_id,
                 column_id: *col_id,
+            })?;
+        if matches!(col.field_type, FieldType::Formula | FieldType::Rollup) && !val.is_null() {
+            return Err(StorageError::InvalidState {
+                code: "formula_column_read_only",
             });
         }
     }
@@ -200,7 +243,7 @@ pub(crate) fn insert_record(
     }
 
     let (encoded_vals, soft_warnings) =
-        validate_and_encode_row(&tx, &table, &cols, rid, &effective)?;
+        validate_and_encode_row(tx, &table, &cols, rid, &effective)?;
 
     let mut col_names = vec![
         "_id".to_owned(),
@@ -227,14 +270,14 @@ pub(crate) fn insert_record(
     );
     tx.execute(&insert_sql, rusqlite::params_from_iter(sql_params.iter()))?;
 
-    let soft_count = u64::try_from(soft_warnings.len()).unwrap_or(0);
+    let mut soft_count = u64::try_from(soft_warnings.len()).unwrap_or(0);
     let saved_warnings: Vec<SavedCellIssue> = soft_warnings
         .into_iter()
         .map(|w| w.into_saved(table_id, rid))
         .collect();
     for issue in &saved_warnings {
         catalog::upsert_cell_issue(
-            &tx,
+            tx,
             issue.table_id,
             issue.record_id,
             issue.column_id,
@@ -246,7 +289,7 @@ pub(crate) fn insert_record(
     }
 
     catalog::record_sync_op(
-        &tx,
+        tx,
         SyncOpKind::RecordInsert,
         Some(table_id),
         Some(rid),
@@ -256,7 +299,7 @@ pub(crate) fn insert_record(
     for (col_id, val) in &effective {
         if !val.is_null() {
             catalog::record_sync_op(
-                &tx,
+                tx,
                 SyncOpKind::CellSet,
                 Some(table_id),
                 Some(rid),
@@ -266,12 +309,13 @@ pub(crate) fn insert_record(
         }
     }
 
-    let mut forward = vec![UndoAction::RestoreRecord {
+    // Push in forward order; caller reverses `inverse_out` once at top-level commit.
+    forward_out.push(UndoAction::RestoreRecord {
         table_id,
         record_id: rid,
-    }];
+    });
     if !saved_warnings.is_empty() {
-        forward.push(UndoAction::ReplaceCellIssues {
+        forward_out.push(UndoAction::ReplaceCellIssues {
             table_id,
             record_id: rid,
             column_id: None,
@@ -279,38 +323,40 @@ pub(crate) fn insert_record(
             issues: saved_warnings,
         });
     }
-    let inverse = vec![
-        UndoAction::ReplaceCellIssues {
-            table_id,
-            record_id: rid,
-            column_id: None,
-            preserve_quarantine: true,
-            issues: Vec::new(),
-        },
-        UndoAction::SoftDeleteRaw {
-            table_id,
-            record_id: rid,
-        },
-    ];
-
-    let tx_id = record_undo_tx(&tx, "record.insert", &forward, &inverse)?;
-    fts::upsert_record_fts(&tx, table_id, rid)?;
-
-    tx.commit()?;
-    Ok(CommandOutcome {
-        tx_id: Some(tx_id),
-        table_id: Some(table_id),
+    inverse_out.push(UndoAction::SoftDeleteRaw {
+        table_id,
+        record_id: rid,
+    });
+    inverse_out.push(UndoAction::ReplaceCellIssues {
+        table_id,
+        record_id: rid,
         column_id: None,
-        relation_id: None,
-        record_id: Some(rid),
-        soft_warnings: soft_count,
-        schema_impact: None,
-    })
+        preserve_quarantine: true,
+        issues: Vec::new(),
+    });
+
+    let (local_fw, _) = crate::formulas::recompute_record_formulas(tx, table_id, rid, None, None)?;
+    let cross_fw = crate::formulas::recompute_cross_table_formulas(tx, table_id, rid, None, &[])?;
+    soft_count = soft_count.saturating_add(local_fw).saturating_add(cross_fw);
+    fts::upsert_record_fts(tx, table_id, rid)?;
+
+    crate::script_host::fire_record_triggers(
+        tx,
+        table_id,
+        rid,
+        skra_model::TriggerEvent::AfterInsert,
+        forward_out,
+        inverse_out,
+        &mut soft_count,
+        trigger_depth,
+    )?;
+
+    Ok((rid, soft_count))
 }
 
 /// Updates one or more cells on an active record, preserving prior cell issues/quarantine in
-/// Undo, clearing resolved stale Soft Unique warnings on peer records, and recording OpLog.
-#[allow(clippy::too_many_lines)]
+/// Undo, clearing resolved stale Soft Unique warnings on peer records, recomputing formulas,
+/// firing trusted `AfterUpdate` triggers, and recording OpLog.
 pub(crate) fn update_record(
     conn: &mut Connection,
     table_id: TableId,
@@ -318,19 +364,55 @@ pub(crate) fn update_record(
     patch: &BTreeMap<ColumnId, CellValue>,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let table = catalog::load_table(&tx, table_id)?;
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
+    let soft_warnings = update_record_in_tx(
+        &tx,
+        table_id,
+        record_id,
+        patch,
+        &mut forward,
+        &mut inverse,
+        0,
+    )?;
+    inverse.reverse();
+    let tx_id = record_undo_tx(&tx, "record.update", &forward, &inverse)?;
+    tx.commit()?;
+    Ok(CommandOutcome {
+        tx_id: Some(tx_id),
+        table_id: Some(table_id),
+        column_id: None,
+        relation_id: None,
+        record_id: Some(record_id),
+        soft_warnings,
+        schema_impact: None,
+    })
+}
+
+/// Updates one or more cells on an active record inside an active SQLite transaction.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn update_record_in_tx(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+    patch: &BTreeMap<ColumnId, CellValue>,
+    forward_actions: &mut Vec<UndoAction>,
+    inverse_actions: &mut Vec<UndoAction>,
+    trigger_depth: usize,
+) -> Result<u64, StorageError> {
+    let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
         });
     }
     let existing =
-        get_record(&tx, table_id, record_id, false)?.ok_or(StorageError::RecordNotFound {
+        get_record(tx, table_id, record_id, false)?.ok_or(StorageError::RecordNotFound {
             table_id,
             record_id,
         })?;
 
-    let cols = active_physical_columns(&tx, table_id)?;
+    let cols = active_physical_columns(tx, table_id)?;
     let mut patched_cols: Vec<ColumnDef> = Vec::with_capacity(patch.len());
     let mut canonical_patch: BTreeMap<ColumnId, CellValue> = BTreeMap::new();
     for (col_id, val) in patch {
@@ -341,19 +423,24 @@ pub(crate) fn update_record(
                 table_id,
                 column_id: *col_id,
             })?;
+        if matches!(col.field_type, FieldType::Formula | FieldType::Rollup) {
+            return Err(StorageError::InvalidState {
+                code: "formula_column_read_only",
+            });
+        }
         patched_cols.push(col.clone());
         canonical_patch.insert(*col_id, canonicalize_cell_value(val));
     }
 
     let (encoded_vals, soft_warnings) =
-        validate_and_encode_row(&tx, &table, &patched_cols, record_id, &canonical_patch)?;
+        validate_and_encode_row(tx, &table, &patched_cols, record_id, &canonical_patch)?;
 
     // Snapshot existing issues (including Quarantine!) per patched column before clearing.
     let mut old_issues_by_col: BTreeMap<ColumnId, Vec<SavedCellIssue>> = BTreeMap::new();
     for col in &patched_cols {
         old_issues_by_col.insert(
             col.id,
-            load_cell_issues_for_cell(&tx, table_id, record_id, col.id)?,
+            load_cell_issues_for_cell(tx, table_id, record_id, col.id)?,
         );
     }
 
@@ -380,14 +467,14 @@ pub(crate) fn update_record(
 
     // Clear stale issues (including quarantine) on every patched column, then record fresh warnings.
     for col in &patched_cols {
-        catalog::clear_cell_issues(&tx, table_id, record_id, col.id)?;
+        catalog::clear_cell_issues(tx, table_id, record_id, col.id)?;
     }
-    let soft_count = u64::try_from(soft_warnings.len()).unwrap_or(0);
+    let mut soft_count = u64::try_from(soft_warnings.len()).unwrap_or(0);
     let mut new_issues_by_col: BTreeMap<ColumnId, Vec<SavedCellIssue>> = BTreeMap::new();
     for w in soft_warnings {
         let saved = w.into_saved(table_id, record_id);
         catalog::upsert_cell_issue(
-            &tx,
+            tx,
             saved.table_id,
             saved.record_id,
             saved.column_id,
@@ -402,11 +489,11 @@ pub(crate) fn update_record(
             .push(saved);
     }
 
-    let mut forward_actions = vec![UndoAction::PatchCellsRaw {
+    forward_actions.push(UndoAction::PatchCellsRaw {
         table_id,
         record_id,
         values: canonical_patch.clone(),
-    }];
+    });
     let mut old_values = BTreeMap::new();
     for (col_id, new_val) in &canonical_patch {
         let prev = existing
@@ -416,7 +503,7 @@ pub(crate) fn update_record(
             .unwrap_or(CellValue::Null);
         old_values.insert(*col_id, prev);
         catalog::record_sync_op(
-            &tx,
+            tx,
             SyncOpKind::CellSet,
             Some(table_id),
             Some(record_id),
@@ -425,7 +512,7 @@ pub(crate) fn update_record(
         )?;
     }
 
-    let mut inverse_actions = vec![UndoAction::PatchCellsRaw {
+    let mut local_inverse = vec![UndoAction::PatchCellsRaw {
         table_id,
         record_id,
         values: old_values.clone(),
@@ -442,7 +529,7 @@ pub(crate) fn update_record(
                 preserve_quarantine: false,
                 issues: new_list,
             });
-            inverse_actions.push(UndoAction::ReplaceCellIssues {
+            local_inverse.push(UndoAction::ReplaceCellIssues {
                 table_id,
                 record_id,
                 column_id: Some(col.id),
@@ -458,27 +545,57 @@ pub(crate) fn update_record(
             && canonical_patch.get(&col.id) != Some(prev_val)
         {
             clear_stale_soft_unique_peer(
-                &tx,
+                tx,
                 &table,
                 col,
                 prev_val,
-                &mut forward_actions,
-                &mut inverse_actions,
+                forward_actions,
+                &mut local_inverse,
             )?;
         }
     }
+    // Push in reverse of local_inverse so reversing `inverse_actions` at commit restores `local_inverse` order.
+    local_inverse.reverse();
+    inverse_actions.extend(local_inverse);
 
-    let tx_id = record_undo_tx(&tx, "record.update", &forward_actions, &inverse_actions)?;
-    fts::upsert_record_fts(&tx, table_id, record_id)?;
+    let changed_col_ids: Vec<ColumnId> = patched_cols.iter().map(|c| c.id).collect();
+    // If a 1:N FK cell changed from parent A -> parent B, include old parent A so reverse formulas update!
+    let mut extra_cross_targets: Vec<(TableId, RecordId)> = Vec::new();
+    for col in &patched_cols {
+        if col.field_type == FieldType::Relation1ToN
+            && let Some(target_tid) = col.type_config.target_table_id
+            && let Some(CellValue::Relation(old_target_rid)) = old_values.get(&col.id)
+        {
+            extra_cross_targets.push((target_tid, *old_target_rid));
+        }
+    }
+    let (local_fw, _) = crate::formulas::recompute_record_formulas(
+        tx,
+        table_id,
+        record_id,
+        Some(&changed_col_ids),
+        None,
+    )?;
+    let cross_fw = crate::formulas::recompute_cross_table_formulas(
+        tx,
+        table_id,
+        record_id,
+        Some(&changed_col_ids),
+        &extra_cross_targets,
+    )?;
+    soft_count = soft_count.saturating_add(local_fw).saturating_add(cross_fw);
+    fts::upsert_record_fts(tx, table_id, record_id)?;
 
-    tx.commit()?;
-    Ok(CommandOutcome {
-        tx_id: Some(tx_id),
-        table_id: Some(table_id),
-        column_id: None,
-        relation_id: None,
-        record_id: Some(record_id),
-        soft_warnings: soft_count,
-        schema_impact: None,
-    })
+    crate::script_host::fire_record_triggers(
+        tx,
+        table_id,
+        record_id,
+        skra_model::TriggerEvent::AfterUpdate,
+        forward_actions,
+        inverse_actions,
+        &mut soft_count,
+        trigger_depth,
+    )?;
+
+    Ok(soft_count)
 }

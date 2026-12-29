@@ -6,8 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use skra_model::{
     ApiName, CatalogSnapshot, CellIssue, CellValue, ColumnConstraints, ColumnDef, ColumnId,
     DatabaseId, DisplayName, FieldType, HlcTimestamp, IssueId, IssueKind, IssueSeverity, NodeId,
-    OnDeletePolicy, OpId, RecordId, RelationDef, RelationId, RelationKind, SchemaVersion, SyncOp,
-    TableDef, TableId, TypeConfig,
+    OnDeletePolicy, OpId, RecordId, RelationDef, RelationId, RelationKind, SchemaVersion,
+    ScriptDef, ScriptId, ScriptKind, ScriptTrust, SyncOp, TableDef, TableId, TriggerEvent,
+    TypeConfig,
 };
 
 use crate::bundle::BundleManifest;
@@ -114,7 +115,7 @@ pub(crate) fn create_catalog_v1(conn: &Connection) -> Result<(), StorageError> {
             column_id      BLOB NOT NULL REFERENCES _skra_columns(column_id),
             raw_value_json TEXT NOT NULL,
             issue_kind     TEXT NOT NULL CHECK(issue_kind IN (
-                'type_conversion', 'required', 'unique', 'range', 'regex', 'allowed_values'
+                'type_conversion', 'required', 'unique', 'range', 'regex', 'allowed_values', 'formula_error'
             )),
             severity       TEXT NOT NULL CHECK(severity IN ('quarantine', 'warning')),
             details_json   TEXT NOT NULL DEFAULT '{}',
@@ -331,17 +332,185 @@ pub(crate) fn record_sync_op(
     append_oplog(conn, &op)
 }
 
-/// Loads a full [`CatalogSnapshot`] from `_skra_tables`, `_skra_columns`, and `_skra_relations`.
+/// Loads a full [`CatalogSnapshot`] from `_skra_tables`, `_skra_columns`, `_skra_relations`,
+/// and (when present on engine v3+) `_skra_scripts`.
 pub(crate) fn load_catalog(conn: &Connection) -> Result<CatalogSnapshot, StorageError> {
     let schema_version = read_schema_version(conn)?;
     let tables = load_all_tables(conn)?;
     let columns = load_all_columns(conn)?;
     let relations = load_all_relations(conn)?;
+    let scripts = load_all_scripts(conn)?;
     Ok(CatalogSnapshot {
         schema_version,
         tables,
         columns,
         relations,
+        scripts,
+    })
+}
+
+/// Creates `_skra_scripts` system table (engine format v3).
+pub(crate) fn create_scripts_v3(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE IF NOT EXISTS _skra_scripts (
+            script_id     BLOB PRIMARY KEY NOT NULL CHECK(length(script_id) = 16),
+            table_id      BLOB NULL REFERENCES _skra_tables(table_id),
+            api_name      TEXT NOT NULL,
+            display_name  TEXT NOT NULL,
+            kind          TEXT NOT NULL CHECK(kind IN ('action', 'trigger')),
+            trigger_event TEXT NULL CHECK(trigger_event IS NULL OR trigger_event IN (
+                'after_insert', 'after_update', 'after_soft_delete'
+            )),
+            source        TEXT NOT NULL,
+            trust_state   TEXT NOT NULL CHECK(trust_state IN ('trusted', 'untrusted')),
+            enabled       INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+            created_at    INTEGER NOT NULL,
+            updated_at    INTEGER NOT NULL,
+            archived_at   INTEGER NULL
+        ) STRICT;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_skra_scripts_active_api
+            ON _skra_scripts(COALESCE(table_id, X'00000000000000000000000000000000'), lower(api_name))
+            WHERE archived_at IS NULL;
+        ",
+    )?;
+    Ok(())
+}
+
+/// Upgrades `_skra_cell_issues` CHECK constraint to include `'formula_error'` on v1/v2 -> v3.
+pub(crate) fn upgrade_cell_issues_v3(conn: &Connection) -> Result<(), StorageError> {
+    let sql_opt: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '_skra_cell_issues'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if sql_opt
+        .as_deref()
+        .is_some_and(|s| s.contains("formula_error"))
+    {
+        return Ok(());
+    }
+    conn.execute_batch(
+        r"
+        CREATE TABLE _skra_cell_issues_v3 (
+            issue_id       BLOB PRIMARY KEY NOT NULL CHECK(length(issue_id) = 16),
+            table_id       BLOB NOT NULL REFERENCES _skra_tables(table_id),
+            record_id      BLOB NOT NULL CHECK(length(record_id) = 16),
+            column_id      BLOB NOT NULL REFERENCES _skra_columns(column_id),
+            raw_value_json TEXT NOT NULL,
+            issue_kind     TEXT NOT NULL CHECK(issue_kind IN (
+                'type_conversion', 'required', 'unique', 'range', 'regex', 'allowed_values', 'formula_error'
+            )),
+            severity       TEXT NOT NULL CHECK(severity IN ('quarantine', 'warning')),
+            details_json   TEXT NOT NULL DEFAULT '{}',
+            created_at     INTEGER NOT NULL,
+            UNIQUE(table_id, record_id, column_id, issue_kind)
+        ) STRICT;
+
+        INSERT INTO _skra_cell_issues_v3(
+            issue_id, table_id, record_id, column_id, raw_value_json,
+            issue_kind, severity, details_json, created_at
+        )
+        SELECT issue_id, table_id, record_id, column_id, raw_value_json,
+               issue_kind, severity, details_json, created_at
+        FROM _skra_cell_issues;
+
+        DROP TABLE _skra_cell_issues;
+        ALTER TABLE _skra_cell_issues_v3 RENAME TO _skra_cell_issues;
+
+        CREATE INDEX idx_skra_cell_issues_lookup
+            ON _skra_cell_issues(table_id, record_id);
+        ",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_all_scripts(conn: &Connection) -> Result<Vec<ScriptDef>, StorageError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_skra_scripts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT script_id, table_id, api_name, display_name, kind, trigger_event,
+                source, trust_state, enabled, created_at, updated_at, archived_at
+         FROM _skra_scripts
+         ORDER BY created_at ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(decode_script_row(r)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn load_script(
+    conn: &Connection,
+    script_id: ScriptId,
+) -> Result<ScriptDef, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT script_id, table_id, api_name, display_name, kind, trigger_event,
+                source, trust_state, enabled, created_at, updated_at, archived_at
+         FROM _skra_scripts
+         WHERE script_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![script_id.as_bytes().as_slice()])?;
+    let Some(r) = rows.next()? else {
+        return Err(StorageError::ScriptNotFound(script_id));
+    };
+    decode_script_row(r)
+}
+
+fn decode_script_row(r: &rusqlite::Row<'_>) -> Result<ScriptDef, StorageError> {
+    let id_b: Vec<u8> = r.get(0)?;
+    let tbl_b: Option<Vec<u8>> = r.get(1)?;
+    let api_s: String = r.get(2)?;
+    let disp_s: String = r.get(3)?;
+    let kind_s: String = r.get(4)?;
+    let trig_s: Option<String> = r.get(5)?;
+    let source: String = r.get(6)?;
+    let trust_s: String = r.get(7)?;
+    let enabled_i: i64 = r.get(8)?;
+    let created_at: i64 = r.get(9)?;
+    let updated_at: i64 = r.get(10)?;
+    let archived_at: Option<i64> = r.get(11)?;
+
+    let table_id = match tbl_b {
+        Some(b) => Some(TableId::from_slice(&b)?),
+        None => None,
+    };
+    let kind = ScriptKind::from_tag(&kind_s)
+        .ok_or_else(|| StorageError::CorruptedCatalog(format!("unknown script kind `{kind_s}`")))?;
+    let trigger_event = match trig_s {
+        Some(t) => Some(TriggerEvent::from_tag(&t).ok_or_else(|| {
+            StorageError::CorruptedCatalog(format!("unknown trigger_event `{t}`"))
+        })?),
+        None => None,
+    };
+    let trust_state = ScriptTrust::from_tag(&trust_s).ok_or_else(|| {
+        StorageError::CorruptedCatalog(format!("unknown trust_state `{trust_s}`"))
+    })?;
+
+    Ok(ScriptDef {
+        id: ScriptId::from_slice(&id_b)?,
+        table_id,
+        api_name: ApiName::new(api_s)?,
+        display_name: DisplayName::new(disp_s)?,
+        kind,
+        trigger_event,
+        source,
+        trust_state,
+        enabled: enabled_i != 0,
+        created_at,
+        updated_at,
+        archived_at,
     })
 }
 

@@ -61,6 +61,10 @@ impl QueryCancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
+    pub(crate) fn raw_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
 }
 
 /// Execution options controlling timeout and cooperative cancellation.
@@ -334,6 +338,7 @@ impl<'a> QueryEngine<'a> {
         ctx: &QueryContext,
         opts: &QueryOptions,
     ) -> Result<QueryPage, QueryError> {
+        let query_start = Instant::now();
         if self.format_version < 2 && spec.filter.as_ref().is_some_and(filter_uses_fts) {
             return Err(QueryError::IncompatiblePredicate {
                 detail: "full-text search requires bundle format version 2 or newer".to_owned(),
@@ -421,7 +426,8 @@ impl<'a> QueryEngine<'a> {
             let last_boundary = fetched.last().map(|(row, sv)| (sv.clone(), row.record.id));
             let mut rows: Vec<QueryRow> = fetched.into_iter().map(|(row, _)| row).collect();
 
-            // Eagerly attach open cell issues for returned rows when requested.
+            // Eagerly attach open cell issues for returned rows when requested (before volatile
+            // evaluation so synthetic volatile `FormulaError` warnings append cleanly).
             if spec.include_cell_issues && !rows.is_empty() {
                 let record_ids: Vec<RecordId> = rows.iter().map(|r| r.record.id).collect();
                 let mut by_record = load_issues_for_records(conn, spec.table_id, &record_ids)?;
@@ -431,6 +437,19 @@ impl<'a> QueryEngine<'a> {
                     }
                 }
             }
+
+            // Evaluate any projected volatile formula columns strictly for the bounded viewport.
+            crate::volatile::evaluate_volatile_formulas_for_page(
+                conn,
+                &catalog,
+                spec.table_id,
+                &compiled.physical_cols,
+                &mut rows,
+                ctx,
+                opts,
+                query_start,
+                spec.include_cell_issues,
+            )?;
 
             let total_count = if let Some((count_sql, count_params)) = &compiled.count_query {
                 let raw: i64 = conn.query_row(

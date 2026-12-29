@@ -605,7 +605,18 @@ impl QuickParser<'_> {
                     .copied()
                     .find(|c| c.display_name.as_str().to_lowercase() == fl)
             })
-            .is_some_and(|c| matches!(c.field_type, FieldType::Date | FieldType::DateTime))
+            .is_some_and(|c| {
+                let eff = if c.field_type == FieldType::Formula {
+                    c.type_config
+                        .formula
+                        .as_ref()
+                        .filter(|f| !f.volatile)
+                        .map(|f| f.result_type.to_field_type())
+                } else {
+                    Some(c.field_type)
+                };
+                matches!(eff, Some(FieldType::Date | FieldType::DateTime))
+            })
     }
 
     /// Consumes 1 or 2 trailing word tokens when they form a known multi-word relative date

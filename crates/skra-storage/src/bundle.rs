@@ -20,7 +20,7 @@ use crate::fts;
 pub const SKRA_APPLICATION_ID: i32 = 0x534B_5241;
 
 /// Current on-disk Skra catalog / engine format version stored in `PRAGMA user_version`.
-pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(2);
+pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(3);
 
 /// Safety-first SQLite runtime policy for opening a Skra database bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,6 +485,7 @@ pub(crate) fn bootstrap_new_database(
             tx.pragma_update(None, "user_version", CATALOG_SCHEMA_VERSION.0)?;
             catalog::create_catalog_v1(&tx)?;
             fts::create_fts_v2(&tx)?;
+            catalog::create_scripts_v3(&tx)?;
             catalog::write_initial_meta(
                 &tx,
                 db_id,
@@ -699,6 +700,26 @@ fn run_engine_migrations(
                     mid.as_bytes().as_slice(),
                     2i64,
                     "{\"engine_migration\":\"v1_to_v2_fts5\"}",
+                    "{}",
+                    backup_path.to_string_lossy().into_owned(),
+                    ts,
+                ],
+            )?;
+        }
+        if locked_ver < 3 {
+            let ts = now_ms();
+            catalog::create_scripts_v3(&tx)?;
+            catalog::upgrade_cell_issues_v3(&tx)?;
+            tx.pragma_update(None, "user_version", 3u32)?;
+            let mid = skra_model::MigrationId::new_v7();
+            tx.execute(
+                "INSERT INTO _skra_migrations(
+                    migration_id, kind, schema_version, op_json, impact_json, backup_path, applied_at
+                 ) VALUES (?1, 'engine', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    mid.as_bytes().as_slice(),
+                    3i64,
+                    "{\"engine_migration\":\"v2_to_v3_scripts_and_formulas\"}",
                     "{}",
                     backup_path.to_string_lossy().into_owned(),
                     ts,

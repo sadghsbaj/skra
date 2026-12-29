@@ -179,6 +179,17 @@ pub(super) fn validate_column_spec(
         return Err(StorageError::InvalidState {
             code: "invalid_rollup_config",
         });
+    } else if spec.field_type == FieldType::Formula || spec.type_config.formula.is_some() {
+        return Err(StorageError::InvalidState {
+            code: "invalid_formula_config",
+        });
+    }
+    if spec.field_type == FieldType::Formula
+        && spec.default_value.as_ref().is_some_and(|v| !v.is_null())
+    {
+        return Err(StorageError::InvalidState {
+            code: "formula_cannot_have_default_value",
+        });
     }
     validate_constraints(spec.field_type, &spec.constraints)?;
     if let Some(default_val) = &spec.default_value

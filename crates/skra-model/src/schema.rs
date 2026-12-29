@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::decimal::DEFAULT_DECIMAL_SCALE;
-use crate::ids::{ColumnId, RelationId, SchemaVersion, TableId};
+use crate::ids::{ColumnId, RelationId, SchemaVersion, ScriptId, TableId};
 use crate::names::{ApiName, DisplayName};
-use crate::query::RollupConfig;
+use crate::query::{RelationDirection, RollupConfig};
 use crate::value::CellValue;
 
 /// Semantic field type of a logical Skra column.
@@ -152,6 +152,244 @@ pub struct SelectOption {
     pub color_token: Option<String>,
 }
 
+/// Concrete scalar/JSON storage type produced by a [`FieldType::Formula`] column.
+///
+/// Declaring the output type ensures materialized formula columns map deterministically
+/// to typed SQLite storage, keyset cursors, `ORDER BY`, `Decimal` aggregates, and `.d.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormulaResultType {
+    /// UTF-8 text string.
+    Text,
+    /// 64-bit signed integer.
+    Integer,
+    /// Exact fixed-point decimal (scaled by `FormulaConfig::decimal_scale`).
+    Decimal,
+    /// IEEE-754 finite double-precision floating-point number.
+    Float,
+    /// Boolean flag (`0` / `1`).
+    Boolean,
+    /// Calendar date (`YYYY-MM-DD`).
+    Date,
+    /// UTC timestamp in milliseconds since UNIX epoch.
+    DateTime,
+    /// Signed duration in milliseconds.
+    Duration,
+    /// Validated JSON value.
+    Json,
+}
+
+impl FormulaResultType {
+    /// Converts this formula output type to its corresponding scalar [`FieldType`].
+    #[must_use]
+    pub const fn to_field_type(self) -> FieldType {
+        match self {
+            Self::Text => FieldType::Text,
+            Self::Integer => FieldType::Integer,
+            Self::Decimal => FieldType::Decimal,
+            Self::Float => FieldType::Float,
+            Self::Boolean => FieldType::Boolean,
+            Self::Date => FieldType::Date,
+            Self::DateTime => FieldType::DateTime,
+            Self::Duration => FieldType::Duration,
+            Self::Json => FieldType::Json,
+        }
+    }
+
+    /// Returns the canonical `snake_case` tag.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        self.to_field_type().as_tag()
+    }
+
+    /// Parses a [`FormulaResultType`] from its `snake_case` tag.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "text" => Some(Self::Text),
+            "integer" => Some(Self::Integer),
+            "decimal" => Some(Self::Decimal),
+            "float" => Some(Self::Float),
+            "boolean" => Some(Self::Boolean),
+            "date" => Some(Self::Date),
+            "date_time" => Some(Self::DateTime),
+            "duration" => Some(Self::Duration),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// Resolved static dependency edge recorded for a [`FieldType::Formula`] column.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormulaDep {
+    /// Dependency on a column in the same table (`row.<api_name>`).
+    LocalColumn {
+        /// Referenced local column.
+        column_id: ColumnId,
+    },
+    /// Dependency on a 1-hop related table column (`row.<rel>.<col>` or `rel.<rel>`).
+    RelationColumn {
+        /// Traversed relation.
+        relation_id: RelationId,
+        /// Traversal direction from the formula's owning table.
+        direction: RelationDirection,
+        /// Target table reached by the relation.
+        remote_table_id: TableId,
+        /// Specific remote column (`None` means link existence / row-set membership).
+        #[serde(default)]
+        remote_column_id: Option<ColumnId>,
+    },
+}
+
+/// Configuration for a [`FieldType::Formula`] column stored inside [`TypeConfig::formula`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormulaConfig {
+    /// Strict-mode JavaScript expression evaluated against `(row, rel, ctx)`.
+    pub source: String,
+    /// Declared result type controlling SQLite encoding, query operators, and `.d.ts`.
+    pub result_type: FormulaResultType,
+    /// Fractional digit scale (`0..=6`) when `result_type == FormulaResultType::Decimal`.
+    #[serde(default = "default_decimal_scale")]
+    pub decimal_scale: u8,
+    /// `true` when static analysis detected non-deterministic/time-dependent calls (`today()`, `now()`).
+    /// Volatile formulas are never materialized and are evaluated on-demand for viewport rows only.
+    #[serde(default)]
+    pub volatile: bool,
+    /// Statically resolved dependency edges used for DAG cycle checks, incremental recalc, and schema guards.
+    #[serde(default)]
+    pub dependencies: Vec<FormulaDep>,
+}
+
+/// Classification of a persisted database script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptKind {
+    /// Manually triggered action script (button / command palette / CLI).
+    Action,
+    /// Automatically fired record lifecycle trigger.
+    Trigger,
+}
+
+impl ScriptKind {
+    /// Returns the persisted catalog tag.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::Trigger => "trigger",
+        }
+    }
+
+    /// Parses a [`ScriptKind`] from its persisted catalog tag.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "action" => Some(Self::Action),
+            "trigger" => Some(Self::Trigger),
+            _ => None,
+        }
+    }
+}
+
+/// Record lifecycle event firing a [`ScriptKind::Trigger`] script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerEvent {
+    /// Fires after a record is inserted inside the same transaction.
+    AfterInsert,
+    /// Fires after a record is updated inside the same transaction.
+    AfterUpdate,
+    /// Fires after a record is soft-deleted inside the same transaction.
+    AfterSoftDelete,
+}
+
+impl TriggerEvent {
+    /// Returns the persisted catalog tag.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::AfterInsert => "after_insert",
+            Self::AfterUpdate => "after_update",
+            Self::AfterSoftDelete => "after_soft_delete",
+        }
+    }
+
+    /// Parses a [`TriggerEvent`] from its persisted catalog tag.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "after_insert" => Some(Self::AfterInsert),
+            "after_update" => Some(Self::AfterUpdate),
+            "after_soft_delete" => Some(Self::AfterSoftDelete),
+            _ => None,
+        }
+    }
+}
+
+/// Trust state enforced before executing Stage-2 action or trigger scripts (ADR-0004).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptTrust {
+    /// Explicitly trusted by the local user; eligible to execute.
+    Trusted,
+    /// Imported / unreviewed script; execution is refused until explicitly trusted.
+    Untrusted,
+}
+
+impl ScriptTrust {
+    /// Returns the persisted catalog tag.
+    #[must_use]
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted",
+            Self::Untrusted => "untrusted",
+        }
+    }
+
+    /// Parses a [`ScriptTrust`] from its persisted catalog tag.
+    #[must_use]
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "trusted" => Some(Self::Trusted),
+            "untrusted" => Some(Self::Untrusted),
+            _ => None,
+        }
+    }
+}
+
+/// Metadata definition of a persisted Stage-2 action script or trigger in `_skra_scripts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptDef {
+    /// Stable UUIDv7 script identifier.
+    pub id: ScriptId,
+    /// Optional owning table (required for triggers; optional for database-wide actions).
+    #[serde(default)]
+    pub table_id: Option<TableId>,
+    /// Stable script identifier.
+    pub api_name: ApiName,
+    /// User-facing label.
+    pub display_name: DisplayName,
+    /// Action vs. Trigger.
+    pub kind: ScriptKind,
+    /// Lifecycle event (present iff `kind == ScriptKind::Trigger`).
+    #[serde(default)]
+    pub trigger_event: Option<TriggerEvent>,
+    /// JavaScript source body.
+    pub source: String,
+    /// Security trust state (`Untrusted` scripts cannot execute).
+    pub trust_state: ScriptTrust,
+    /// Whether the script is enabled.
+    pub enabled: bool,
+    /// Creation timestamp (UTC ms).
+    pub created_at: i64,
+    /// Last modification timestamp (UTC ms).
+    pub updated_at: i64,
+    /// Soft-archive timestamp (`None` when active).
+    pub archived_at: Option<i64>,
+}
+
 /// Field-type-specific configuration serialized into `_skra_columns.type_config_json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TypeConfig {
@@ -176,9 +414,12 @@ pub struct TypeConfig {
     /// Relation ID linking this column to `_skra_relations`.
     #[serde(default)]
     pub relation_id: Option<RelationId>,
-    /// Expression source for `Formula` columns (evaluated in M3).
+    /// Legacy expression source field kept for backward-compatible JSON deserialization.
     #[serde(default)]
     pub formula_source: Option<String>,
+    /// Structured formula configuration for `Formula` columns (M2b).
+    #[serde(default)]
+    pub formula: Option<FormulaConfig>,
     /// Rollup configuration for `Rollup` columns (evaluated in M2).
     #[serde(default)]
     pub rollup: Option<RollupConfig>,
@@ -199,6 +440,7 @@ impl Default for TypeConfig {
             target_table_id: None,
             relation_id: None,
             formula_source: None,
+            formula: None,
             rollup: None,
         }
     }
@@ -436,4 +678,7 @@ pub struct CatalogSnapshot {
     pub columns: Vec<ColumnDef>,
     /// All relations (active and archived).
     pub relations: Vec<RelationDef>,
+    /// All persisted Stage-2 action scripts and triggers (active and archived).
+    #[serde(default)]
+    pub scripts: Vec<ScriptDef>,
 }

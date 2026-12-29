@@ -30,6 +30,7 @@ pub(crate) struct SavedCellIssue {
 }
 
 /// Atomic reversible action persisted inside `_skra_undo_log`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum UndoAction {
@@ -205,32 +206,70 @@ fn apply_undo_actions(
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let all_rels = catalog::load_all_relations(&tx)?;
+    let mut touched_records: Vec<(TableId, RecordId)> = Vec::new();
+    let mut extra_cross_targets: Vec<(TableId, RecordId)> = Vec::new();
+    let mut touched_links: Vec<(RelationId, RecordId, RecordId)> = Vec::new();
     for action in actions {
         match action {
             UndoAction::RestoreRecord {
                 table_id,
                 record_id,
-            } => records::apply_restore_raw(&tx, *table_id, *record_id)?,
+            } => {
+                records::apply_restore_raw(&tx, *table_id, *record_id)?;
+                touched_records.push((*table_id, *record_id));
+            }
             UndoAction::SoftDeleteRaw {
                 table_id,
                 record_id,
-            } => records::apply_soft_delete_raw(&tx, *table_id, *record_id)?,
+            } => {
+                records::apply_soft_delete_raw(&tx, *table_id, *record_id)?;
+                touched_records.push((*table_id, *record_id));
+            }
             UndoAction::PatchCellsRaw {
                 table_id,
                 record_id,
                 values,
-            } => records::apply_patch_raw(&tx, *table_id, *record_id, values)?,
+            } => {
+                // Capture prior 1:N FK targets before patching so old parents recompute reverse formulas!
+                if let Some(prev_rec) = records::get_record(&tx, *table_id, *record_id, true)? {
+                    for rel in all_rels.iter().filter(|r| {
+                        r.archived_at.is_none()
+                            && r.source_table_id == *table_id
+                            && matches!(
+                                r.kind,
+                                skra_model::RelationKind::Reference1ToN
+                                    | skra_model::RelationKind::Composition1ToN
+                            )
+                            && values.contains_key(&r.source_column_id)
+                    }) {
+                        if let Some(CellValue::Relation(old_target)) =
+                            prev_rec.values.get(&rel.source_column_id)
+                        {
+                            extra_cross_targets.push((rel.target_table_id, *old_target));
+                        }
+                    }
+                }
+                records::apply_patch_raw(&tx, *table_id, *record_id, values)?;
+                touched_records.push((*table_id, *record_id));
+            }
             UndoAction::LinkRaw {
                 relation_id,
                 source_id,
                 target_id,
                 sort_order,
-            } => records::apply_link_raw(&tx, *relation_id, *source_id, *target_id, *sort_order)?,
+            } => {
+                records::apply_link_raw(&tx, *relation_id, *source_id, *target_id, *sort_order)?;
+                touched_links.push((*relation_id, *source_id, *target_id));
+            }
             UndoAction::UnlinkRaw {
                 relation_id,
                 source_id,
                 target_id,
-            } => records::apply_unlink_raw(&tx, *relation_id, *source_id, *target_id)?,
+            } => {
+                records::apply_unlink_raw(&tx, *relation_id, *source_id, *target_id)?;
+                touched_links.push((*relation_id, *source_id, *target_id));
+            }
             UndoAction::ReplaceCellIssues {
                 table_id,
                 record_id,
@@ -320,6 +359,37 @@ fn apply_undo_actions(
                     "mixed or multi-op schema undo action not supported".to_owned(),
                 ));
             }
+        }
+    }
+    for (tid, rid) in touched_records {
+        let (_, changed) = crate::formulas::recompute_record_formulas(&tx, tid, rid, None, None)?;
+        let _ = crate::formulas::recompute_cross_table_formulas(
+            &tx,
+            tid,
+            rid,
+            None,
+            &extra_cross_targets,
+        )?;
+        if changed {
+            crate::fts::upsert_record_fts(&tx, tid, rid)?;
+        }
+    }
+    for (rel_id, src_id, dst_id) in touched_links {
+        if let Ok(rel) = catalog::load_relation(&tx, rel_id) {
+            let _ = crate::formulas::recompute_cross_table_formulas(
+                &tx,
+                rel.source_table_id,
+                src_id,
+                None,
+                &[(rel.target_table_id, dst_id)],
+            )?;
+            let _ = crate::formulas::recompute_cross_table_formulas(
+                &tx,
+                rel.target_table_id,
+                dst_id,
+                None,
+                &[(rel.source_table_id, src_id)],
+            )?;
         }
     }
     tx.execute(

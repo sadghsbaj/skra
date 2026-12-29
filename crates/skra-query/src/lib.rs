@@ -8,6 +8,7 @@ pub mod executor;
 pub mod fts_query;
 pub mod parser;
 pub mod sqlite_ext;
+mod volatile;
 
 pub use compiler::{
     CompiledAggregateQuery, CompiledPageQuery, MAX_AGGREGATES, MAX_FILTER_DEPTH, MAX_FILTER_NODES,

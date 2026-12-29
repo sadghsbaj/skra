@@ -440,6 +440,7 @@ mod tests {
                 },
             ],
             relations: vec![],
+            scripts: vec![],
         };
         Ok(TestFixture {
             catalog,

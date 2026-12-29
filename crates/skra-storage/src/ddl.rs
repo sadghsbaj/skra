@@ -232,6 +232,17 @@ pub(crate) fn rebuild_readable_views(conn: &Connection) -> Result<(), StorageErr
                     let divisor = pow10_f64(col.type_config.decimal_scale);
                     format!("CAST({phys_q} AS REAL) / {divisor:.1} AS {disp_q}")
                 }
+                FieldType::Formula => {
+                    if let Some(fcfg) = &col.type_config.formula
+                        && !fcfg.volatile
+                        && fcfg.result_type == skra_model::FormulaResultType::Decimal
+                    {
+                        let divisor = pow10_f64(fcfg.decimal_scale);
+                        format!("CAST({phys_q} AS REAL) / {divisor:.1} AS {disp_q}")
+                    } else {
+                        format!("{phys_q} AS {disp_q}")
+                    }
+                }
                 FieldType::Relation1ToN => {
                     format!(
                         "CASE WHEN {phys_q} IS NOT NULL THEN lower(hex({phys_q})) END AS {disp_q}"

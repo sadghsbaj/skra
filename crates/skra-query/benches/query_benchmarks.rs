@@ -200,7 +200,7 @@ fn build_fixture(num_customers: usize, invoices_per_customer: usize) -> BenchFix
             );
             v.insert(
                 c_inv_status,
-                CellValue::SingleSelect(if idx % 2 == 0 {
+                CellValue::SingleSelect(if idx.is_multiple_of(2) {
                     "open".to_owned()
                 } else {
                     "paid".to_owned()

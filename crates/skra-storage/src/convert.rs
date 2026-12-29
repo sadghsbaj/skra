@@ -74,6 +74,19 @@ pub fn encode_cell_value(
             .map_err(|_| ValidationCode::TypeMismatch {
                 expected: field_type.as_tag().to_owned(),
             }),
+        (FieldType::Formula, _) => {
+            if let Some(ref fcfg) = config.formula {
+                let target_cfg = TypeConfig {
+                    decimal_scale: fcfg.decimal_scale,
+                    ..TypeConfig::default()
+                };
+                encode_cell_value(value, fcfg.result_type.to_field_type(), &target_cfg)
+            } else {
+                Err(ValidationCode::TypeMismatch {
+                    expected: field_type.as_tag().to_owned(),
+                })
+            }
+        }
         _ => Err(ValidationCode::TypeMismatch {
             expected: field_type.as_tag().to_owned(),
         }),
@@ -126,7 +139,23 @@ pub fn decode_sql_value(
             Ok(CellValue::Attachments(hashes))
         }
         (FieldType::Json, SqlValue::Text(s)) => Ok(CellValue::Json(serde_json::from_str(&s)?)),
-        (FieldType::Formula | FieldType::Rollup, other) => match other {
+        (FieldType::Formula, other) => {
+            if let Some(ref fcfg) = config.formula {
+                let target_cfg = TypeConfig {
+                    decimal_scale: fcfg.decimal_scale,
+                    ..TypeConfig::default()
+                };
+                decode_sql_value(other, fcfg.result_type.to_field_type(), &target_cfg)
+            } else {
+                match other {
+                    SqlValue::Null | SqlValue::Blob(_) => Ok(CellValue::Null),
+                    SqlValue::Integer(n) => Ok(CellValue::Integer(n)),
+                    SqlValue::Real(f) => Ok(CellValue::finite_float(f)?),
+                    SqlValue::Text(s) => Ok(CellValue::Text(s)),
+                }
+            }
+        }
+        (FieldType::Rollup, other) => match other {
             SqlValue::Null | SqlValue::Blob(_) => Ok(CellValue::Null),
             SqlValue::Integer(n) => Ok(CellValue::Integer(n)),
             SqlValue::Real(f) => Ok(CellValue::finite_float(f)?),

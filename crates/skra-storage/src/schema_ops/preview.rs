@@ -10,6 +10,9 @@ use skra_model::{
     ValidationCode, ValidationIssue,
 };
 
+use super::formula_guards::{
+    populate_preview_formula_script_impact, validate_formula_column_for_restore,
+};
 use super::validation::{
     SqlValueKey, convert_with_quarantine, effective_constraints_for_type,
     ensure_rollups_compatible_with_type_change, evaluate_column_constraints, is_relation_field,
@@ -54,6 +57,11 @@ pub(crate) fn preview_schema_op(
             if is_relation_field(col.field_type) || is_relation_field(*new_type) {
                 return Err(StorageError::InvalidState {
                     code: "use_relation_ops_for_relations",
+                });
+            }
+            if col.field_type == FieldType::Formula || *new_type == FieldType::Formula {
+                return Err(StorageError::InvalidState {
+                    code: "cannot_change_formula_column_type",
                 });
             }
             validate_type_config(*new_type, new_config)?;
@@ -160,6 +168,14 @@ pub(crate) fn preview_schema_op(
             if col.field_type == FieldType::Rollup {
                 validate_rollup_type_config(conn, *table_id, col.field_type, &col.type_config)?;
             }
+            if col.field_type == FieldType::Formula {
+                let _ = validate_formula_column_for_restore(
+                    conn,
+                    *table_id,
+                    *column_id,
+                    &col.type_config,
+                )?;
+            }
             if col.field_type.has_physical_column() {
                 let (total, hard_errors, _) =
                     evaluate_column_constraints(conn, &table, &col, &col.constraints)?;
@@ -179,6 +195,14 @@ pub(crate) fn preview_schema_op(
             for col in catalog::load_table_columns(conn, *table_id)? {
                 if col.archived_at.is_none() && col.field_type == FieldType::Rollup {
                     validate_rollup_type_config(conn, *table_id, col.field_type, &col.type_config)?;
+                }
+                if col.archived_at.is_none() && col.field_type == FieldType::Formula {
+                    let _ = validate_formula_column_for_restore(
+                        conn,
+                        *table_id,
+                        col.id,
+                        &col.type_config,
+                    )?;
                 }
             }
         }
@@ -272,6 +296,7 @@ pub(crate) fn preview_schema_op(
         _ => {}
     }
 
+    populate_preview_formula_script_impact(conn, op, &mut report)?;
     Ok(report)
 }
 

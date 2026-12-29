@@ -443,6 +443,16 @@ pub(crate) fn verify_database(
         }
     }
 
+    // 6. Verify formula DAG acyclicity across active tables.
+    if let Ok(cat_snap) = catalog::load_catalog(conn)
+        && let Err(err) = skra_script::FormulaDag::from_catalog(&cat_snap)
+    {
+        issues.push(VerifyIssue {
+            category: "catalog_parity".to_owned(),
+            detail: format!("formula DAG integrity failure: {err}"),
+        });
+    }
+
     Ok(VerificationReport {
         ok: issues.is_empty(),
         tables_checked: tables.len(),

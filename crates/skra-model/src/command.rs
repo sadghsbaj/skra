@@ -4,9 +4,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ColumnId, HlcTimestamp, IssueId, OpId, RecordId, RelationId, TableId, TxId};
+use crate::ids::{
+    ColumnId, HlcTimestamp, IssueId, OpId, RecordId, RelationId, ScriptId, TableId, TxId,
+};
 use crate::names::{ApiName, DisplayName};
-use crate::schema::{ColumnConstraints, FieldType, OnDeletePolicy, RelationKind, TypeConfig};
+use crate::schema::{
+    ColumnConstraints, FieldType, OnDeletePolicy, RelationKind, ScriptKind, ScriptTrust,
+    TriggerEvent, TypeConfig,
+};
 use crate::value::CellValue;
 
 /// Specification for a column created alongside a table or via `AddColumn`.
@@ -207,6 +212,56 @@ pub enum SchemaOp {
         /// Target relation.
         relation_id: RelationId,
     },
+    /// Creates a persisted Stage-2 action script or record trigger.
+    CreateScript {
+        /// Optional caller-assigned script ID.
+        #[serde(default)]
+        script_id: Option<ScriptId>,
+        /// Owning table (required for triggers; optional for database-wide actions).
+        #[serde(default)]
+        table_id: Option<TableId>,
+        /// Stable script identifier.
+        api_name: ApiName,
+        /// User-facing label.
+        display_name: DisplayName,
+        /// Action vs. Trigger.
+        kind: ScriptKind,
+        /// Lifecycle trigger event (required iff `kind == ScriptKind::Trigger`).
+        #[serde(default)]
+        trigger_event: Option<TriggerEvent>,
+        /// JavaScript source body.
+        source: String,
+        /// Initial trust state (local creations may be `Trusted`; imports default to `Untrusted`).
+        trust_state: ScriptTrust,
+        /// Whether the script is initially enabled.
+        enabled: bool,
+    },
+    /// Updates an existing script's display name, source, trigger event, or enabled state.
+    UpdateScript {
+        /// Target script.
+        script_id: ScriptId,
+        /// Updated display label.
+        display_name: DisplayName,
+        /// Updated lifecycle trigger event (required iff trigger).
+        #[serde(default)]
+        trigger_event: Option<TriggerEvent>,
+        /// Updated JavaScript source body.
+        source: String,
+        /// Updated enabled flag.
+        enabled: bool,
+    },
+    /// Updates a script's trust state (`Trusted` / `Untrusted`).
+    SetScriptTrust {
+        /// Target script.
+        script_id: ScriptId,
+        /// New trust state.
+        trust_state: ScriptTrust,
+    },
+    /// Soft-archives a script (reversible).
+    ArchiveScript {
+        /// Target script.
+        script_id: ScriptId,
+    },
 }
 
 /// Sample issue surfaced during a schema dry-run (`preview_schema_op`).
@@ -241,6 +296,12 @@ pub struct SchemaImpactReport {
     pub sample_issues: Vec<PreviewIssue>,
     /// Relations impacted by this schema operation.
     pub affected_relations: Vec<RelationId>,
+    /// Formula columns impacted by this schema operation.
+    #[serde(default)]
+    pub affected_formulas: Vec<ColumnId>,
+    /// Persisted scripts impacted by this schema operation.
+    #[serde(default)]
+    pub affected_scripts: Vec<ScriptId>,
 }
 
 /// Classification of a persisted cell issue in `_skra_cell_issues`.
@@ -259,6 +320,8 @@ pub enum IssueKind {
     Regex,
     /// Soft select option mismatch.
     AllowedValues,
+    /// Runtime error encountered while evaluating a materialized formula column.
+    FormulaError,
 }
 
 impl IssueKind {
@@ -272,6 +335,7 @@ impl IssueKind {
             Self::Range => "range",
             Self::Regex => "regex",
             Self::AllowedValues => "allowed_values",
+            Self::FormulaError => "formula_error",
         }
     }
 
@@ -285,6 +349,7 @@ impl IssueKind {
             "range" => Some(Self::Range),
             "regex" => Some(Self::Regex),
             "allowed_values" => Some(Self::AllowedValues),
+            "formula_error" => Some(Self::FormulaError),
             _ => None,
         }
     }

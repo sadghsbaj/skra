@@ -8,6 +8,10 @@ use skra_model::{
     RelationKind, SchemaImpactReport, SchemaOp, SyncOpKind, TableId, TypeConfig, ValidationIssue,
 };
 
+use super::formula_guards::{
+    analyze_and_validate_formula_config, apply_script_schema_op,
+    validate_formula_column_for_restore,
+};
 use super::validation::{
     evaluate_column_constraints, is_relation_field, reconcile_default_value,
     validate_column_relation_on_restore, validate_column_spec, validate_constraints,
@@ -191,10 +195,44 @@ pub(super) fn apply_fast_schema_op(
                 params![ts, table_id.as_bytes().as_slice()],
             )
             .map_err(|e| map_unique_err(e, tbl.display_name.as_str()))?;
+            let mut restored_materialized_formulas = Vec::new();
             for col in catalog::load_table_columns(&tx, *table_id)? {
                 if col.archived_at.is_none() && col.field_type == FieldType::Rollup {
                     validate_rollup_type_config(&tx, *table_id, col.field_type, &col.type_config)?;
                 }
+                if col.archived_at.is_none() && col.field_type == FieldType::Formula {
+                    let refreshed = validate_formula_column_for_restore(
+                        &tx,
+                        *table_id,
+                        col.id,
+                        &col.type_config,
+                    )?;
+                    let mut updated_cfg = col.type_config.clone();
+                    let is_materialized = !refreshed.volatile;
+                    updated_cfg.formula = Some(refreshed);
+                    let cfg_json = serde_json::to_string(&updated_cfg)?;
+                    tx.execute(
+                        "UPDATE _skra_columns SET type_config_json = ?1, updated_at = ?2
+                         WHERE table_id = ?3 AND column_id = ?4",
+                        params![
+                            cfg_json,
+                            ts,
+                            table_id.as_bytes().as_slice(),
+                            col.id.as_bytes().as_slice(),
+                        ],
+                    )?;
+                    if is_materialized {
+                        restored_materialized_formulas.push(col.id);
+                    }
+                }
+            }
+            if !restored_materialized_formulas.is_empty() {
+                let fw = crate::formulas::backfill_table_formulas(
+                    &tx,
+                    *table_id,
+                    &restored_materialized_formulas,
+                )?;
+                outcome.soft_warnings = outcome.soft_warnings.saturating_add(fw);
             }
             fts::rebuild_table_fts(&tx, *table_id)?;
             rebuild_readable_views(&tx)?;
@@ -217,60 +255,91 @@ pub(super) fn apply_fast_schema_op(
                 });
             }
             validate_column_spec(&tx, Some(*table_id), column)?;
+            let mut effective_col_spec = (**column).clone();
+            let cand_cid = effective_col_spec
+                .column_id
+                .unwrap_or_else(ColumnId::new_v7);
+            effective_col_spec.column_id = Some(cand_cid);
+            if let Some(enriched_formula) = analyze_and_validate_formula_config(
+                &tx,
+                *table_id,
+                cand_cid,
+                effective_col_spec.field_type,
+                &effective_col_spec.type_config,
+            )? {
+                effective_col_spec.type_config.formula = Some(enriched_formula);
+            }
             let sort_order: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM _skra_columns WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
                 |r| r.get(0),
             )?;
-            let col_def = insert_column_catalog(&tx, *table_id, column, sort_order, ts)?;
+            let col_def =
+                insert_column_catalog(&tx, *table_id, &effective_col_spec, sort_order, ts)?;
             if let Some(clause) = column_ddl_clause(&col_def, None, None) {
                 let tbl_q = quote_ident(&tbl.physical_name);
                 tx.execute_batch(&format!("ALTER TABLE {tbl_q} ADD COLUMN {clause};"))?;
 
-                // Backfill existing active rows with default_value if configured.
-                if let Some(def_val) = &col_def.default_value
-                    && !def_val.is_null()
-                {
-                    let encoded =
-                        encode_cell_value(def_val, col_def.field_type, &col_def.type_config)
-                            .map_err(|code| {
-                                StorageError::ValidationFailed(vec![ValidationIssue {
-                                    table_id: *table_id,
-                                    record_id: None,
-                                    column_id: col_def.id,
-                                    code,
-                                }])
-                            })?;
-                    let col_q = quote_ident(&col_def.physical_name);
-                    tx.execute(
-                        &format!("UPDATE {tbl_q} SET {col_q} = ?1 WHERE _deleted_at IS NULL"),
-                        params![encoded],
-                    )?;
-                }
+                if col_def.field_type == FieldType::Formula {
+                    if col_def
+                        .type_config
+                        .formula
+                        .as_ref()
+                        .is_some_and(|f| !f.volatile)
+                    {
+                        let fw = crate::formulas::backfill_table_formulas(
+                            &tx,
+                            *table_id,
+                            &[col_def.id],
+                        )?;
+                        outcome.soft_warnings = outcome.soft_warnings.saturating_add(fw);
+                    }
+                } else {
+                    // Backfill existing active rows with default_value if configured.
+                    if let Some(def_val) = &col_def.default_value
+                        && !def_val.is_null()
+                    {
+                        let encoded =
+                            encode_cell_value(def_val, col_def.field_type, &col_def.type_config)
+                                .map_err(|code| {
+                                    StorageError::ValidationFailed(vec![ValidationIssue {
+                                        table_id: *table_id,
+                                        record_id: None,
+                                        column_id: col_def.id,
+                                        code,
+                                    }])
+                                })?;
+                        let col_q = quote_ident(&col_def.physical_name);
+                        tx.execute(
+                            &format!("UPDATE {tbl_q} SET {col_q} = ?1 WHERE _deleted_at IS NULL"),
+                            params![encoded],
+                        )?;
+                    }
 
-                // Validate all existing active rows against the new column's constraints.
-                let (_, hard_errors, soft_warnings) =
-                    evaluate_column_constraints(&tx, &tbl, &col_def, &col_def.constraints)?;
-                if !hard_errors.is_empty() {
-                    return Err(StorageError::ValidationFailed(hard_errors));
-                }
-                outcome.soft_warnings = u64::try_from(soft_warnings.len()).unwrap_or(0);
-                for (rid, w) in soft_warnings {
-                    catalog::upsert_cell_issue(
-                        &tx,
-                        *table_id,
-                        rid,
-                        w.column_id,
-                        &w.raw_value_json,
-                        w.issue_kind,
-                        IssueSeverity::Warning,
-                        &w.details_json,
-                    )?;
-                }
+                    // Validate all existing active rows against the new column's constraints.
+                    let (_, hard_errors, soft_warnings) =
+                        evaluate_column_constraints(&tx, &tbl, &col_def, &col_def.constraints)?;
+                    if !hard_errors.is_empty() {
+                        return Err(StorageError::ValidationFailed(hard_errors));
+                    }
+                    outcome.soft_warnings = u64::try_from(soft_warnings.len()).unwrap_or(0);
+                    for (rid, w) in soft_warnings {
+                        catalog::upsert_cell_issue(
+                            &tx,
+                            *table_id,
+                            rid,
+                            w.column_id,
+                            &w.raw_value_json,
+                            w.issue_kind,
+                            IssueSeverity::Warning,
+                            &w.details_json,
+                        )?;
+                    }
 
-                sync_column_unique_index(&tx, &tbl.physical_name, &col_def)?;
-                if col_def.default_value.as_ref().is_some_and(|v| !v.is_null()) {
-                    fts::rebuild_table_fts(&tx, *table_id)?;
+                    sync_column_unique_index(&tx, &tbl.physical_name, &col_def)?;
+                    if col_def.default_value.as_ref().is_some_and(|v| !v.is_null()) {
+                        fts::rebuild_table_fts(&tx, *table_id)?;
+                    }
                 }
             }
             rebuild_readable_views(&tx)?;
@@ -353,23 +422,36 @@ pub(super) fn apply_fast_schema_op(
             new_config,
         } => {
             let old = load_column(&tx, *table_id, *column_id)?;
-            validate_type_config(old.field_type, new_config)?;
+            let mut effective_cfg = new_config.clone();
+            validate_type_config(old.field_type, &effective_cfg)?;
+            if let Some(enriched_formula) = analyze_and_validate_formula_config(
+                &tx,
+                *table_id,
+                *column_id,
+                old.field_type,
+                &effective_cfg,
+            )? {
+                effective_cfg.formula = Some(enriched_formula);
+            }
             if is_relation_field(old.field_type)
-                && (new_config.target_table_id != old.type_config.target_table_id
-                    || new_config.relation_id != old.type_config.relation_id)
+                && (effective_cfg.target_table_id != old.type_config.target_table_id
+                    || effective_cfg.relation_id != old.type_config.relation_id)
             {
                 return Err(StorageError::InvalidState {
                     code: "cannot_mutate_relation_target",
                 });
             }
-            let new_default =
-                reconcile_default_value(old.default_value.as_ref(), old.field_type, new_config)?;
+            let new_default = reconcile_default_value(
+                old.default_value.as_ref(),
+                old.field_type,
+                &effective_cfg,
+            )?;
             let default_changed = new_default != old.default_value;
             let def_json = new_default
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?;
-            let cfg_json = serde_json::to_string(new_config)?;
+            let cfg_json = serde_json::to_string(&effective_cfg)?;
             tx.execute(
                 "UPDATE _skra_columns
                  SET type_config_json = ?1, default_value_json = ?2, updated_at = ?3
@@ -382,6 +464,31 @@ pub(super) fn apply_fast_schema_op(
                     column_id.as_bytes().as_slice(),
                 ],
             )?;
+            if old.field_type == FieldType::Formula {
+                if effective_cfg.formula.as_ref().is_some_and(|f| f.volatile) {
+                    let tbl = catalog::load_table(&tx, *table_id)?;
+                    let tbl_q = quote_ident(&tbl.physical_name);
+                    let col_q = quote_ident(&old.physical_name);
+                    tx.execute(&format!("UPDATE {tbl_q} SET {col_q} = NULL"), [])?;
+                    tx.execute(
+                        "DELETE FROM _skra_cell_issues
+                         WHERE table_id = ?1 AND column_id = ?2 AND issue_kind = 'formula_error'",
+                        params![
+                            table_id.as_bytes().as_slice(),
+                            column_id.as_bytes().as_slice()
+                        ],
+                    )?;
+                    fts::rebuild_table_fts(&tx, *table_id)?;
+                } else {
+                    let fw =
+                        crate::formulas::backfill_table_formulas(&tx, *table_id, &[*column_id])?;
+                    let cfw = crate::formulas::backfill_dependent_formulas_for_column(
+                        &tx, *table_id, *column_id, false,
+                    )?;
+                    outcome.soft_warnings =
+                        outcome.soft_warnings.saturating_add(fw).saturating_add(cfw);
+                }
+            }
             if matches!(
                 old.field_type,
                 FieldType::SingleSelect | FieldType::MultiSelect
@@ -588,6 +695,16 @@ pub(super) fn apply_fast_schema_op(
             if col.field_type == FieldType::Rollup {
                 validate_rollup_type_config(&tx, *table_id, col.field_type, &col.type_config)?;
             }
+            let refreshed_formula = if col.field_type == FieldType::Formula {
+                Some(validate_formula_column_for_restore(
+                    &tx,
+                    *table_id,
+                    *column_id,
+                    &col.type_config,
+                )?)
+            } else {
+                None
+            };
 
             tx.execute(
                 "UPDATE _skra_columns SET archived_at = NULL, updated_at = ?1
@@ -599,6 +716,31 @@ pub(super) fn apply_fast_schema_op(
                 ],
             )
             .map_err(|e| map_unique_err(e, col.display_name.as_str()))?;
+            if let Some(fcfg) = refreshed_formula {
+                let mut updated_cfg = col.type_config.clone();
+                let is_materialized = !fcfg.volatile;
+                updated_cfg.formula = Some(fcfg);
+                let cfg_json = serde_json::to_string(&updated_cfg)?;
+                tx.execute(
+                    "UPDATE _skra_columns SET type_config_json = ?1, updated_at = ?2
+                     WHERE table_id = ?3 AND column_id = ?4",
+                    params![
+                        cfg_json,
+                        ts,
+                        table_id.as_bytes().as_slice(),
+                        column_id.as_bytes().as_slice(),
+                    ],
+                )?;
+                if is_materialized {
+                    let fw =
+                        crate::formulas::backfill_table_formulas(&tx, *table_id, &[*column_id])?;
+                    outcome.soft_warnings = outcome.soft_warnings.saturating_add(fw);
+                } else {
+                    let tbl_q = quote_ident(&tbl.physical_name);
+                    let col_q = quote_ident(&col.physical_name);
+                    tx.execute(&format!("UPDATE {tbl_q} SET {col_q} = NULL"), [])?;
+                }
+            }
             tx.execute(
                 "UPDATE _skra_relations SET archived_at = NULL
                  WHERE source_column_id = ?1",
@@ -818,6 +960,14 @@ pub(super) fn apply_fast_schema_op(
             rebuild_readable_views(&tx)?;
             outcome.relation_id = Some(*relation_id);
             outcome.table_id = Some(rel.source_table_id);
+        }
+        SchemaOp::CreateScript { .. }
+        | SchemaOp::UpdateScript { .. }
+        | SchemaOp::SetScriptTrust { .. }
+        | SchemaOp::ArchiveScript { .. } => {
+            outcome.table_id = apply_script_schema_op(&tx, op, ts)?;
+            // Fence Undo/Redo across non-undoable script mutations.
+            tx.execute("DELETE FROM _skra_undo_log", [])?;
         }
         SchemaOp::ChangeColumnType { .. }
         | SchemaOp::PurgeColumn { .. }

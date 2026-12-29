@@ -96,6 +96,20 @@ pub(crate) fn link_records(
         }],
         &[inverse_action],
     )?;
+    let fw1 = crate::formulas::recompute_cross_table_formulas(
+        &tx,
+        rel.source_table_id,
+        source_id,
+        None,
+        &[(rel.target_table_id, target_id)],
+    )?;
+    let fw2 = crate::formulas::recompute_cross_table_formulas(
+        &tx,
+        rel.target_table_id,
+        target_id,
+        None,
+        &[(rel.source_table_id, source_id)],
+    )?;
     tx.commit()?;
 
     Ok(CommandOutcome {
@@ -104,7 +118,7 @@ pub(crate) fn link_records(
         column_id: Some(rel.source_column_id),
         relation_id: Some(relation_id),
         record_id: Some(source_id),
-        soft_warnings: 0,
+        soft_warnings: fw1.saturating_add(fw2),
         schema_impact: None,
     })
 }
@@ -172,6 +186,20 @@ pub(crate) fn unlink_records(
             sort_order,
         }],
     )?;
+    let fw1 = crate::formulas::recompute_cross_table_formulas(
+        &tx,
+        rel.source_table_id,
+        source_id,
+        None,
+        &[(rel.target_table_id, target_id)],
+    )?;
+    let fw2 = crate::formulas::recompute_cross_table_formulas(
+        &tx,
+        rel.target_table_id,
+        target_id,
+        None,
+        &[(rel.source_table_id, source_id)],
+    )?;
     tx.commit()?;
 
     Ok(CommandOutcome {
@@ -180,7 +208,7 @@ pub(crate) fn unlink_records(
         column_id: Some(rel.source_column_id),
         relation_id: Some(relation_id),
         record_id: Some(source_id),
-        soft_warnings: 0,
+        soft_warnings: fw1.saturating_add(fw2),
         schema_impact: None,
     })
 }

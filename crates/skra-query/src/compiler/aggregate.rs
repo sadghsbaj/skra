@@ -18,7 +18,7 @@ use super::rollup::{
 use super::{
     CompileState, CompiledAggregateMeta, CompiledAggregateQuery, CompiledGroupKey,
     CompiledRollupMeta, MAX_AGGREGATES, MAX_GROUP_BY_COLS, MAX_ROLLUPS_PER_QUERY, MAX_SORT_CLAUSES,
-    validate_physical_ident,
+    effective_sql_field_type, validate_physical_ident,
 };
 use crate::error::QueryError;
 
@@ -253,7 +253,8 @@ fn compile_group_by_expr(
                     };
                     (eff_ft, Some(meta))
                 } else {
-                    (Some(col.field_type), None)
+                    let (eff_ft, _) = effective_sql_field_type(col)?;
+                    (Some(eff_ft), None)
                 }
             }
         };
@@ -447,11 +448,6 @@ pub(super) fn non_empty_sql_expr(
         }
         ColumnRef::User(cid) => {
             let col = st.active_column(table_id, cid)?;
-            if col.field_type == FieldType::Formula {
-                return Err(QueryError::IncompatiblePredicate {
-                    detail: "Formula columns are not yet queryable in M2".to_owned(),
-                });
-            }
             if col.field_type == FieldType::Rollup {
                 let expr = preagg_exprs
                     .get(&cid)
@@ -497,16 +493,17 @@ pub(super) fn non_empty_sql_expr(
                 );
                 return Ok((pred, Some(col.field_type), 0));
             }
+            let (eff_ft, eff_scale) = effective_sql_field_type(col)?;
             let cq = validate_physical_ident(&col.physical_name)?;
             let expr = format!("{alias}.{cq}");
-            let pred = match col.field_type {
+            let pred = match eff_ft {
                 FieldType::Text => format!("({expr} IS NOT NULL AND {expr} != '')"),
                 FieldType::MultiSelect | FieldType::Attachment => {
                     format!("({expr} IS NOT NULL AND {expr} != '[]' AND {expr} != '')")
                 }
                 _ => format!("{expr} IS NOT NULL"),
             };
-            Ok((pred, Some(col.field_type), col.type_config.decimal_scale))
+            Ok((pred, Some(eff_ft), eff_scale))
         }
     }
 }
@@ -529,9 +526,7 @@ fn resolve_physical_col_ref(
         }),
         ColumnRef::User(cid) => {
             let col = st.active_column(table_id, cid)?;
-            if !col.field_type.has_physical_column()
-                || matches!(col.field_type, FieldType::Rollup | FieldType::Formula)
-            {
+            if !col.field_type.has_physical_column() || col.field_type == FieldType::Rollup {
                 return Err(QueryError::IncompatiblePredicate {
                     detail: format!(
                         "cannot run direct aggregate over column type {}",
@@ -539,12 +534,9 @@ fn resolve_physical_col_ref(
                     ),
                 });
             }
+            let (eff_ft, eff_scale) = effective_sql_field_type(col)?;
             let cq = validate_physical_ident(&col.physical_name)?;
-            Ok((
-                format!("{alias}.{cq}"),
-                col.field_type,
-                col.type_config.decimal_scale,
-            ))
+            Ok((format!("{alias}.{cq}"), eff_ft, eff_scale))
         }
     }
 }
