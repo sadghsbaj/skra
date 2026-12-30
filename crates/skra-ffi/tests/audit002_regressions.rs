@@ -4,6 +4,8 @@
 //! timezone-aware `FfiQueryContext` + volatile `now()`, structured `FfiError` params & path
 //! sanitization, and streaming external blob FFI + security guards.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;

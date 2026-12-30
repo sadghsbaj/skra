@@ -4,6 +4,8 @@
 //! hard/soft constraints, dry-run & 12-step atomic rebuilds with quarantine, soft-delete
 //! referential policies (including cyclic cascades), M:N links, Undo/Redo, and tiered blobs.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fs;
 

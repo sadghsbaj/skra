@@ -2,7 +2,7 @@
 //! engine format migrations, Online Backup API, and active cloud-sync folder detection.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -257,7 +257,7 @@ pub(crate) fn atomic_write(
 
     let staged = tmp_dir.join(format!("{}.tmp", Uuid::now_v7()));
     let write_res = (|| -> Result<(), StorageError> {
-        let mut file = File::create(&staged).map_err(|e| StorageError::io(&staged, e))?;
+        let mut file = crate::exchange::create_new_staged_file(&staged)?;
         file.write_all(bytes)
             .map_err(|e| StorageError::io(&staged, e))?;
         file.sync_all().map_err(|e| StorageError::io(&staged, e))?;
@@ -282,11 +282,22 @@ pub(crate) fn atomic_write(
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "best-effort directory fsync after crash-atomic rename"
+)]
 fn sync_dir(dir: &Path) {
     if let Ok(f) = File::open(dir) {
         let _ = f.sync_all();
     }
 }
+
+fn fsync_regular_file(path: &Path) -> Result<(), StorageError> {
+    let f = crate::exchange::open_regular_file_nofollow(path)?;
+    f.sync_all().map_err(|e| StorageError::io(path, e))
+}
+
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Writes `manifest.json` atomically into the bundle root.
 pub(crate) fn write_manifest(
@@ -297,20 +308,24 @@ pub(crate) fn write_manifest(
     atomic_write(&paths.tmp, &paths.manifest, &json)
 }
 
-/// Reads `manifest.json` if present and valid.
+/// Reads `manifest.json` if present and valid (symlink-safe, FIFO-safe, bounded to 1 MiB).
 ///
 /// # Errors
-/// Returns [`StorageError::Io`] or [`StorageError::Json`] if `manifest.json` cannot be read
-/// or deserialized.
+/// Returns [`StorageError::Io`], [`StorageError::NotFound`], [`StorageError::InvalidState`],
+/// or [`StorageError::Json`] if `manifest.json` is missing, not a regular file, exceeds 1 MiB,
+/// or cannot be deserialized.
 pub fn read_manifest(bundle_dir: &Path) -> Result<BundleManifest, StorageError> {
     let path = bundle_dir.join("manifest.json");
-    let meta = fs::symlink_metadata(&path).map_err(|e| StorageError::io(&path, e))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    let file = crate::exchange::open_regular_file_nofollow(&path)?;
+    let mut raw = Vec::new();
+    file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| StorageError::io(&path, e))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
         return Err(StorageError::InvalidState {
-            code: "symlink_not_allowed",
+            code: "manifest_too_large",
         });
     }
-    let raw = fs::read(&path).map_err(|e| StorageError::io(&path, e))?;
     Ok(serde_json::from_slice(&raw)?)
 }
 
@@ -621,8 +636,7 @@ pub(crate) fn create_online_backup(
             backup.run_to_completion(256, Duration::from_millis(5), None)?;
         }
         drop(dst);
-        let f = File::open(&staged).map_err(|e| StorageError::io(&staged, e))?;
-        f.sync_all().map_err(|e| StorageError::io(&staged, e))?;
+        fsync_regular_file(&staged)?;
         Ok(())
     })();
 
@@ -695,9 +709,7 @@ pub(crate) fn bootstrap_new_database(
             tx.commit()?;
         }
         drop(conn);
-        let f = File::open(&staged_sqlite).map_err(|e| StorageError::io(&staged_sqlite, e))?;
-        f.sync_all()
-            .map_err(|e| StorageError::io(&staged_sqlite, e))?;
+        fsync_regular_file(&staged_sqlite)?;
         Ok(())
     })();
 

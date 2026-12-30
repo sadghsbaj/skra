@@ -2,7 +2,7 @@
 //! and BLAKE3 integrity guards) plus self-contained flat `.sqlite` snapshot export.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -21,8 +21,8 @@ use crate::bundle::{
 use crate::catalog;
 use crate::error::StorageError;
 use crate::exchange::{
-    ensure_no_symlink_ancestors_collapsed, open_prechecked_zip_archive, open_regular_file_nofollow,
-    strip_trailing_separators, sync_dir, verify_output_path_safe,
+    create_new_staged_file, ensure_no_symlink_ancestors_collapsed, open_prechecked_zip_archive,
+    open_regular_file_nofollow, strip_trailing_separators, sync_dir, verify_output_path_safe,
 };
 use crate::{Database, verify};
 
@@ -172,7 +172,7 @@ fn finalize_standalone_sqlite(sqlite_path: &Path) -> Result<(), StorageError> {
         conn.pragma_update(None, "journal_mode", "DELETE")?;
     }
     remove_sqlite_sidecars(sqlite_path);
-    let f = File::open(sqlite_path).map_err(|e| StorageError::io(sqlite_path, e))?;
+    let f = open_regular_file_nofollow(sqlite_path)?;
     f.sync_all().map_err(|e| StorageError::io(sqlite_path, e))?;
     Ok(())
 }
@@ -291,11 +291,7 @@ fn write_archive_zip(
     paths: &BundlePaths,
     external_blobs: &[(BlobHash, u64)],
 ) -> Result<(usize, u64), StorageError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let zip_file = opts
-        .open(staged_zip)
-        .map_err(|e| StorageError::io(staged_zip, e))?;
+    let zip_file = create_new_staged_file(staged_zip)?;
 
     let mut writer = ZipWriter::new(zip_file);
     let file_opts = SimpleFileOptions::default()
@@ -315,8 +311,7 @@ fn write_archive_zip(
     writer
         .start_file("data.sqlite", file_opts)
         .map_err(|e| zip_io_err(staged_zip, &e))?;
-    let mut sqlite_file =
-        File::open(staged_sqlite).map_err(|e| StorageError::io(staged_sqlite, e))?;
+    let mut sqlite_file = open_regular_file_nofollow(staged_sqlite)?;
     let mut buf = vec![0u8; STREAM_BUF_BYTES];
     loop {
         let n = sqlite_file
@@ -769,9 +764,7 @@ fn extract_entry_bounded<R: Read>(
     expected_blob_hash: Option<BlobHash>,
     buf: &mut [u8],
 ) -> Result<u64, StorageError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    let mut out = opts.open(dest).map_err(|e| StorageError::io(dest, e))?;
+    let mut out = create_new_staged_file(dest)?;
 
     let mut limited = entry.take(entry_cap.saturating_add(1));
     let mut hasher = expected_blob_hash.map(|_| blake3::Hasher::new());

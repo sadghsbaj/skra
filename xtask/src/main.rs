@@ -1,12 +1,17 @@
 //! Tiered verification & repository automation runner for Skra.
 //!
 //! Usage:
-//!   `cargo tier1` — Fast local gate (file-size cap, token codegen check, fmt, clippy, unit tests)
+//!   `cargo tier1` — Fast local gate (file-size cap, token codegen check, guardrails, fmt, clippy, unit tests)
 //!   `cargo tier2` — PR/pre-push gate (tier1 + doc-tests + Kotlin UniFFI bindings + cargo-deny / cargo-audit; mandatory in CI)
 //!   `cargo tier3` — Deep gate (mutation tests via cargo-mutants + fuzz target build check)
 //!   `cargo xtask file-sizes` — Check production source file line limits
+//!   `cargo xtask check-guardrails` — Run offline license, FFI feature-hygiene, and lint-suppression checks
 //!   `cargo xtask codegen-tokens [--check]` — Generate or verify CSS/Kotlin tokens from OKLCH SSOT
 
+#![allow(clippy::disallowed_methods)]
+
+mod guardrails;
+mod lint_scan;
 mod tokens;
 
 use std::env;
@@ -33,6 +38,7 @@ fn main() -> ExitCode {
         (Some("tier2"), []) => run_tier2(),
         (Some("tier3"), []) => run_tier3(),
         (Some("file-sizes"), []) => check_file_sizes(),
+        (Some("check-guardrails"), []) => guardrails::run_all_guardrails(&workspace_root()),
         (Some("check-ffi-bindings"), []) => check_ffi_bindings(),
         (Some("codegen-tokens"), []) => tokens::run_codegen_tokens(&workspace_root(), false, None),
         (Some("codegen-tokens"), [flag]) if flag == "--check" => {
@@ -64,7 +70,7 @@ fn print_help() {
     println!();
     println!("Commands:");
     println!(
-        "  cargo tier1                           Fast local checks: file-sizes, tokens, rustfmt, clippy, tests"
+        "  cargo tier1                           Fast local checks: file-sizes, tokens, guardrails, rustfmt, clippy, tests"
     );
     println!(
         "  cargo tier2                           Pre-push checks: tier1 + doc-tests + ffi-bindings + deny/audit"
@@ -74,6 +80,9 @@ fn print_help() {
     );
     println!(
         "  cargo xtask file-sizes                Enforce production source file line cap (1,200 lines)"
+    );
+    println!(
+        "  cargo xtask check-guardrails          Run offline license, FFI feature-hygiene, and lint-suppression gates"
     );
     println!(
         "  cargo xtask check-ffi-bindings        Build skra-ffi cdylib and verify Kotlin UniFFI codegen"
@@ -91,6 +100,11 @@ fn run_tier1() -> Result<(), String> {
 
     println!("==> [Tier 1] Checking design token codegen parity");
     tokens::check_tokens_codegen(&workspace_root())?;
+
+    println!(
+        "==> [Tier 1] Checking offline guardrails (licenses, FFI feature hygiene, lint suppressions)"
+    );
+    guardrails::run_all_guardrails(&workspace_root())?;
 
     println!("==> [Tier 1] Checking formatting (rustfmt)");
     run_cargo(&["fmt", "--all", "--", "--check"])?;

@@ -17,97 +17,14 @@ use crate::bundle::{BundlePaths, atomic_write, verify_real_dir_no_symlinks};
 use crate::catalog::{self, now_ms};
 use crate::ddl::quote_ident;
 use crate::error::StorageError;
+#[cfg(unix)]
+use crate::exchange::o_nofollow_nonblock;
 use crate::exchange::{open_regular_file_nofollow, sync_dir, verify_output_path_safe};
 
 /// Threshold separating inline SQLite blobs (`< 64 KiB`) from external sharded files (`>= 64 KiB`).
 pub const INLINE_BLOB_THRESHOLD_BYTES: usize = 64 * 1024;
 
 const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
-
-#[cfg(unix)]
-const fn o_nofollow_nonblock() -> i32 {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        0o400_000 | 0o4_000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        )
-    ))]
-    {
-        0o100_000 | 0o4_000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "mips", target_arch = "mips64")
-    ))]
-    {
-        0x20000 | 0x0080
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        0x20000 | 0x4000
-    }
-    #[cfg(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        0x0100 | 0x0004
-    }
-    #[cfg(not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "m68k",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )
-        ),
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        compile_error!("unsupported unix target for O_NOFOLLOW | O_NONBLOCK");
-    }
-}
 
 /// Opens an external blob file strictly without following symlinks and without blocking on FIFOs,
 /// verifying that `blobs/`, `blobs/<ab>`, and the file itself are real regular objects.
@@ -139,7 +56,17 @@ pub(crate) fn open_external_blob_readonly(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(o_nofollow_nonblock());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens external blob with O_NOFOLLOW | O_NONBLOCK followed by fstat regular-file check"
+    )]
     let file = opts.open(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             StorageError::BlobNotFound(hash)
@@ -364,6 +291,15 @@ pub(crate) fn stage_blob_from_file(
                 let tmp_path = paths.tmp.join(format!("blob-{}.tmp", Uuid::now_v7()));
                 let mut opts = OpenOptions::new();
                 opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(o_nofollow_nonblock());
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "stages external blob into bundle tmp dir with create_new(true) + O_NOFOLLOW before atomic rename"
+                )]
                 let mut f = opts
                     .open(&tmp_path)
                     .map_err(|e| StorageError::io(&tmp_path, e))?;
@@ -534,6 +470,10 @@ pub(crate) fn export_blob_to_file(
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(o_nofollow_nonblock());
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates unique staged export temp file with create_new(true) + O_NOFOLLOW before atomic rename"
+        )]
         let mut out = opts
             .open(&staged)
             .map_err(|e| StorageError::io(&staged, e))?;

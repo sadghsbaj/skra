@@ -47,11 +47,26 @@ specs/            Braindumps, ADRs, architecture docs, roadmap, plans
 - Data integrity is non-negotiable: preserve superseded conflict data, use atomic migrations, never silently drop user data.
 - Keep dependencies minimal and vetted (`deny.toml`). Pin GitHub Actions to full commit SHAs.
 
+## Pre-Implementation Invariants
+
+Apply these concrete invariants before writing production code:
+
+1. **Bounded & streaming I/O:** Never materialize untrusted files, archives, spreadsheets, or blobs unbounded in memory. Stream in fixed chunks with explicit byte/entry/row/column/cell budgets.
+2. **Symlink- and FIFO-safe filesystem access:** Never use raw `std::fs::read`/`write`/`copy`/`File::open`/`File::create` in production crates (blocked by `clippy.toml`). Open user paths with `O_NOFOLLOW | O_NONBLOCK`, `fstat` regular-file verification, and atomic `create_new` + `fsync` + `rename` writes.
+3. **Fail closed on options, parsers, and errors:** Never silently drop, ignore, or downgrade unsupported options, unknown formats, malformed inputs, or non-`NotFound` filesystem errors.
+4. **Atomic compound mutations & concurrency locks:** Multi-step state changes and batch commands must execute inside a single transaction/savepoint. Serialize concurrent sync/maintenance operations with an explicit lock rather than assuming single-threaded callers.
+5. **Single source of truth for validation:** Enforce path guards, schema invariants, and entity references once in the owning layer (`skra-storage` / `skra-model`) instead of duplicating partial checks across CLI/FFI callers.
+6. **Explicit time, timezone, and locale context:** Never read wall-clock system timezone or process locale implicitly in core/query/render logic; pass explicit `QueryContext` / `Locale` / UTC timestamps across API and FFI boundaries.
+7. **Overflow-safe arithmetic & UTF-8 slicing:** Use checked/saturating arithmetic and `f64::is_finite()` guards on user-controlled dimensions, counts, and chart coordinates; never slice UTF-8 strings by raw byte offset without `char::len_utf8()`.
+8. **CRDT & schema convergence hooks:** Every new persisted entity or schema op must wire into replay, checkpoints, tombstones, `verify()`, and out-of-order multi-peer convergence tests (including `PurgeTable` / `ChangeColumnType` interactions).
+9. **FFI boundary & feature hygiene:** Keep FFI error messages free of raw host filesystem paths (pass sanitized parameters instead), keep `skra-ffi` default features free of CLI/bindgen crates, and verify cross-target feature/license compatibility (`deny.toml`, Android NDK).
+10. **Strict lint & schema discipline:** Never add crate-level `#![allow(...)]` or non-test `#[allow(...)]` for denied safety lints; justified low-level IO primitives must use narrow `#[expect(clippy::disallowed_methods, reason = "...")]`. Keep JSON Schemas recursive across `$defs` and synchronized with Rust DTOs.
+
 ## Testing & Verification
 
 - Write thorough, meaningful tests with high coverage on logic and invariants (unit, integration, property tests, mutation tests via `cargo-mutants`, fuzzing via `cargo-fuzz`). Do not write pointless tests just to pad coverage numbers.
 - Run tiered checks via `xtask`:
-  - `cargo tier1` — fast local check during development (`file-sizes`, `codegen-tokens --check`, `rustfmt`, `clippy -D warnings`, tests).
+  - `cargo tier1` — fast local check during development (`file-sizes`, `codegen-tokens --check`, `check-guardrails`, `rustfmt`, `clippy -D warnings`, tests).
   - `cargo tier2` — before committing/pushing (`tier1` + doc-tests + `check-ffi-bindings` + `cargo-deny`/`cargo-audit`).
   - `cargo tier3` — deep verification (`tier2` + mutation tests via `cargo-mutants` + fuzz target build check).
 

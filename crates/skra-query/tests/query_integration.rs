@@ -1,5 +1,7 @@
 //! End-to-end integration tests for `skra-query` and `skra-storage` v2 FTS5 migration.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};

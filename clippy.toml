@@ -1,3 +1,7 @@
+# Deterministic static guardrails for Skra production crates.
+# Production call sites implementing vetted low-level safe-IO primitives must use
+# `#[expect(clippy::disallowed_methods, reason = "...")]` at the narrowest scope.
+
 doc-valid-idents = [
     "BLAKE3",
     "BM25",
@@ -7,7 +11,10 @@ doc-valid-idents = [
     "JavaScript",
     "JSONPath",
     "macOS",
+    "NDJSON",
+    "OKLCH",
     "OneDrive",
+    "OOXML",
     "OpLog",
     "QuickJS",
     "SQLite",
@@ -15,5 +22,24 @@ doc-valid-idents = [
     "UniFFI",
     "UUIDv7",
     "WebDAV",
-    ".."
+    "..",
+]
+
+disallowed-methods = [
+    { path = "std::fs::read", reason = "Use bounded O_NOFOLLOW + O_NONBLOCK + fstat readers instead of unbounded std::fs::read." },
+    { path = "std::fs::read_to_string", reason = "Use bounded O_NOFOLLOW + O_NONBLOCK + fstat readers instead of unbounded std::fs::read_to_string." },
+    { path = "std::fs::write", reason = "Use atomic temp-file + create_new(true) + fsync + rename helpers instead of non-atomic std::fs::write." },
+    { path = "std::fs::copy", reason = "std::fs::copy follows symlinks; use O_NOFOLLOW + bounded streaming copy into an atomic temp file." },
+    { path = "std::fs::File::open", reason = "Use OpenOptions with O_NOFOLLOW | O_NONBLOCK + fstat (or a vetted fsync_dir helper) instead of raw File::open." },
+    { path = "std::fs::File::create", reason = "Use OpenOptions::create_new(true) with O_NOFOLLOW + atomic rename instead of raw File::create." },
+    { path = "std::fs::OpenOptions::open", reason = "Route file opens through vetted O_NOFOLLOW/create_new safe-IO helpers with an explicit #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+    { path = "calamine::Reader::worksheet_range", reason = "Use calamine::Reader::worksheet_cells_reader with explicit row/column/cell budgets to prevent sparse-grid OOM." },
+    { path = "calamine::Reader::worksheet_range_at", reason = "Use calamine::Reader::worksheet_cells_reader with explicit row/column/cell budgets to prevent sparse-grid OOM." },
+    { path = "calamine::Reader::worksheets", reason = "Use calamine::Reader::worksheet_cells_reader with explicit row/column/cell budgets to prevent sparse-grid OOM." },
+    { path = "calamine::Reader::worksheet_formula", reason = "Use calamine::Reader::worksheet_cells_reader with explicit row/column/cell budgets to prevent sparse-grid OOM." },
+    { path = "calamine::ReaderRef::worksheet_range_ref", reason = "Use calamine::Reader::worksheet_cells_reader with explicit row/column/cell budgets to prevent sparse-grid OOM." },
+    { path = "calamine::ReaderRef::worksheet_range_at_ref", reason = "Use calamine::Reader::worksheet_cells_reader with explicit row/column/cell budgets to prevent sparse-grid OOM." },
+    { path = "calamine::open_workbook", reason = "Pre-scan ZIP/OOXML budgets with zip_guard before opening a workbook from a vetted File." },
+    { path = "calamine::open_workbook_auto", reason = "Pre-scan ZIP/OOXML budgets with zip_guard before opening a workbook from a vetted File." },
+    { path = "calamine::open_workbook_auto_from_rs", reason = "Pre-scan ZIP/OOXML budgets with zip_guard and reject CFB/OLE polyglots before opening a workbook." },
 ]

@@ -1,5 +1,7 @@
 //! Integration tests exercising `skra` CLI commands (`init`, `inspect`, `verify`, `backup`).
 
+#![allow(clippy::disallowed_methods)]
+
 use std::process::Command;
 
 use tempfile::TempDir;

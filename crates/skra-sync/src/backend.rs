@@ -477,6 +477,10 @@ impl SyncBackend for LocalFolderBackend {
         #[cfg(unix)]
         opts.custom_flags(libc_o_nofollow() | libc_o_nonblock());
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads sync object with O_NOFOLLOW | O_NONBLOCK, fstat regular-file check, and explicit max_bytes cap"
+        )]
         let file = match opts.open(&full) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -529,6 +533,10 @@ impl SyncBackend for LocalFolderBackend {
                 opts.mode(0o600);
                 opts.custom_flags(libc_o_nofollow());
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "creates staged sync temp file with create_new(true), mode 0600, and O_NOFOLLOW before atomic publish"
+            )]
             let mut f = opts
                 .open(&tmp_path)
                 .map_err(|e| SyncError::Backend(format!("create_new tmp failed: {e}")))?;
@@ -557,6 +565,10 @@ impl SyncBackend for LocalFolderBackend {
             let _ = fs::remove_file(&tmp_path);
             return Err(SyncError::Backend(format!("atomic rename failed: {e}")));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "best-effort parent directory fsync after atomic sync file publish"
+        )]
         if let Ok(dir_f) = File::open(parent) {
             let _ = dir_f.sync_all();
         }
@@ -598,6 +610,10 @@ fn publish_immutable_via_create_new(
         opts.mode(0o600);
         opts.custom_flags(libc_o_nofollow());
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "publishes immutable ops batch exclusively with create_new(true), mode 0600, and O_NOFOLLOW"
+    )]
     let mut f = opts.open(full).map_err(|open_err| {
         SyncError::Backend(format!(
             "refusing to overwrite existing immutable sync batch {rel_path}: {open_err}"
@@ -931,6 +947,7 @@ impl SyncBackend for MemoryBackend {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

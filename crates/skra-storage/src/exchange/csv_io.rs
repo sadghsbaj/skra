@@ -2,7 +2,7 @@
 //! and formula-injection neutralization) and bounded CSV import parsing (with UTF-8/Windows-1252,
 //! delimiter detection, and cell/memory caps).
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -15,11 +15,12 @@ use crate::bundle::{BundlePaths, validate_header_readonly};
 use crate::error::StorageError;
 use crate::exchange::{
     DetectedTabularData, MAX_IMPORT_CELL_BYTES, MAX_IMPORT_COLS, MAX_IMPORT_FILE_BYTES,
-    MAX_IMPORT_ROWS, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_CELLS, UTF8_BOM, decode_cp1252_bytes,
-    decode_text_bytes, ensure_no_unhandled_export_filter, format_cell_for_export,
-    is_numeric_column, neutralize_csv_formula, open_regular_file_nofollow,
-    prepare_streaming_export_plan, resolve_export_columns, stream_export_plan,
-    strip_trailing_separators, sync_dir, verify_output_path_safe,
+    MAX_IMPORT_ROWS, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_CELLS, UTF8_BOM,
+    create_new_staged_file, decode_cp1252_bytes, decode_text_bytes,
+    ensure_no_unhandled_export_filter, format_cell_for_export, is_numeric_column,
+    neutralize_csv_formula, open_regular_file_nofollow, prepare_streaming_export_plan,
+    resolve_export_columns, stream_export_plan, strip_trailing_separators, sync_dir,
+    verify_output_path_safe,
 };
 
 const CANDIDATE_DELIMITERS: [char; 4] = [',', ';', '\t', '|'];
@@ -106,11 +107,7 @@ pub fn export_records_csv(
     let staged = parent.join(format!(".skra-csv-{}.tmp", Uuid::now_v7()));
 
     let write_res = (|| -> Result<u64, StorageError> {
-        let mut open_opts = OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        let file = open_opts
-            .open(&staged)
-            .map_err(|e| StorageError::io(&staged, e))?;
+        let file = create_new_staged_file(&staged)?;
         let mut writer = std::io::BufWriter::new(file);
         if opts.csv.include_bom {
             writer
@@ -172,11 +169,7 @@ fn export_table_csv_on_conn(
 
     let staged = parent.join(format!(".skra-csv-{}.tmp", Uuid::now_v7()));
     let write_res = (|| -> Result<u64, StorageError> {
-        let mut open_opts = OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        let file = open_opts
-            .open(&staged)
-            .map_err(|e| StorageError::io(&staged, e))?;
+        let file = create_new_staged_file(&staged)?;
         let mut writer = std::io::BufWriter::new(file);
         let count = write_table_csv_on_conn(conn, opts, &mut writer, &staged)?;
         let inner = writer

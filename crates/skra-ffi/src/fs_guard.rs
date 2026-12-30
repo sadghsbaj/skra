@@ -175,6 +175,10 @@ pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<V
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens regular file with O_NOFOLLOW | O_NONBLOCK (or FILE_FLAG_OPEN_REPARSE_POINT), fstat check, and max_bytes cap"
+    )]
     let file = opts.open(&clean).map_err(|e| {
         if is_eloop(&e) {
             FfiError::archive_security("symlink_not_allowed", format!("{}: {e}", clean.display()))
@@ -456,6 +460,15 @@ pub(crate) fn write_file_atomic_checked(
     let write_res = (|| -> Result<(), FfiError> {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(o_nofollow_nonblock());
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "stages FFI export temp file exclusively with create_new(true) + O_NOFOLLOW before atomic rename"
+        )]
         let mut f = opts.open(&staged).map_err(|e| FfiError::io(&staged, &e))?;
         f.write_all(bytes).map_err(|e| FfiError::io(&staged, &e))?;
         f.sync_all().map_err(|e| FfiError::io(&staged, &e))?;
@@ -475,6 +488,10 @@ pub(crate) fn write_file_atomic_checked(
         let _ = fs::remove_file(&staged);
         return Err(FfiError::io(&target_dest, &err));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "best-effort parent directory fsync after atomic FFI export rename"
+    )]
     if let Ok(dir) = fs::File::open(&parent) {
         let _ = dir.sync_all();
     }
@@ -482,6 +499,7 @@ pub(crate) fn write_file_atomic_checked(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use tempfile::TempDir;

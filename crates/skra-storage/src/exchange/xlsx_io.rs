@@ -258,7 +258,7 @@ fn save_workbook_atomic(
         let _ = fs::remove_file(&staged);
         return Err(xlsx_write_err(clean_dest, &err));
     }
-    if let Ok(f) = File::open(&staged) {
+    if let Ok(f) = open_regular_file_nofollow(&staged) {
         let _ = f.sync_all();
     }
     if let Err(err) = verify_output_path_safe(clean_dest, protected_bundle_root) {

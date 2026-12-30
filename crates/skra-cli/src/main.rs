@@ -906,6 +906,10 @@ pub(crate) fn write_file_atomic_no_symlink(
     let write_res = (|| -> Result<(), String> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates unique CLI output temp file exclusively with create_new(true) before fsync + atomic rename"
+        )]
         let mut file = opts
             .open(&tmp_path)
             .map_err(|e| format!("failed creating temp file {}: {e}", tmp_path.display()))?;
@@ -929,6 +933,10 @@ pub(crate) fn write_file_atomic_no_symlink(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("failed to write {}: {e}", target_dest.display()));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "best-effort parent directory fsync after atomic CLI output rename"
+    )]
     if let Ok(dir_f) = std::fs::File::open(&parent) {
         let _ = dir_f.sync_all();
     }

@@ -494,7 +494,7 @@ where
 // --- Secure, bounded, symlink-safe filesystem I/O helpers ---
 
 #[cfg(unix)]
-const fn o_nofollow_nonblock() -> i32 {
+pub(crate) const fn o_nofollow_nonblock() -> i32 {
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(
@@ -612,7 +612,21 @@ pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<File, StorageErr
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = opts.open(&clean).map_err(|e| StorageError::io(&clean, e))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens regular input file with O_NOFOLLOW | O_NONBLOCK (or FILE_FLAG_OPEN_REPARSE_POINT) + fstat check"
+    )]
+    let file = opts.open(&clean).map_err(|e| {
+        if is_nofollow_symlink_err(&e) {
+            StorageError::InvalidState {
+                code: "symlink_not_allowed",
+            }
+        } else if e.kind() == std::io::ErrorKind::NotFound {
+            StorageError::NotFound(clean.clone())
+        } else {
+            StorageError::io(&clean, e)
+        }
+    })?;
     let fmeta = file.metadata().map_err(|e| StorageError::io(&clean, e))?;
     if !fmeta.file_type().is_file() {
         return Err(StorageError::InvalidState {
@@ -620,6 +634,34 @@ pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<File, StorageErr
         });
     }
     Ok(file)
+}
+
+fn is_nofollow_symlink_err(err: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        err.raw_os_error() == Some(40) // ELOOP
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    {
+        matches!(err.raw_os_error(), Some(62 | 31)) // ELOOP | EMLINK
+    }
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+        matches!(err.raw_os_error(), Some(62 | 31 | 79)) // ELOOP | EMLINK | EFTYPE
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// Strips redundant trailing path separators (except root `/` or drive root) so
@@ -809,6 +851,23 @@ pub(crate) fn verify_output_path_safe(
     Ok((collapsed_parent, collapsed_dest))
 }
 
+/// Creates a brand-new staged temp file exclusively (`create_new(true)` + `O_NOFOLLOW` on Unix)
+/// for crash-atomic `write -> sync_all -> rename` flows.
+pub(crate) fn create_new_staged_file(path: &Path) -> Result<File, StorageError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nofollow_nonblock());
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "centralized exclusive temp-file creation helper with create_new(true) + O_NOFOLLOW"
+    )]
+    opts.open(path).map_err(|e| StorageError::io(path, e))
+}
+
 /// Writes `bytes` crash-atomically to `dest` via a sibling temp file + `sync_all` + `rename`,
 /// refusing symlinks, non-regular files, and live bundle targets.
 pub(crate) fn write_atomic_file_checked(
@@ -822,11 +881,7 @@ pub(crate) fn write_atomic_file_checked(
 
     let staged = parent.join(format!(".skra-export-{}.tmp", Uuid::now_v7()));
     let write_res = (|| -> Result<(), StorageError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        let mut file = opts
-            .open(&staged)
-            .map_err(|e| StorageError::io(&staged, e))?;
+        let mut file = create_new_staged_file(&staged)?;
         file.write_all(bytes)
             .map_err(|e| StorageError::io(&staged, e))?;
         file.sync_all().map_err(|e| StorageError::io(&staged, e))?;
@@ -851,6 +906,10 @@ pub(crate) fn write_atomic_file_checked(
 }
 
 /// Best-effort directory fsync for crash-safe atomic renames.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "best-effort directory fsync after crash-atomic rename"
+)]
 pub(crate) fn sync_dir(dir: &Path) {
     if let Ok(f) = File::open(dir) {
         let _ = f.sync_all();

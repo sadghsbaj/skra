@@ -3,6 +3,8 @@
 //! - CRUD and validation for Views, Dashboards, and `ImportProfiles`
 //! - `PurgeTable` cleanup and `verify()` integrity checks on v5 tables.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 
 use skra_model::{

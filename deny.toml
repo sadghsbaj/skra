@@ -1,7 +1,7 @@
 # Supply-chain security & license policy for Skra (`cargo deny check`).
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]

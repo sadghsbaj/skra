@@ -2,6 +2,8 @@
 //! widget linking, global filters, cycle-safe link resolution, SQLite pushdown vector charts,
 //! and JSON Schema contract parity against `schemas/`.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;

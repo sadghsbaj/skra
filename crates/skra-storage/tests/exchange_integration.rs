@@ -2,6 +2,8 @@
 //! `.skra` archives (roundtrip + security guards), flat `.sqlite`, CSV, XLSX, JSON/NDJSON,
 //! tabular import preview/upsert/FK/quarantine/OpLog/Undo, and deterministic schema dumps.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;

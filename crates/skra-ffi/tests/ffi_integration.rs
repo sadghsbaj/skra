@@ -3,6 +3,8 @@
 //! queries/search/cancellation, Render-IR/Charts, Import/Export + zip-slip security,
 //! two-peer E2EE sync + conflicts, and Kotlin `uniffi-bindgen` codegen verification.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(feature = "bindgen-cli")]

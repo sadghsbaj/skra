@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
@@ -20,9 +20,9 @@ use crate::error::StorageError;
 use crate::exchange::{
     DetectedTabularData, MAX_IMPORT_CELL_BYTES, MAX_IMPORT_COLS, MAX_IMPORT_FILE_BYTES,
     MAX_IMPORT_ROWS, MAX_IMPORT_TOTAL_BYTES, MAX_IMPORT_TOTAL_CELLS, UTF8_BOM,
-    ensure_no_unhandled_export_filter, open_regular_file_nofollow, prepare_streaming_export_plan,
-    resolve_export_columns, stream_export_plan, strip_trailing_separators, sync_dir,
-    verify_output_path_safe,
+    create_new_staged_file, ensure_no_unhandled_export_filter, open_regular_file_nofollow,
+    prepare_streaming_export_plan, resolve_export_columns, stream_export_plan,
+    strip_trailing_separators, sync_dir, verify_output_path_safe,
 };
 
 /// Exports all active records of `table_id` as a JSON array (`ndjson = false`) or
@@ -110,11 +110,7 @@ pub fn export_records_json(
     let staged = parent.join(format!(".skra-json-{}.tmp", Uuid::now_v7()));
 
     let write_res = (|| -> Result<u64, StorageError> {
-        let mut open_opts = OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        let file = open_opts
-            .open(&staged)
-            .map_err(|e| StorageError::io(&staged, e))?;
+        let file = create_new_staged_file(&staged)?;
         let mut writer = BufWriter::new(file);
 
         if !ndjson {
@@ -168,11 +164,7 @@ fn export_table_json_on_conn(
     let staged = parent.join(format!(".skra-json-{}.tmp", Uuid::now_v7()));
 
     let write_res = (|| -> Result<u64, StorageError> {
-        let mut open_opts = OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        let file = open_opts
-            .open(&staged)
-            .map_err(|e| StorageError::io(&staged, e))?;
+        let file = create_new_staged_file(&staged)?;
         let mut writer = BufWriter::new(file);
 
         if !ndjson {

@@ -171,6 +171,10 @@ impl SyncKey {
             }
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads sync key file with O_NOFOLLOW | O_NONBLOCK, fstat regular-file check, and 1 KiB cap"
+        )]
         let file = opts.open(path)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
@@ -216,6 +220,10 @@ impl SyncKey {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "writes new sync key exclusively with create_new(true) and Unix mode 0600"
+        )]
         let mut f = opts.open(path)?;
         let encoded = self.to_base64();
         f.write_all(encoded.as_bytes())?;
@@ -749,6 +757,7 @@ pub fn blind_discovery_tags_window(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
