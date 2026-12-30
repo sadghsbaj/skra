@@ -31,12 +31,12 @@ license = "Apache-2.0"
 repository = "https://github.com/sadghsbaj/skra"
 
 [workspace.dependencies]
-skra-model = { path = "crates/skra-model" }
-skra-storage = { path = "crates/skra-storage" }
-skra-query = { path = "crates/skra-query" }
-skra-script = { path = "crates/skra-script" }
-skra-sync = { path = "crates/skra-sync" }
-skra-render = { path = "crates/skra-render" }
+skra-model = { version = "0.1.0", path = "crates/skra-model" }
+skra-storage = { version = "0.1.0", path = "crates/skra-storage" }
+skra-query = { version = "0.1.0", path = "crates/skra-query" }
+skra-script = { version = "0.1.0", path = "crates/skra-script" }
+skra-sync = { version = "0.1.0", path = "crates/skra-sync" }
+skra-render = { version = "0.1.0", path = "crates/skra-render" }
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
 blake3 = { version = "1", features = ["zeroize"] }
