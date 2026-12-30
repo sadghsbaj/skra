@@ -650,3 +650,596 @@ fn cli_schema_types_out_rejects_bundle_files_and_symlinks() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_export_import_dry_run_upsert_archive_and_dump_schema() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use skra_model::{
+        ApiName, CellValue, ColumnConstraints, ColumnId, ColumnSpec, Command as SkraCommand,
+        Decimal, DisplayName, FieldType, SchemaOp, TableId, TypeConfig,
+    };
+    use skra_storage::{CreateConfig, Database};
+
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("exchange_cli_db");
+
+    let db = Database::create(&db_dir, &CreateConfig::new("ExchangeCLI"))?;
+    let tid = TableId::new_v7();
+    let c_sku = ColumnId::new_v7();
+    let c_name = ColumnId::new_v7();
+    let c_price = ColumnId::new_v7();
+    db.execute(SkraCommand::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("items")?,
+        display_name: DisplayName::new("Items")?,
+        description: String::new(),
+        columns: vec![
+            ColumnSpec {
+                column_id: Some(c_sku),
+                api_name: ApiName::new("sku")?,
+                display_name: DisplayName::new("SKU")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            },
+            ColumnSpec {
+                column_id: Some(c_name),
+                api_name: ApiName::new("name")?,
+                display_name: DisplayName::new("Name")?,
+                field_type: FieldType::Text,
+                type_config: TypeConfig::default(),
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            },
+            ColumnSpec {
+                column_id: Some(c_price),
+                api_name: ApiName::new("price")?,
+                display_name: DisplayName::new("Price")?,
+                field_type: FieldType::Decimal,
+                type_config: TypeConfig {
+                    decimal_scale: 2,
+                    ..TypeConfig::default()
+                },
+                constraints: ColumnConstraints::default(),
+                default_value: None,
+            },
+        ],
+    })))?;
+
+    let mut row = BTreeMap::new();
+    row.insert(c_sku, CellValue::Text("00123".to_owned()));
+    row.insert(c_name, CellValue::Text("=FormulaText".to_owned()));
+    row.insert(c_price, CellValue::Decimal("14.50".parse::<Decimal>()?));
+    db.execute(SkraCommand::InsertRecord {
+        table_id: tid,
+        record_id: None,
+        values: row,
+    })?;
+    drop(db);
+
+    // 1. `skra export` -> csv (default formula guard), xlsx, json, ndjson, sqlite, skra
+    let csv_out = tmp.path().join("items.csv");
+    let csv_res = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "csv",
+            "--table",
+            "items",
+            "--delimiter",
+            ";",
+            "--out",
+            &csv_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        csv_res.status.success(),
+        "csv export failed: {}",
+        String::from_utf8_lossy(&csv_res.stderr)
+    );
+    let csv_text = std::fs::read_to_string(&csv_out)?;
+    assert!(csv_text.contains("00123;'=FormulaText;14.50"));
+
+    // `--no-formula-guard` disables prefixing.
+    let csv_raw_out = tmp.path().join("items_raw.csv");
+    let csv_raw_res = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "csv",
+            "--table",
+            "items",
+            "--no-formula-guard",
+            "--out",
+            &csv_raw_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(csv_raw_res.status.success());
+    assert!(std::fs::read_to_string(&csv_raw_out)?.contains("00123,=FormulaText,14.50"));
+
+    for (fmt, fname) in [
+        ("xlsx", "items.xlsx"),
+        ("json", "items.json"),
+        ("ndjson", "items.ndjson"),
+    ] {
+        let out = tmp.path().join(fname);
+        let res = Command::new(bin)
+            .args([
+                "export",
+                &db_dir.to_string_lossy(),
+                "--format",
+                fmt,
+                "--table",
+                "items",
+                "--out",
+                &out.to_string_lossy(),
+            ])
+            .output()?;
+        assert!(
+            res.status.success(),
+            "export {fmt} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(out.exists());
+    }
+
+    let flat_out = tmp.path().join("flat.sqlite");
+    let flat_res = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "sqlite",
+            "--out",
+            &flat_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(flat_res.status.success());
+    assert!(flat_out.exists());
+
+    let skra_out = tmp.path().join("bundle.skra");
+    let skra_res = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "skra",
+            "--out",
+            &skra_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(skra_res.status.success());
+    assert!(skra_out.exists());
+
+    // Refuse overwriting live bundle data.sqlite!
+    let evil_export = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "sqlite",
+            "--out",
+            &db_dir.join("data.sqlite").to_string_lossy(),
+        ])
+        .output()?;
+    assert!(!evil_export.status.success());
+
+    // 2. `skra import --dry-run`
+    let import_csv = tmp.path().join("incoming.csv");
+    std::fs::write(
+        &import_csv,
+        "sku;name;price\n00123;Updated Widget;19.99\n00456;New Widget;5.00\n",
+    )?;
+    let dry_res = Command::new(bin)
+        .args([
+            "import",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "csv",
+            "--in",
+            &import_csv.to_string_lossy(),
+            "--dry-run",
+        ])
+        .output()?;
+    assert!(
+        dry_res.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_res.stderr)
+    );
+    let preview: serde_json::Value = serde_json::from_slice(&dry_res.stdout)?;
+    assert_eq!(preview["detected_delimiter"], ";");
+    assert_eq!(preview["columns"][0]["has_leading_zeros"], true);
+    assert_eq!(preview["columns"][0]["inferred_type"], "text");
+
+    // 3. `skra import` with `--upsert-key sku`
+    let imp_res = Command::new(bin)
+        .args([
+            "import",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "csv",
+            "--in",
+            &import_csv.to_string_lossy(),
+            "--table",
+            "items",
+            "--upsert-key",
+            "sku",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        imp_res.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imp_res.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&imp_res.stdout)?;
+    assert_eq!(rep["updated_rows"], 1);
+    assert_eq!(rep["inserted_rows"], 1);
+
+    // 4. `skra import --format skra` into a fresh directory
+    let restored_dir = tmp.path().join("restored_cli_db");
+    let imp_skra = Command::new(bin)
+        .args([
+            "import",
+            &restored_dir.to_string_lossy(),
+            "--format",
+            "skra",
+            "--in",
+            &skra_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        imp_skra.status.success(),
+        "skra import failed: {}",
+        String::from_utf8_lossy(&imp_skra.stderr)
+    );
+    let verify_restored = Command::new(bin)
+        .args(["verify", &restored_dir.to_string_lossy(), "--json"])
+        .output()?;
+    assert!(verify_restored.status.success());
+
+    // 5. `skra dump-schema` (stdout and --out, deterministic)
+    let dump_stdout = Command::new(bin)
+        .args(["dump-schema", &db_dir.to_string_lossy()])
+        .output()?;
+    assert!(dump_stdout.status.success());
+    let dump_file = tmp.path().join("schema_dump.json");
+    let dump_out_res = Command::new(bin)
+        .args([
+            "dump-schema",
+            &db_dir.to_string_lossy(),
+            "--out",
+            &dump_file.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(dump_out_res.status.success());
+    assert_eq!(std::fs::read(&dump_file)?, dump_stdout.stdout);
+    let dump_json: serde_json::Value = serde_json::from_slice(&dump_stdout.stdout)?;
+    assert_eq!(dump_json["tables"][0]["api_name"], "items");
+
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn audit002_f031_cli_negative_exit_codes_and_readonly_export() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use skra_model::{
+        ApiName, CellValue, ColumnConstraints, ColumnId, ColumnSpec, Command as SkraCommand,
+        DisplayName, FieldType, SchemaOp, TableId, TypeConfig,
+    };
+    use skra_storage::{CreateConfig, Database};
+
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("ro_export_db");
+
+    let db = Database::create(&db_dir, &CreateConfig::new("ReadOnlyExport"))?;
+    let tid = TableId::new_v7();
+    let c_name = ColumnId::new_v7();
+    db.execute(SkraCommand::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: Some(tid),
+        api_name: ApiName::new("notes")?,
+        display_name: DisplayName::new("Notes")?,
+        description: String::new(),
+        columns: vec![ColumnSpec {
+            column_id: Some(c_name),
+            api_name: ApiName::new("title")?,
+            display_name: DisplayName::new("Title")?,
+            field_type: FieldType::Text,
+            type_config: TypeConfig::default(),
+            constraints: ColumnConstraints::default(),
+            default_value: None,
+        }],
+    })))?;
+    db.execute(SkraCommand::InsertRecord {
+        table_id: tid,
+        record_id: None,
+        values: BTreeMap::from([(c_name, CellValue::Text("hello".to_owned()))]),
+    })?;
+    drop(db);
+
+    // 1. Negative exit codes for invalid `export`, `import`, and `dump-schema` invocations.
+    let bad_export_missing_table = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "csv",
+            "--out",
+            &tmp.path().join("bad.csv").to_string_lossy(),
+        ])
+        .output()?;
+    assert!(!bad_export_missing_table.status.success());
+
+    let bad_export_fmt = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "bogus",
+            "--out",
+            &tmp.path().join("bad.out").to_string_lossy(),
+        ])
+        .output()?;
+    assert!(!bad_export_fmt.status.success());
+
+    let bad_import_missing_file = Command::new(bin)
+        .args([
+            "import",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "csv",
+            "--table",
+            "notes",
+            "--in",
+            &tmp.path().join("does_not_exist.csv").to_string_lossy(),
+        ])
+        .output()?;
+    assert!(!bad_import_missing_file.status.success());
+
+    let bad_dump_missing_db = Command::new(bin)
+        .args([
+            "dump-schema",
+            &tmp.path().join("nonexistent_db").to_string_lossy(),
+        ])
+        .output()?;
+    assert!(!bad_dump_missing_db.status.success());
+
+    // 2. Strictly read-only `skra export` works even when the bundle directory & files are 0555/0444!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Ensure clean checkpointed state without active WAL sidecar before chmod read-only.
+        let clean_sqlite = tmp.path().join("clean_ro.sqlite");
+        let ro_bundle = tmp.path().join("ro_bundle");
+        std::fs::create_dir_all(ro_bundle.join("blobs"))?;
+        std::fs::copy(
+            db_dir.join("manifest.json"),
+            ro_bundle.join("manifest.json"),
+        )?;
+        let flat_prep = Command::new(bin)
+            .args([
+                "export",
+                &db_dir.to_string_lossy(),
+                "--format",
+                "sqlite",
+                "--out",
+                &clean_sqlite.to_string_lossy(),
+            ])
+            .output()?;
+        assert!(flat_prep.status.success());
+        std::fs::copy(&clean_sqlite, ro_bundle.join("data.sqlite"))?;
+
+        std::fs::set_permissions(
+            ro_bundle.join("data.sqlite"),
+            std::fs::Permissions::from_mode(0o444),
+        )?;
+        std::fs::set_permissions(
+            ro_bundle.join("manifest.json"),
+            std::fs::Permissions::from_mode(0o444),
+        )?;
+        std::fs::set_permissions(
+            ro_bundle.join("blobs"),
+            std::fs::Permissions::from_mode(0o555),
+        )?;
+        std::fs::set_permissions(&ro_bundle, std::fs::Permissions::from_mode(0o555))?;
+
+        let out_dir = tmp.path().join("ro_exports");
+        std::fs::create_dir_all(&out_dir)?;
+
+        for (fmt, extra, fname) in [
+            ("csv", vec!["--table", "notes"], "out.csv"),
+            ("xlsx", vec!["--table", "notes"], "out.xlsx"),
+            ("json", vec!["--table", "notes"], "out.json"),
+            ("ndjson", vec!["--table", "notes"], "out.ndjson"),
+            ("sqlite", vec![], "out.sqlite"),
+            ("skra", vec![], "out.skra"),
+        ] {
+            let out_file = out_dir.join(fname);
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                "export",
+                &ro_bundle.to_string_lossy(),
+                "--format",
+                fmt,
+                "--out",
+                &out_file.to_string_lossy(),
+            ]);
+            cmd.args(&extra);
+            let res = cmd.output()?;
+            assert!(
+                res.status.success(),
+                "read-only `skra export --format {fmt}` failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(out_file.exists());
+        }
+
+        // Restore permissions so TempDir cleans up cleanly.
+        let _ = std::fs::set_permissions(&ro_bundle, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(
+            ro_bundle.join("blobs"),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let _ = std::fs::set_permissions(
+            ro_bundle.join("data.sqlite"),
+            std::fs::Permissions::from_mode(0o644),
+        );
+        let _ = std::fs::set_permissions(
+            ro_bundle.join("manifest.json"),
+            std::fs::Permissions::from_mode(0o644),
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn audit002_round2_f009_cli_rejects_dotdot_nonexistent_symlink_ancestor_bypass() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("cli_sym_db");
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy(), "--name", "SymBypass"])
+        .output()?;
+    assert!(init.status.success());
+
+    let outside = tmp.path().join("outside_dir");
+    std::fs::create_dir_all(&outside)?;
+    let sym_dir = tmp.path().join("sym_dir");
+    symlink(&outside, &sym_dir)?;
+
+    let bypass_base = tmp.path().join("nonexistent").join("..").join("sym_dir");
+
+    // 1. `skra dump-schema --out <tmp>/nonexistent/../sym_dir/schema.json` must be rejected!
+    let dump_out = bypass_base.join("schema.json");
+    let dump_res = Command::new(bin)
+        .args([
+            "dump-schema",
+            &db_dir.to_string_lossy(),
+            "--out",
+            &dump_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !dump_res.status.success(),
+        "expected dump-schema to reject nonexistent/../sym_dir bypass"
+    );
+    assert!(!outside.join("schema.json").exists());
+    assert!(!tmp.path().join("nonexistent").exists());
+
+    // 2. `skra schema types --out <tmp>/nonexistent/../sym_dir/types.d.ts` must be rejected!
+    let types_out = bypass_base.join("types.d.ts");
+    let types_res = Command::new(bin)
+        .args([
+            "schema",
+            "types",
+            &db_dir.to_string_lossy(),
+            "--out",
+            &types_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !types_res.status.success(),
+        "expected schema types to reject nonexistent/../sym_dir bypass"
+    );
+    assert!(!outside.join("types.d.ts").exists());
+    assert!(!tmp.path().join("nonexistent").exists());
+
+    // 3. `skra export --format sqlite --out <tmp>/nonexistent/../sym_dir/out.sqlite` must be rejected!
+    let exp_out = bypass_base.join("out.sqlite");
+    let exp_res = Command::new(bin)
+        .args([
+            "export",
+            &db_dir.to_string_lossy(),
+            "--format",
+            "sqlite",
+            "--out",
+            &exp_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !exp_res.status.success(),
+        "expected export to reject nonexistent/../sym_dir bypass"
+    );
+    assert!(!outside.join("out.sqlite").exists());
+    assert!(!tmp.path().join("nonexistent").exists());
+
+    // 4. `skra backup <db> <tmp>/nonexistent/../sym_dir/bak.sqlite` must be rejected!
+    let bak_out = bypass_base.join("bak.sqlite");
+    let bak_res = Command::new(bin)
+        .args([
+            "backup",
+            &db_dir.to_string_lossy(),
+            &bak_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !bak_res.status.success(),
+        "expected backup to reject nonexistent/../sym_dir bypass"
+    );
+    assert!(!outside.join("bak.sqlite").exists());
+    assert!(!tmp.path().join("nonexistent").exists());
+
+    // 5. `skra dump-schema --out <tmp>/nonexistent/../sym_file` rejects with symlink error AND
+    //    does NOT create `<tmp>/nonexistent` or overwrite the target file!
+    let target_file = tmp.path().join("target_schema.json");
+    std::fs::write(&target_file, b"original-schema")?;
+    let sym_file = tmp.path().join("sym_file");
+    symlink(&target_file, &sym_file)?;
+    let sym_file_out = tmp.path().join("nonexistent").join("..").join("sym_file");
+    let sym_file_res = Command::new(bin)
+        .args([
+            "dump-schema",
+            &db_dir.to_string_lossy(),
+            "--out",
+            &sym_file_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        !sym_file_res.status.success(),
+        "expected dump-schema to reject nonexistent/../sym_file"
+    );
+    assert!(
+        !tmp.path().join("nonexistent").exists(),
+        "dump-schema must not create stray nonexistent dir"
+    );
+    assert_eq!(std::fs::read(&target_file)?, b"original-schema");
+
+    // 6. Valid `<tmp>/nonexistent/../collapsed_dump.json` succeeds WITHOUT creating `nonexistent`!
+    let collapsed_out = tmp
+        .path()
+        .join("nonexistent")
+        .join("..")
+        .join("collapsed_dump.json");
+    let ok_res = Command::new(bin)
+        .args([
+            "dump-schema",
+            &db_dir.to_string_lossy(),
+            "--out",
+            &collapsed_out.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        ok_res.status.success(),
+        "expected dump-schema to succeed on collapsed valid path: {}",
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    assert!(!tmp.path().join("nonexistent").exists());
+    assert!(tmp.path().join("collapsed_dump.json").exists());
+
+    Ok(())
+}

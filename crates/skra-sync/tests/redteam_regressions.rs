@@ -7298,3 +7298,24 @@ fn loop4_f034_empty_initiator_responder_ack_round2_and_byo_causal_delete() -> Te
     assert!(db_srv.get_record(tid, r2, false)?.is_none());
     Ok(())
 }
+
+#[test]
+fn audit002_f011_local_folder_backend_refuses_overwrite_of_ops_batch() -> TestResult {
+    let tmp = TempDir::new()?;
+    let backend = LocalFolderBackend::open(tmp.path().join("sync_store"))?;
+    let node = NodeId::new("device-alpha").ok_or("invalid node")?;
+    let batch_path = op_batch_path(&node, 1)?;
+
+    backend.put_atomic(&batch_path, b"first-immutable-batch")?;
+    let overwrite = backend.put_atomic(&batch_path, b"clobbering-batch");
+    assert!(
+        overwrite.is_err(),
+        "LocalFolderBackend must refuse overwriting an existing ops/ batch"
+    );
+    assert_eq!(
+        backend.get(&batch_path)?.as_deref(),
+        Some(b"first-immutable-batch".as_slice()),
+        "existing ops/ batch bytes must remain intact"
+    );
+    Ok(())
+}

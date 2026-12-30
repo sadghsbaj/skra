@@ -1,0 +1,278 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skra.dev/schemas/views/view.schema.json",
+  "title": "ViewDef",
+  "description": "Persisted table view definition stored in _skra_views (Engine Format v5), aligned with skra_model::ViewDef.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "table_id", "name", "kind", "created_at", "updated_at"],
+  "properties": {
+    "id": { "$ref": "#/$defs/Uuid" },
+    "table_id": { "$ref": "#/$defs/Uuid" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "kind": { "$ref": "#/$defs/ViewKind" },
+    "config": { "$ref": "#/$defs/ViewConfig" },
+    "sort_order": { "type": "integer" },
+    "created_at": { "type": "integer" },
+    "updated_at": { "type": "integer" }
+  },
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ViewKind": {
+      "type": "string",
+      "enum": ["list", "grid", "form", "kanban", "calendar", "timeline", "gallery", "summary"]
+    },
+    "SemanticTone": {
+      "type": "string",
+      "enum": ["surface", "primary", "secondary", "tertiary", "success", "warning", "error"]
+    },
+    "ColumnRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "id"],
+          "properties": {
+            "scope": { "const": "user" },
+            "id": { "$ref": "#/$defs/Uuid" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "id"],
+          "properties": {
+            "scope": { "const": "system" },
+            "id": { "type": "string", "enum": ["id", "created_at", "updated_at"] }
+          }
+        }
+      ]
+    },
+    "FilterExpr": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "and" },
+            "args": { "type": "array", "items": { "$ref": "#/$defs/FilterExpr" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "or" },
+            "args": { "type": "array", "items": { "$ref": "#/$defs/FilterExpr" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "not" },
+            "args": { "$ref": "#/$defs/FilterExpr" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "predicate" },
+            "args": {
+              "type": "object",
+              "required": ["kind"],
+              "properties": {
+                "kind": { "type": "string" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "SortClause": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["column"],
+      "properties": {
+        "column": { "$ref": "#/$defs/ColumnRef" },
+        "direction": { "type": "string", "enum": ["asc", "desc"] },
+        "nulls": { "type": "string", "enum": ["first", "last"] },
+        "case_insensitive": { "type": "boolean" }
+      }
+    },
+    "GroupByClause": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["column"],
+      "properties": {
+        "column": { "$ref": "#/$defs/ColumnRef" },
+        "date_bucket": {
+          "type": ["string", "null"],
+          "enum": ["day", "week", "month", "quarter", "year", null]
+        }
+      }
+    },
+    "AggregateFunc": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fn"],
+          "properties": { "fn": { "const": "count_rows" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fn", "column"],
+          "properties": {
+            "fn": {
+              "type": "string",
+              "enum": ["count_non_empty", "empty_count", "filled_percent", "sum", "avg", "min", "max"]
+            },
+            "column": { "$ref": "#/$defs/ColumnRef" }
+          }
+        }
+      ]
+    },
+    "AggregateClause": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alias", "func"],
+      "properties": {
+        "alias": { "type": "string", "minLength": 1 },
+        "func": { "$ref": "#/$defs/AggregateFunc" }
+      }
+    },
+    "ConditionalFormatRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "filter"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "filter": { "$ref": "#/$defs/FilterExpr" },
+        "target_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "tone": { "$ref": "#/$defs/SemanticTone" },
+        "bold": { "type": "boolean" }
+      }
+    },
+    "FormItemKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["item_type", "column_id"],
+          "properties": {
+            "item_type": { "const": "field" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "label_override": { "type": ["string", "null"] },
+            "read_only": { "type": "boolean" },
+            "dropdown_filter": { "oneOf": [{ "$ref": "#/$defs/FilterExpr" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["item_type", "relation_id"],
+          "properties": {
+            "item_type": { "const": "subtable" },
+            "relation_id": { "$ref": "#/$defs/Uuid" },
+            "view_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+            "visible_columns": { "type": "array", "items": { "$ref": "#/$defs/Uuid" } },
+            "allow_inline_create": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["item_type", "label", "script_id"],
+          "properties": {
+            "item_type": { "const": "action_button" },
+            "label": { "type": "string", "minLength": 1 },
+            "script_id": { "$ref": "#/$defs/Uuid" },
+            "tone": { "$ref": "#/$defs/SemanticTone" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["item_type", "body"],
+          "properties": {
+            "item_type": { "const": "note" },
+            "body": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "FormFieldItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "col_span": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "visible_when": { "oneOf": [{ "$ref": "#/$defs/FilterExpr" }, { "type": "null" }] },
+        "kind": { "$ref": "#/$defs/FormItemKind" }
+      }
+    },
+    "FormSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "tab_name": { "type": ["string", "null"] },
+        "columns": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "collapsible": { "type": "boolean" },
+        "visible_when": { "oneOf": [{ "$ref": "#/$defs/FilterExpr" }, { "type": "null" }] },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/FormFieldItem" } }
+      }
+    },
+    "FormLayout": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tabs": { "type": "array", "items": { "type": "string" } },
+        "sections": { "type": "array", "items": { "$ref": "#/$defs/FormSection" } }
+      }
+    },
+    "ViewConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "filter": { "oneOf": [{ "$ref": "#/$defs/FilterExpr" }, { "type": "null" }] },
+        "sorts": { "type": "array", "items": { "$ref": "#/$defs/SortClause" } },
+        "group_by": { "type": "array", "items": { "$ref": "#/$defs/GroupByClause" } },
+        "visible_columns": { "type": "array", "items": { "$ref": "#/$defs/Uuid" } },
+        "pinned_columns": { "type": "array", "items": { "$ref": "#/$defs/Uuid" } },
+        "column_widths": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 65535 }
+        },
+        "conditional_formats": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConditionalFormatRule" }
+        },
+        "form_layout": { "oneOf": [{ "$ref": "#/$defs/FormLayout" }, { "type": "null" }] },
+        "kanban_group_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "kanban_summary_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "calendar_start_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "calendar_end_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "gallery_cover_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "summary_aggregates": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AggregateClause" }
+        }
+      }
+    }
+  }
+}

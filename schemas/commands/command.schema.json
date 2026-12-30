@@ -1,0 +1,489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skra.dev/schemas/commands/command.schema.json",
+  "title": "Command",
+  "description": "Unified mutation command and SchemaOp contract executed through skra-storage, aligned with skra_model::Command and skra_model::SchemaOp.",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["command", "op"],
+      "properties": {
+        "command": { "const": "schema" },
+        "op": { "type": "string" }
+      },
+      "allOf": [{ "$ref": "#/$defs/SchemaOp" }],
+      "unevaluatedProperties": false
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "table_id", "values"],
+      "properties": {
+        "command": { "const": "insert_record" },
+        "table_id": { "$ref": "#/$defs/Uuid" },
+        "record_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "values": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/CellValue" }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "table_id", "record_id", "patch"],
+      "properties": {
+        "command": { "const": "update_record" },
+        "table_id": { "$ref": "#/$defs/Uuid" },
+        "record_id": { "$ref": "#/$defs/Uuid" },
+        "patch": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/CellValue" }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "table_id", "record_id"],
+      "properties": {
+        "command": { "const": "soft_delete_record" },
+        "table_id": { "$ref": "#/$defs/Uuid" },
+        "record_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "table_id", "record_id"],
+      "properties": {
+        "command": { "const": "restore_record" },
+        "table_id": { "$ref": "#/$defs/Uuid" },
+        "record_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "relation_id", "source_id", "target_id"],
+      "properties": {
+        "command": { "const": "link_records" },
+        "relation_id": { "$ref": "#/$defs/Uuid" },
+        "source_id": { "$ref": "#/$defs/Uuid" },
+        "target_id": { "$ref": "#/$defs/Uuid" },
+        "sort_order": { "type": "integer" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "relation_id", "source_id", "target_id"],
+      "properties": {
+        "command": { "const": "unlink_records" },
+        "relation_id": { "$ref": "#/$defs/Uuid" },
+        "source_id": { "$ref": "#/$defs/Uuid" },
+        "target_id": { "$ref": "#/$defs/Uuid" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": { "command": { "const": "undo" } }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": { "command": { "const": "redo" } }
+    }
+  ],
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ApiName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "DisplayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "FieldType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "integer",
+        "decimal",
+        "float",
+        "boolean",
+        "date",
+        "date_time",
+        "duration",
+        "single_select",
+        "multi_select",
+        "relation1_to_n",
+        "relation_many_to_many",
+        "attachment",
+        "json",
+        "formula",
+        "rollup"
+      ]
+    },
+    "RelationKind": {
+      "type": "string",
+      "enum": ["reference1_to_n", "composition1_to_n", "many_to_many"]
+    },
+    "OnDeletePolicy": {
+      "type": "string",
+      "enum": ["restrict", "set_null", "cascade"]
+    },
+    "ScriptKind": {
+      "type": "string",
+      "enum": ["action", "trigger"]
+    },
+    "TriggerEvent": {
+      "type": "string",
+      "enum": ["after_insert", "after_update", "after_soft_delete"]
+    },
+    "ScriptTrust": {
+      "type": "string",
+      "enum": ["trusted", "untrusted"]
+    },
+    "CellValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": { "type": { "const": "null" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "value"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "text",
+                "integer",
+                "decimal",
+                "float",
+                "boolean",
+                "date",
+                "date_time",
+                "duration",
+                "single_select",
+                "multi_select",
+                "relation",
+                "attachments",
+                "json"
+              ]
+            },
+            "value": {}
+          }
+        }
+      ]
+    },
+    "ColumnSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["api_name", "display_name", "field_type"],
+      "properties": {
+        "column_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "api_name": { "$ref": "#/$defs/ApiName" },
+        "display_name": { "$ref": "#/$defs/DisplayName" },
+        "field_type": { "$ref": "#/$defs/FieldType" },
+        "type_config": { "type": "object" },
+        "constraints": { "type": "object" },
+        "default_value": { "oneOf": [{ "$ref": "#/$defs/CellValue" }, { "type": "null" }] }
+      }
+    },
+    "SchemaOp": {
+      "type": "object",
+      "required": ["op"],
+      "unevaluatedProperties": false,
+      "properties": {
+        "command": { "const": "schema" },
+        "op": {
+          "type": "string",
+          "enum": [
+            "create_table",
+            "rename_table_display",
+            "rename_table_api",
+            "archive_table",
+            "restore_table",
+            "purge_table",
+            "add_column",
+            "rename_column_display",
+            "rename_column_api",
+            "update_column_config",
+            "update_column_constraints",
+            "change_column_type",
+            "reorder_columns",
+            "archive_column",
+            "restore_column",
+            "purge_column",
+            "create_relation",
+            "update_relation_on_delete",
+            "archive_relation",
+            "create_script",
+            "update_script",
+            "set_script_trust",
+            "archive_script",
+            "upsert_view",
+            "delete_view",
+            "upsert_dashboard",
+            "delete_dashboard",
+            "upsert_import_profile",
+            "delete_import_profile"
+          ]
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "op": { "const": "create_table" },
+            "table_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+            "api_name": { "$ref": "#/$defs/ApiName" },
+            "display_name": { "$ref": "#/$defs/DisplayName" },
+            "description": { "type": "string" },
+            "columns": { "type": "array", "items": { "$ref": "#/$defs/ColumnSpec" } }
+          },
+          "required": ["op", "api_name", "display_name"]
+        },
+        {
+          "properties": {
+            "op": { "const": "rename_table_display" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "new_display_name": { "$ref": "#/$defs/DisplayName" }
+          },
+          "required": ["op", "table_id", "new_display_name"]
+        },
+        {
+          "properties": {
+            "op": { "const": "rename_table_api" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "new_api_name": { "$ref": "#/$defs/ApiName" }
+          },
+          "required": ["op", "table_id", "new_api_name"]
+        },
+        {
+          "properties": {
+            "op": { "enum": ["archive_table", "restore_table"] },
+            "table_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "table_id"]
+        },
+        {
+          "properties": {
+            "op": { "const": "purge_table" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "confirm_irreversible": { "type": "boolean" }
+          },
+          "required": ["op", "table_id", "confirm_irreversible"]
+        },
+        {
+          "properties": {
+            "op": { "const": "add_column" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column": { "$ref": "#/$defs/ColumnSpec" }
+          },
+          "required": ["op", "table_id", "column"]
+        },
+        {
+          "properties": {
+            "op": { "const": "rename_column_display" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "new_display_name": { "$ref": "#/$defs/DisplayName" }
+          },
+          "required": ["op", "table_id", "column_id", "new_display_name"]
+        },
+        {
+          "properties": {
+            "op": { "const": "rename_column_api" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "new_api_name": { "$ref": "#/$defs/ApiName" }
+          },
+          "required": ["op", "table_id", "column_id", "new_api_name"]
+        },
+        {
+          "properties": {
+            "op": { "const": "update_column_config" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "new_config": { "type": "object" }
+          },
+          "required": ["op", "table_id", "column_id", "new_config"]
+        },
+        {
+          "properties": {
+            "op": { "const": "update_column_constraints" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "new_constraints": { "type": "object" }
+          },
+          "required": ["op", "table_id", "column_id", "new_constraints"]
+        },
+        {
+          "properties": {
+            "op": { "const": "change_column_type" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "new_type": { "$ref": "#/$defs/FieldType" },
+            "new_config": { "type": "object" }
+          },
+          "required": ["op", "table_id", "column_id", "new_type"]
+        },
+        {
+          "properties": {
+            "op": { "const": "reorder_columns" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "ordered_column_ids": { "type": "array", "items": { "$ref": "#/$defs/Uuid" } }
+          },
+          "required": ["op", "table_id", "ordered_column_ids"]
+        },
+        {
+          "properties": {
+            "op": { "enum": ["archive_column", "restore_column"] },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "table_id", "column_id"]
+        },
+        {
+          "properties": {
+            "op": { "const": "purge_column" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "confirm_irreversible": { "type": "boolean" }
+          },
+          "required": ["op", "table_id", "column_id", "confirm_irreversible"]
+        },
+        {
+          "properties": {
+            "op": { "const": "create_relation" },
+            "relation_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+            "source_column_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+            "source_table_id": { "$ref": "#/$defs/Uuid" },
+            "target_table_id": { "$ref": "#/$defs/Uuid" },
+            "api_name": { "$ref": "#/$defs/ApiName" },
+            "display_name": { "$ref": "#/$defs/DisplayName" },
+            "kind": { "$ref": "#/$defs/RelationKind" },
+            "on_delete": { "$ref": "#/$defs/OnDeletePolicy" },
+            "reverse_api_name": { "oneOf": [{ "$ref": "#/$defs/ApiName" }, { "type": "null" }] },
+            "reverse_display_name": { "oneOf": [{ "$ref": "#/$defs/DisplayName" }, { "type": "null" }] }
+          },
+          "required": ["op", "source_table_id", "target_table_id", "api_name", "display_name", "kind", "on_delete"]
+        },
+        {
+          "properties": {
+            "op": { "const": "update_relation_on_delete" },
+            "relation_id": { "$ref": "#/$defs/Uuid" },
+            "new_on_delete": { "$ref": "#/$defs/OnDeletePolicy" }
+          },
+          "required": ["op", "relation_id", "new_on_delete"]
+        },
+        {
+          "properties": {
+            "op": { "const": "archive_relation" },
+            "relation_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "relation_id"]
+        },
+        {
+          "properties": {
+            "op": { "const": "create_script" },
+            "script_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+            "table_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+            "api_name": { "$ref": "#/$defs/ApiName" },
+            "display_name": { "$ref": "#/$defs/DisplayName" },
+            "kind": { "$ref": "#/$defs/ScriptKind" },
+            "trigger_event": { "oneOf": [{ "$ref": "#/$defs/TriggerEvent" }, { "type": "null" }] },
+            "source": { "type": "string" },
+            "trust_state": { "$ref": "#/$defs/ScriptTrust" },
+            "enabled": { "type": "boolean" }
+          },
+          "required": ["op", "api_name", "display_name", "kind", "source", "trust_state", "enabled"]
+        },
+        {
+          "properties": {
+            "op": { "const": "update_script" },
+            "script_id": { "$ref": "#/$defs/Uuid" },
+            "display_name": { "$ref": "#/$defs/DisplayName" },
+            "trigger_event": { "oneOf": [{ "$ref": "#/$defs/TriggerEvent" }, { "type": "null" }] },
+            "source": { "type": "string" },
+            "enabled": { "type": "boolean" }
+          },
+          "required": ["op", "script_id", "display_name", "source", "enabled"]
+        },
+        {
+          "properties": {
+            "op": { "const": "set_script_trust" },
+            "script_id": { "$ref": "#/$defs/Uuid" },
+            "trust_state": { "$ref": "#/$defs/ScriptTrust" }
+          },
+          "required": ["op", "script_id", "trust_state"]
+        },
+        {
+          "properties": {
+            "op": { "const": "archive_script" },
+            "script_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "script_id"]
+        },
+        {
+          "properties": {
+            "op": { "const": "upsert_view" },
+            "view": { "type": "object" }
+          },
+          "required": ["op", "view"]
+        },
+        {
+          "properties": {
+            "op": { "const": "delete_view" },
+            "view_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "view_id"]
+        },
+        {
+          "properties": {
+            "op": { "const": "upsert_dashboard" },
+            "dashboard": { "type": "object" }
+          },
+          "required": ["op", "dashboard"]
+        },
+        {
+          "properties": {
+            "op": { "const": "delete_dashboard" },
+            "dashboard_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "dashboard_id"]
+        },
+        {
+          "properties": {
+            "op": { "const": "upsert_import_profile" },
+            "profile": { "type": "object" }
+          },
+          "required": ["op", "profile"]
+        },
+        {
+          "properties": {
+            "op": { "const": "delete_import_profile" },
+            "profile_id": { "$ref": "#/$defs/Uuid" }
+          },
+          "required": ["op", "profile_id"]
+        }
+      ]
+    }
+  }
+}

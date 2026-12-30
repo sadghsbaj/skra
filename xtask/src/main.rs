@@ -1,10 +1,13 @@
 //! Tiered verification & repository automation runner for Skra.
 //!
 //! Usage:
-//!   `cargo tier1` — Fast local gate (file-size cap, fmt, clippy, unit tests)
-//!   `cargo tier2` — PR/pre-push gate (tier1 + doc-tests + cargo-deny / cargo-audit; mandatory in CI)
+//!   `cargo tier1` — Fast local gate (file-size cap, token codegen check, fmt, clippy, unit tests)
+//!   `cargo tier2` — PR/pre-push gate (tier1 + doc-tests + Kotlin UniFFI bindings + cargo-deny / cargo-audit; mandatory in CI)
 //!   `cargo tier3` — Deep gate (mutation tests via cargo-mutants + fuzz target build check)
 //!   `cargo xtask file-sizes` — Check production source file line limits
+//!   `cargo xtask codegen-tokens [--check]` — Generate or verify CSS/Kotlin tokens from OKLCH SSOT
+
+mod tokens;
 
 use std::env;
 use std::fs;
@@ -21,25 +24,30 @@ fn main() -> ExitCode {
     let task = args.next();
     let extra: Vec<String> = args.collect();
 
-    let result = if extra.is_empty() {
-        match task.as_deref() {
-            None | Some("help" | "-h" | "--help") => {
-                print_help();
-                Ok(())
-            }
-            Some("tier1") => run_tier1(),
-            Some("tier2") => run_tier2(),
-            Some("tier3") => run_tier3(),
-            Some("file-sizes") => check_file_sizes(),
-            Some(other) => Err(format!(
-                "unknown xtask command `{other}` (run `cargo xtask --help`)"
-            )),
+    let result = match (task.as_deref(), extra.as_slice()) {
+        (None | Some("help" | "-h" | "--help"), []) => {
+            print_help();
+            Ok(())
         }
-    } else {
-        Err(format!(
+        (Some("tier1"), []) => run_tier1(),
+        (Some("tier2"), []) => run_tier2(),
+        (Some("tier3"), []) => run_tier3(),
+        (Some("file-sizes"), []) => check_file_sizes(),
+        (Some("check-ffi-bindings"), []) => check_ffi_bindings(),
+        (Some("codegen-tokens"), []) => tokens::run_codegen_tokens(&workspace_root(), false, None),
+        (Some("codegen-tokens"), [flag]) if flag == "--check" => {
+            tokens::run_codegen_tokens(&workspace_root(), true, None)
+        }
+        (Some("codegen-tokens"), [flag, dir]) if flag == "--out-dir" => {
+            tokens::run_codegen_tokens(&workspace_root(), false, Some(Path::new(dir)))
+        }
+        (Some(other), []) => Err(format!(
+            "unknown xtask command `{other}` (run `cargo xtask --help`)"
+        )),
+        (_, rest) => Err(format!(
             "unexpected trailing arguments `{}` (run `cargo xtask --help`)",
-            extra.join(" ")
-        ))
+            rest.join(" ")
+        )),
     };
 
     match result {
@@ -55,10 +63,24 @@ fn print_help() {
     println!("Skra xtask — tiered quality & automation runner");
     println!();
     println!("Commands:");
-    println!("  cargo tier1             Fast local checks: file-sizes, rustfmt, clippy, tests");
-    println!("  cargo tier2             Pre-push checks: tier1 + doc-tests + deny/audit");
-    println!("  cargo tier3             Deep checks: mutation testing (cargo-mutants) & fuzzing");
-    println!("  cargo xtask file-sizes  Enforce production source file line cap (1,200 lines)");
+    println!(
+        "  cargo tier1                           Fast local checks: file-sizes, tokens, rustfmt, clippy, tests"
+    );
+    println!(
+        "  cargo tier2                           Pre-push checks: tier1 + doc-tests + ffi-bindings + deny/audit"
+    );
+    println!(
+        "  cargo tier3                           Deep checks: mutation testing (cargo-mutants) & fuzzing"
+    );
+    println!(
+        "  cargo xtask file-sizes                Enforce production source file line cap (1,200 lines)"
+    );
+    println!(
+        "  cargo xtask check-ffi-bindings        Build skra-ffi cdylib and verify Kotlin UniFFI codegen"
+    );
+    println!(
+        "  cargo xtask codegen-tokens [--check]  Generate or verify CSS/Kotlin tokens from OKLCH JSON"
+    );
 }
 
 fn run_tier1() -> Result<(), String> {
@@ -66,6 +88,9 @@ fn run_tier1() -> Result<(), String> {
 
     println!("==> [Tier 1] Checking production file sizes (max {HARD_MAX_SRC_LINES} lines)");
     check_file_sizes()?;
+
+    println!("==> [Tier 1] Checking design token codegen parity");
+    tokens::check_tokens_codegen(&workspace_root())?;
 
     println!("==> [Tier 1] Checking formatting (rustfmt)");
     run_cargo(&["fmt", "--all", "--", "--check"])?;
@@ -129,6 +154,9 @@ fn run_tier2() -> Result<(), String> {
     } else {
         run_cargo(&["test", "--workspace", "--doc"])?;
     }
+
+    println!("==> [Tier 2] Checking Kotlin UniFFI bindings");
+    check_ffi_bindings()?;
 
     if has_cargo_subcommand("deny") {
         println!("==> [Tier 2] Running cargo-deny (licenses, advisories, bans)");
@@ -235,6 +263,89 @@ fn check_file_sizes() -> Result<(), String> {
             violations.join("\n")
         ));
     }
+    Ok(())
+}
+
+fn check_ffi_bindings() -> Result<(), String> {
+    let root = workspace_root();
+    let in_ci = env::var_os("CI").is_some();
+    let target_dir =
+        env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let mut build_args = vec!["build"];
+    if in_ci {
+        build_args.push("--locked");
+    }
+    build_args.extend([
+        "-p",
+        "skra-ffi",
+        "--lib",
+        "--bin",
+        "uniffi-bindgen",
+        "--features",
+        "bindgen-cli",
+    ]);
+    run_cargo(&build_args)?;
+
+    let debug_dir = target_dir.join("debug");
+    let lib_name = if cfg!(target_os = "macos") {
+        "libskra_ffi.dylib"
+    } else if cfg!(target_os = "windows") {
+        "skra_ffi.dll"
+    } else {
+        "libskra_ffi.so"
+    };
+    let lib_path = debug_dir.join(lib_name);
+    if !lib_path.is_file() {
+        return Err(format!(
+            "compiled cdylib not found at {}",
+            lib_path.display()
+        ));
+    }
+    let bin_name = if cfg!(target_os = "windows") {
+        "uniffi-bindgen.exe"
+    } else {
+        "uniffi-bindgen"
+    };
+    let bindgen_bin = debug_dir.join(bin_name);
+    let out_dir = target_dir.join("kotlin-bindings-check");
+    if out_dir.exists() {
+        fs::remove_dir_all(&out_dir)
+            .map_err(|e| format!("failed cleaning {}: {e}", out_dir.display()))?;
+    }
+
+    let status = Command::new(&bindgen_bin)
+        .current_dir(&root)
+        .args(["generate", "--no-format", "--library"])
+        .arg(&lib_path)
+        .args(["--language", "kotlin", "--out-dir"])
+        .arg(&out_dir)
+        .status()
+        .map_err(|e| format!("failed running {}: {e}", bindgen_bin.display()))?;
+    if !status.success() {
+        return Err(format!("uniffi-bindgen exited with {status}"));
+    }
+
+    let kt_file = out_dir.join("uniffi").join("skra_ffi").join("skra_ffi.kt");
+    let content = fs::read_to_string(&kt_file)
+        .map_err(|e| format!("failed reading {}: {e}", kt_file.display()))?;
+    for required in [
+        "package uniffi.skra_ffi",
+        "class SkraSession",
+        "class FfiCancelToken",
+        "enum class FfiErrorCode",
+        "fun `protocolVersion`(",
+    ] {
+        if !content.contains(required) {
+            return Err(format!(
+                "generated Kotlin bindings missing expected declaration `{required}`"
+            ));
+        }
+    }
+    println!(
+        "    verified Kotlin bindings ({} bytes) at {}",
+        content.len(),
+        kt_file.display()
+    );
     Ok(())
 }
 

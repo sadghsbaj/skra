@@ -42,3 +42,4 @@ Jeder Befund innerhalb eines Audits erhält eine stabile ID (`F-001`, `F-002`, .
 | Nr. | Datei | Scope | Datum | Status |
 | --- | --- | --- | --- | --- |
 | 001 | [001-rust-core-m0-m3-full-audit.md](001-rust-core-m0-m3-full-audit.md) | Gesamter Rust-Core (M0–M3) | 2026-12-29 | `closed` |
+| 002 | [002-pre-m5-contracts-exchange-render-ffi-audit.md](002-pre-m5-contracts-exchange-render-ffi-audit.md) | Pre-M5 Core Completion: Schema v5, Exchange, Contracts, Render-IR & UniFFI (M3b + M4) | 2026-12-30 | `closed` |

@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skra.dev/schemas/views/import-profile.schema.json",
+  "title": "ImportProfileDef",
+  "description": "Persisted tabular/structured import profile stored in _skra_import_profiles (Engine Format v5), aligned with skra_model::ImportProfileDef.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "table_id", "name", "config", "created_at", "updated_at"],
+  "properties": {
+    "id": { "$ref": "#/$defs/Uuid" },
+    "table_id": { "$ref": "#/$defs/Uuid" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "config": { "$ref": "#/$defs/ImportProfileConfig" },
+    "created_at": { "type": "integer" },
+    "updated_at": { "type": "integer" }
+  },
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "ImportFormat": {
+      "type": "string",
+      "enum": ["csv", "xlsx", "json", "ndjson"]
+    },
+    "DateFormatHint": {
+      "type": "string",
+      "enum": ["iso_ymd", "dmy_dot", "dmy_slash", "mdy_slash", "auto"]
+    },
+    "ImportUpsertMode": {
+      "type": "string",
+      "enum": ["insert_only", "update_only", "upsert"]
+    },
+    "FkLookupPolicy": {
+      "type": "string",
+      "enum": ["quarantine_missing", "skip_row", "create_related_stub"]
+    },
+    "ImportErrorPolicy": {
+      "type": "string",
+      "enum": ["quarantine_cell", "skip_row", "abort_on_error"]
+    },
+    "ImportColumnMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_header", "target_column_id"],
+      "properties": {
+        "source_header": { "type": "string" },
+        "target_column_id": { "$ref": "#/$defs/Uuid" },
+        "date_format": { "oneOf": [{ "$ref": "#/$defs/DateFormatHint" }, { "type": "null" }] },
+        "fk_lookup_column_id": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] }
+      }
+    },
+    "ImportProfileConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format"],
+      "properties": {
+        "format": { "$ref": "#/$defs/ImportFormat" },
+        "delimiter": { "type": ["string", "null"], "minLength": 1, "maxLength": 1 },
+        "has_header": { "type": "boolean" },
+        "sheet_name": { "type": ["string", "null"] },
+        "date_format": { "$ref": "#/$defs/DateFormatHint" },
+        "upsert_mode": { "$ref": "#/$defs/ImportUpsertMode" },
+        "upsert_key_columns": { "type": "array", "items": { "$ref": "#/$defs/Uuid" } },
+        "fk_policy": { "$ref": "#/$defs/FkLookupPolicy" },
+        "error_policy": { "$ref": "#/$defs/ImportErrorPolicy" },
+        "mappings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ImportColumnMapping" }
+        }
+      }
+    }
+  }
+}

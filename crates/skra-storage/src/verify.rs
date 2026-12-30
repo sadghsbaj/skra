@@ -214,8 +214,8 @@ pub(crate) fn verify_database(
     verify_meta_table(conn, &mut issues);
     let user_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let user_version_u32 = u32::try_from(user_version).unwrap_or(0);
-    if let Ok(expected_manifest) = catalog::read_manifest_from_meta(conn, user_version_u32) {
-        match read_manifest(&paths.root) {
+    match catalog::read_manifest_from_meta(conn, user_version_u32) {
+        Ok(expected_manifest) => match read_manifest(&paths.root) {
             Ok(disk_manifest) if disk_manifest == expected_manifest => {}
             Ok(_) => {
                 issues.push(VerifyIssue {
@@ -229,12 +229,26 @@ pub(crate) fn verify_database(
                     detail: format!("manifest.json unreadable or corrupt: {err}"),
                 });
             }
+        },
+        Err(err) => {
+            issues.push(VerifyIssue {
+                category: "manifest".to_owned(),
+                detail: format!("failed reading authoritative manifest from _skra_meta: {err}"),
+            });
         }
     }
 
-    // 4. Catalog vs. sqlite_master parity (forward & reverse, columns, FKs, unique indexes, views).
+    // 4. Catalog vs. sqlite_master parity (forward & reverse, columns, FKs, unique indexes, views,
+    //    strict table allowlist, and zero SQLite triggers).
     let sqlite_tables = load_sqlite_objects(conn, "table")?;
     let sqlite_views = load_sqlite_objects(conn, "view")?;
+    let sqlite_triggers = load_sqlite_objects(conn, "trigger")?;
+    for trig in &sqlite_triggers {
+        issues.push(VerifyIssue {
+            category: "schema".to_owned(),
+            detail: format!("unexpected SQLite trigger `{trig}` is forbidden"),
+        });
+    }
     verify_required_engine_tables(user_version, &sqlite_tables, &mut issues);
 
     let tables = catalog::load_all_tables(conn)?;
@@ -306,14 +320,23 @@ pub(crate) fn verify_database(
         }
     }
 
-    // Reverse parity: detect orphaned physical user/join/rebuild tables or stray views.
+    // Reverse parity & strict allowlist: reject orphaned physical user/join tables AND any
+    // rogue/unknown SQLite table not in the Skra engine allowlist or catalog.
     for phys in &sqlite_tables {
-        if (phys.starts_with("t_") || phys.starts_with("r_"))
-            && !expected_user_tables.contains(phys)
-        {
+        if expected_user_tables.contains(phys) || is_allowed_engine_table(phys) {
+            continue;
+        }
+        if phys.starts_with("t_") || phys.starts_with("r_") {
             issues.push(VerifyIssue {
                 category: "catalog_parity".to_owned(),
                 detail: format!("orphaned physical SQLite table `{phys}` not present in catalog"),
+            });
+        } else {
+            issues.push(VerifyIssue {
+                category: "schema".to_owned(),
+                detail: format!(
+                    "unexpected SQLite table `{phys}` not permitted by Skra schema allowlist"
+                ),
             });
         }
     }
@@ -489,13 +512,23 @@ pub(crate) fn verify_database(
         });
     }
 
-    Ok(VerificationReport {
+    let mut report = VerificationReport {
         ok: issues.is_empty(),
         tables_checked: tables.len(),
         views_checked: sqlite_views.len(),
         blobs_checked,
         issues,
-    })
+    };
+    let known_table_ids: HashSet<_> = tables.iter().map(|t| t.id).collect();
+    crate::schema_v5::verify_v5_tables(
+        conn,
+        user_version,
+        &sqlite_tables,
+        &known_table_ids,
+        &mut report,
+    )?;
+
+    Ok(report)
 }
 
 fn verify_meta_table(conn: &Connection, issues: &mut Vec<VerifyIssue>) {
@@ -545,6 +578,46 @@ fn verify_meta_table(conn: &Connection, issues: &mut Vec<VerifyIssue>) {
             detail: "invalid or missing _skra_meta.last_hlc_counter".to_owned(),
         });
     }
+}
+
+fn is_allowed_engine_table(name: &str) -> bool {
+    if name.starts_with("sqlite_") {
+        return true;
+    }
+    matches!(
+        name,
+        "_skra_meta"
+            | "_skra_tables"
+            | "_skra_columns"
+            | "_skra_relations"
+            | "_skra_migrations"
+            | "_skra_blobs"
+            | "_skra_cell_issues"
+            | "_skra_undo_log"
+            | "_skra_oplog"
+            | "_skra_conflicts"
+            | "_skra_fts"
+            | "_skra_fts_data"
+            | "_skra_fts_idx"
+            | "_skra_fts_content"
+            | "_skra_fts_docsize"
+            | "_skra_fts_config"
+            | "_skra_fts_map"
+            | "_skra_scripts"
+            | "_skra_cell_hlc"
+            | "_skra_record_hlc"
+            | "_skra_link_hlc"
+            | "_skra_schema_hlc"
+            | "_skra_sync_applied"
+            | "_skra_sync_peers"
+            | "_skra_sync_applied_batches"
+            | "_skra_sync_blobs"
+            | "_skra_sync_pending"
+            | "_skra_sync_purged_entities"
+            | "_skra_views"
+            | "_skra_dashboards"
+            | "_skra_import_profiles"
+    )
 }
 
 fn verify_required_engine_tables(

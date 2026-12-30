@@ -11,6 +11,7 @@ use skra_model::{CatalogSnapshot, ColumnDef, FilterExpr, FindFormRequest, QueryC
 use crate::compiler::MAX_FILTER_DEPTH;
 use crate::error::QueryError;
 use criteria::parse_field_criterion;
+pub use dates::parse_smart_date;
 use lexer::{LexTokenKind, QuickParser, lex_tokens};
 
 /// Maximum accepted raw input byte length for quick-filter parsing.
@@ -441,6 +442,9 @@ mod tests {
             ],
             relations: vec![],
             scripts: vec![],
+            views: vec![],
+            dashboards: vec![],
+            import_profiles: vec![],
         };
         Ok(TestFixture {
             catalog,

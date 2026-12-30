@@ -1,0 +1,319 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skra.dev/schemas/views/dashboard.schema.json",
+  "title": "DashboardDef",
+  "description": "Persisted 12-column responsive dashboard definition stored in _skra_dashboards (Engine Format v5), aligned with skra_model::DashboardDef.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "created_at", "updated_at"],
+  "properties": {
+    "id": { "$ref": "#/$defs/Uuid" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "description": { "type": "string" },
+    "config": { "$ref": "#/$defs/DashboardConfig" },
+    "sort_order": { "type": "integer" },
+    "created_at": { "type": "integer" },
+    "updated_at": { "type": "integer" }
+  },
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "SemanticTone": {
+      "type": "string",
+      "enum": ["surface", "primary", "secondary", "tertiary", "success", "warning", "error"]
+    },
+    "ViewportClass": {
+      "type": "string",
+      "enum": ["expanded", "medium", "compact", "compact_single"]
+    },
+    "ChartKind": {
+      "type": "string",
+      "enum": [
+        "bar",
+        "horizontal_bar",
+        "stacked_bar",
+        "line",
+        "area",
+        "donut",
+        "pie",
+        "scatter",
+        "sparkline"
+      ]
+    },
+    "WidgetGridRect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "w", "h"],
+      "properties": {
+        "x": { "type": "integer", "minimum": 0, "maximum": 11 },
+        "y": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "w": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "h": { "type": "integer", "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "ColumnRef": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "id"],
+          "properties": {
+            "scope": { "const": "user" },
+            "id": { "$ref": "#/$defs/Uuid" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scope", "id"],
+          "properties": {
+            "scope": { "const": "system" },
+            "id": { "type": "string", "enum": ["id", "created_at", "updated_at"] }
+          }
+        }
+      ]
+    },
+    "FilterValue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "value"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["integer", "decimal", "float", "date", "date_time", "duration", "text"]
+        },
+        "value": {}
+      }
+    },
+    "FilterExpr": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "and" },
+            "args": { "type": "array", "items": { "$ref": "#/$defs/FilterExpr" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "or" },
+            "args": { "type": "array", "items": { "$ref": "#/$defs/FilterExpr" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "not" },
+            "args": { "$ref": "#/$defs/FilterExpr" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "args"],
+          "properties": {
+            "op": { "const": "predicate" },
+            "args": {
+              "type": "object",
+              "required": ["kind"],
+              "properties": {
+                "kind": { "type": "string" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AggregateFunc": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fn"],
+          "properties": { "fn": { "const": "count_rows" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fn", "column"],
+          "properties": {
+            "fn": {
+              "type": "string",
+              "enum": ["count_non_empty", "empty_count", "filled_percent", "sum", "avg", "min", "max"]
+            },
+            "column": { "$ref": "#/$defs/ColumnRef" }
+          }
+        }
+      ]
+    },
+    "AggregateClause": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alias", "func"],
+      "properties": {
+        "alias": { "type": "string", "minLength": 1 },
+        "func": { "$ref": "#/$defs/AggregateFunc" }
+      }
+    },
+    "ChartConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "table_id", "aggregate"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/ChartKind" },
+        "table_id": { "$ref": "#/$defs/Uuid" },
+        "filter": { "oneOf": [{ "$ref": "#/$defs/FilterExpr" }, { "type": "null" }] },
+        "category_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "value_columns": { "type": "array", "items": { "$ref": "#/$defs/Uuid" } },
+        "aggregate": { "$ref": "#/$defs/AggregateFunc" },
+        "series_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "x_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "y_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] },
+        "title": { "type": ["string", "null"] },
+        "show_legend": { "type": "boolean" },
+        "show_grid": { "type": "boolean" },
+        "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }
+      }
+    },
+    "DashboardActionButton": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "script_id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "script_id": { "$ref": "#/$defs/Uuid" },
+        "tone": { "$ref": "#/$defs/SemanticTone" }
+      }
+    },
+    "WidgetKind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["widget_type", "view_id", "table_id"],
+          "properties": {
+            "widget_type": { "const": "view" },
+            "view_id": { "$ref": "#/$defs/Uuid" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "page_size": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["widget_type", "table_id", "aggregate", "label"],
+          "properties": {
+            "widget_type": { "const": "kpi_card" },
+            "table_id": { "$ref": "#/$defs/Uuid" },
+            "filter": { "oneOf": [{ "$ref": "#/$defs/FilterExpr" }, { "type": "null" }] },
+            "aggregate": { "$ref": "#/$defs/AggregateClause" },
+            "label": { "type": "string" },
+            "prefix": { "type": ["string", "null"] },
+            "suffix": { "type": ["string", "null"] },
+            "tone": { "$ref": "#/$defs/SemanticTone" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["widget_type", "config"],
+          "properties": {
+            "widget_type": { "const": "chart" },
+            "config": { "$ref": "#/$defs/ChartConfig" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["widget_type", "target_table_id", "column_id", "label"],
+          "properties": {
+            "widget_type": { "const": "filter_control" },
+            "target_table_id": { "$ref": "#/$defs/Uuid" },
+            "column_id": { "$ref": "#/$defs/Uuid" },
+            "label": { "type": "string" },
+            "multi_select": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["widget_type", "body"],
+          "properties": {
+            "widget_type": { "const": "markdown_note" },
+            "title": { "type": ["string", "null"] },
+            "body": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["widget_type", "buttons"],
+          "properties": {
+            "widget_type": { "const": "action_buttons" },
+            "buttons": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/DashboardActionButton" }
+            }
+          }
+        }
+      ]
+    },
+    "DashboardWidget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "rect", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "rect": { "$ref": "#/$defs/WidgetGridRect" },
+        "kind": { "$ref": "#/$defs/WidgetKind" }
+      }
+    },
+    "WidgetLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_widget_id", "target_widget_id", "target_filter_column"],
+      "properties": {
+        "source_widget_id": { "type": "string", "minLength": 1 },
+        "target_widget_id": { "type": "string", "minLength": 1 },
+        "target_filter_column": { "$ref": "#/$defs/Uuid" },
+        "source_value_column": { "oneOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }] }
+      }
+    },
+    "GlobalDashboardFilter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "target_table_id", "column_id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "target_table_id": { "$ref": "#/$defs/Uuid" },
+        "column_id": { "$ref": "#/$defs/Uuid" },
+        "default_value": { "oneOf": [{ "$ref": "#/$defs/FilterValue" }, { "type": "null" }] }
+      }
+    },
+    "DashboardConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "widgets": { "type": "array", "items": { "$ref": "#/$defs/DashboardWidget" } },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/WidgetLink" } },
+        "global_filters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/GlobalDashboardFilter" }
+        }
+      }
+    }
+  }
+}

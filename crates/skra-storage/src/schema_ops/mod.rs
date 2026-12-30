@@ -9,6 +9,7 @@ mod rollup_guards;
 mod validation;
 
 pub(crate) use preview::preview_schema_op;
+use preview::preview_schema_op_with_mode;
 pub(crate) use rebuild::count_fk_violations;
 
 use rusqlite::{Connection, params};
@@ -59,8 +60,8 @@ pub(crate) fn apply_schema_op_with_sync_flag(
     undo_flag_update: Option<(i64, i64)>,
     record_sync: bool,
 ) -> Result<CommandOutcome, StorageError> {
-    validate_schema_op_preconditions(conn, op)?;
-    let preview = preview_schema_op(conn, op)?;
+    validate_schema_op_preconditions_with_mode(conn, op, !record_sync)?;
+    let preview = preview_schema_op_with_mode(conn, op, !record_sync)?;
 
     // Reject rebuild migrations that will fail hard constraints BEFORE creating any backup!
     if preview.will_create_backup && preview.hard_constraint_violations > 0 {
@@ -144,9 +145,10 @@ fn collect_preview_hard_errors(
 
 /// Validates structural preconditions up front so rejected ops never produce orphan backups.
 #[allow(clippy::too_many_lines)]
-pub(super) fn validate_schema_op_preconditions(
+pub(super) fn validate_schema_op_preconditions_with_mode(
     conn: &Connection,
     op: &SchemaOp,
+    is_remote_v5: bool,
 ) -> Result<(), StorageError> {
     match op {
         SchemaOp::CreateTable { columns, .. } => {
@@ -392,6 +394,14 @@ pub(super) fn validate_schema_op_preconditions(
         | SchemaOp::SetScriptTrust { .. }
         | SchemaOp::ArchiveScript { .. } => {
             validate_script_schema_op(conn, op)?;
+        }
+        SchemaOp::UpsertView { .. }
+        | SchemaOp::DeleteView { .. }
+        | SchemaOp::UpsertDashboard { .. }
+        | SchemaOp::DeleteDashboard { .. }
+        | SchemaOp::UpsertImportProfile { .. }
+        | SchemaOp::DeleteImportProfile { .. } => {
+            crate::schema_v5::validate_v5_schema_op(conn, op, is_remote_v5)?;
         }
         _ => {}
     }

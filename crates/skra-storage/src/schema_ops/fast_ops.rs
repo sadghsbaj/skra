@@ -1032,6 +1032,16 @@ pub(super) fn apply_fast_schema_op(
             // Fence Undo/Redo across non-undoable script mutations.
             tx.execute("DELETE FROM _skra_undo_log", [])?;
         }
+        SchemaOp::UpsertView { .. }
+        | SchemaOp::DeleteView { .. }
+        | SchemaOp::UpsertDashboard { .. }
+        | SchemaOp::DeleteDashboard { .. }
+        | SchemaOp::UpsertImportProfile { .. }
+        | SchemaOp::DeleteImportProfile { .. } => {
+            outcome.table_id = crate::schema_v5::apply_v5_schema_op(&tx, op, ts)?;
+            // Fence Undo/Redo across non-undoable v5 metadata mutations.
+            tx.execute("DELETE FROM _skra_undo_log", [])?;
+        }
         SchemaOp::ChangeColumnType { .. }
         | SchemaOp::PurgeColumn { .. }
         | SchemaOp::PurgeTable { .. } => {

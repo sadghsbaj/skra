@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exchange::ImportProfileDef;
 use crate::ids::{
-    ColumnId, ConflictId, HlcTimestamp, IssueId, NodeId, OpId, RecordId, RelationId, ScriptId,
-    TableId, TxId,
+    ColumnId, ConflictId, DashboardId, HlcTimestamp, ImportProfileId, IssueId, NodeId, OpId,
+    RecordId, RelationId, ScriptId, TableId, TxId, ViewId,
 };
 use crate::names::{ApiName, DisplayName};
 use crate::schema::{
@@ -14,6 +15,7 @@ use crate::schema::{
     TriggerEvent, TypeConfig,
 };
 use crate::value::CellValue;
+use crate::views::{DashboardDef, ViewDef};
 
 /// Specification for a column created alongside a table or via `AddColumn`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,6 +264,36 @@ pub enum SchemaOp {
     ArchiveScript {
         /// Target script.
         script_id: ScriptId,
+    },
+    /// Inserts or updates a persisted table view definition in `_skra_views` (Engine v5).
+    UpsertView {
+        /// Complete view definition to create or replace.
+        view: Box<ViewDef>,
+    },
+    /// Deletes a persisted table view from `_skra_views` (Engine v5).
+    DeleteView {
+        /// Target view identifier.
+        view_id: ViewId,
+    },
+    /// Inserts or updates a persisted dashboard definition in `_skra_dashboards` (Engine v5).
+    UpsertDashboard {
+        /// Complete dashboard definition to create or replace.
+        dashboard: Box<DashboardDef>,
+    },
+    /// Deletes a persisted dashboard from `_skra_dashboards` (Engine v5).
+    DeleteDashboard {
+        /// Target dashboard identifier.
+        dashboard_id: DashboardId,
+    },
+    /// Inserts or updates a saved import profile in `_skra_import_profiles` (Engine v5).
+    UpsertImportProfile {
+        /// Complete import profile definition to create or replace.
+        profile: Box<ImportProfileDef>,
+    },
+    /// Deletes a saved import profile from `_skra_import_profiles` (Engine v5).
+    DeleteImportProfile {
+        /// Target import profile identifier.
+        profile_id: ImportProfileId,
     },
 }
 

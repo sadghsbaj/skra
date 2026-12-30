@@ -1,5 +1,6 @@
 //! Command-line interface for Skra (strict read-only diagnostics, queries, integrity checks, and backups).
 
+mod exchange_cmd;
 mod sync_cmd;
 
 use std::path::{Path, PathBuf};
@@ -48,6 +49,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         Some("query") => cmd_query(&args[1..]),
         Some("search") => cmd_search(&args[1..]),
         Some("schema") => cmd_schema(&args[1..]),
+        Some("export") => exchange_cmd::cmd_export(&args[1..]),
+        Some("import") => exchange_cmd::cmd_import(&args[1..]),
+        Some("dump-schema") => exchange_cmd::cmd_dump_schema(&args[1..]),
         Some("sync") => sync_cmd::cmd_sync(&args[1..]),
         Some("--version" | "-V") => {
             println!("skra {}", env!("CARGO_PKG_VERSION"));
@@ -534,7 +538,10 @@ fn current_utc_now_and_date(today_override: Option<IsoDate>) -> Result<(i64, Iso
     Ok((now_ms, today))
 }
 
-fn resolve_table<'a>(catalog: &'a CatalogSnapshot, selector: &str) -> Result<&'a TableDef, String> {
+pub(crate) fn resolve_table<'a>(
+    catalog: &'a CatalogSnapshot,
+    selector: &str,
+) -> Result<&'a TableDef, String> {
     let lower = selector.to_lowercase();
     catalog
         .tables
@@ -701,62 +708,198 @@ fn cmd_schema_types(args: &[String]) -> Result<ExitCode, String> {
     let dts = generate_typescript_defs(&catalog);
 
     if let Some(path) = out_path {
-        validate_schema_types_out_path(Path::new(&dir_str), &path)?;
-        write_file_atomic_no_symlink(&path, dts.as_bytes())?;
+        write_file_atomic_no_symlink(&path, Some(Path::new(&dir_str)), dts.as_bytes())?;
     } else {
         print!("{dts}");
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn validate_schema_types_out_path(bundle_dir: &Path, out_path: &Path) -> Result<(), String> {
-    const PROTECTED_FILES: [&str; 4] = [
-        "data.sqlite",
-        "data.sqlite-wal",
-        "data.sqlite-shm",
-        "manifest.json",
-    ];
+pub(crate) fn strip_trailing_separators(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        normalized.push(comp.as_os_str());
+    }
+    if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
+fn check_dir_component_not_symlink(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() || path == Path::new("/") {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlink ancestor {}",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "expected directory ancestor, found non-directory {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed inspecting {}: {e}", path.display())),
+    }
+}
+
+pub(crate) fn ensure_no_symlink_ancestors_collapsed(dir: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let clean = strip_trailing_separators(dir);
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    let mut collapsed = PathBuf::new();
+    let mut raw_cur = PathBuf::new();
+
+    for comp in clean.components() {
+        raw_cur.push(comp.as_os_str());
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                stack.push(comp);
+                collapsed.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                check_dir_component_not_symlink(&raw_cur)?;
+                stack.push(comp);
+                collapsed.push(comp.as_os_str());
+                check_dir_component_not_symlink(&collapsed)?;
+            }
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                    collapsed.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                    collapsed.push(comp.as_os_str());
+                }
+                check_dir_component_not_symlink(&collapsed)?;
+            }
+        }
+    }
+    if collapsed.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(collapsed)
+    }
+}
+
+fn check_dest_not_symlink_or_non_file(
+    clean_path: &Path,
+    collapsed_parent: &Path,
+) -> Result<PathBuf, String> {
+    let check_leaf = |p: &Path| -> Result<(), String> {
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to write through symlink {}", p.display()));
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "refusing to overwrite non-regular file {}",
+                        p.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("failed inspecting {}: {e}", p.display())),
+        }
+    };
+
+    check_leaf(clean_path)?;
+    let Some(fname) = clean_path.file_name() else {
+        return Err(format!(
+            "refusing to overwrite non-regular file {}",
+            clean_path.display()
+        ));
+    };
+    let collapsed_dest = if collapsed_parent.as_os_str().is_empty() {
+        PathBuf::from(fname)
+    } else {
+        collapsed_parent.join(fname)
+    };
+    if collapsed_dest != clean_path {
+        check_leaf(&collapsed_dest)?;
+    }
+    Ok(collapsed_dest)
+}
+
+pub(crate) fn validate_protected_bundle_out_path(
+    bundle_dir: &Path,
+    out_path: &Path,
+) -> Result<(), String> {
+    let clean_out = strip_trailing_separators(out_path);
     let canon_dir = sync_cmd::resolve_canonical_path(bundle_dir)?;
-    let canon_out = sync_cmd::resolve_canonical_path(out_path)?;
-    for protected in PROTECTED_FILES {
-        if canon_out == canon_dir.join(protected) {
-            return Err(format!(
-                "refusing to overwrite protected database bundle file {}",
-                out_path.display()
-            ));
+    let canon_out = sync_cmd::resolve_canonical_path(&clean_out)?;
+    if canon_out == canon_dir {
+        return Err(format!(
+            "refusing to overwrite protected database bundle directory {}",
+            out_path.display()
+        ));
+    }
+    if let Ok(rel) = canon_out.strip_prefix(&canon_dir) {
+        let mut comps = rel.components();
+        if let Some(std::path::Component::Normal(first)) = comps.next() {
+            let lower = first.to_string_lossy().to_ascii_lowercase();
+            let is_leaf = comps.next().is_none();
+            if lower == "blobs"
+                || (is_leaf
+                    && matches!(
+                        lower.as_str(),
+                        "data.sqlite"
+                            | "data.sqlite-wal"
+                            | "data.sqlite-shm"
+                            | "data.sqlite-journal"
+                            | "manifest.json"
+                    ))
+            {
+                return Err(format!(
+                    "refusing to overwrite protected database bundle path {}",
+                    out_path.display()
+                ));
+            }
         }
     }
     Ok(())
 }
 
-fn write_file_atomic_no_symlink(path: &Path, contents: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_atomic_no_symlink(
+    path: &Path,
+    protected_bundle_dir: Option<&Path>,
+    contents: &[u8],
+) -> Result<(), String> {
     use std::io::Write as _;
 
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to write through symlink {}",
-                    path.display()
-                ));
-            }
-            if !meta.is_file() {
-                return Err(format!(
-                    "refusing to overwrite non-regular file {}",
-                    path.display()
-                ));
-            }
+    let clean_path = strip_trailing_separators(path);
+    let verify_target = |candidate: &Path| -> Result<(PathBuf, PathBuf), String> {
+        if let Some(bundle_dir) = protected_bundle_dir {
+            validate_protected_bundle_out_path(bundle_dir, candidate)?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!("failed inspecting {}: {e}", path.display()));
-        }
-    }
-
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+        let parent = match candidate.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let collapsed_parent = ensure_no_symlink_ancestors_collapsed(parent)?;
+        let collapsed_dest = check_dest_not_symlink_or_non_file(candidate, &collapsed_parent)?;
+        Ok((collapsed_parent, collapsed_dest))
     };
+
+    let (parent, target_dest) = verify_target(&clean_path)?;
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("failed creating parent directory {}: {e}", parent.display()))?;
     let nonce = skra_model::RecordId::new_v7();
     let tmp_path = parent.join(format!(".skra-schema-types-{nonce}.tmp"));
 
@@ -777,27 +920,16 @@ fn write_file_atomic_no_symlink(path: &Path, contents: &[u8]) -> Result<(), Stri
         return Err(err);
     }
 
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!(
-                "destination {} became a symlink or non-regular file",
-                path.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("failed inspecting {}: {e}", path.display()));
-        }
+    if let Err(err) = verify_target(&target_dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    if let Err(e) = std::fs::rename(&tmp_path, &target_dest) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("failed to write {}: {e}", path.display()));
+        return Err(format!("failed to write {}: {e}", target_dest.display()));
     }
-    if let Ok(dir_f) = std::fs::File::open(parent) {
+    if let Ok(dir_f) = std::fs::File::open(&parent) {
         let _ = dir_f.sync_all();
     }
     Ok(())
@@ -821,6 +953,15 @@ fn print_usage() {
     );
     println!(
         "  skra schema types <dir> [--out <file>]          Emit deterministic TypeScript .d.ts"
+    );
+    println!(
+        "  skra export <dir> --format <fmt> --out <path>   Export .skra, .sqlite, CSV, XLSX, JSON"
+    );
+    println!(
+        "  skra import <dir> --format <fmt> --in <path>    Import .skra archive or tabular data"
+    );
+    println!(
+        "  skra dump-schema <dir> [--out <path>]           Emit deterministic JSON schema dump"
     );
     println!("  skra sync <keygen|status|conflicts|folder>      Manage multi-device E2EE sync");
     println!("  skra --version                                  Print version");

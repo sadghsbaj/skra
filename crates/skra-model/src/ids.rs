@@ -142,6 +142,18 @@ define_uuid_id!(
     /// Unique 128-bit persisted script or trigger identifier.
     ScriptId
 );
+define_uuid_id!(
+    /// Unique 128-bit saved view identifier.
+    ViewId
+);
+define_uuid_id!(
+    /// Unique 128-bit saved dashboard identifier.
+    DashboardId
+);
+define_uuid_id!(
+    /// Unique 128-bit saved import profile identifier.
+    ImportProfileId
+);
 
 impl TableId {
     /// Returns the stable physical SQLite table name (`t_<32hex>`).

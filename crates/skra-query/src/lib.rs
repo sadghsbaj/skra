@@ -25,7 +25,7 @@ pub use executor::{
 pub use fts_query::encode_fts_match;
 pub use parser::{
     HighlightSpan, MAX_QUERY_INPUT_BYTES, ParseHint, ParsedQuery, ResolvedChip, SpanKind,
-    compile_find_form, parse_quick_filter,
+    compile_find_form, parse_quick_filter, parse_smart_date,
 };
 pub use skra_model::MAX_PAGE_SIZE;
 pub use sqlite_ext::{

@@ -26,26 +26,54 @@ pub(crate) fn link_records(
     sort_order: i64,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let rel = catalog::load_relation(&tx, relation_id)?;
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
+    let mut outcome = link_records_actions_in_tx(
+        &tx,
+        relation_id,
+        source_id,
+        target_id,
+        sort_order,
+        &mut forward,
+        &mut inverse,
+    )?;
+    inverse.reverse();
+    let tx_id = record_undo_tx(&tx, "relation.link", &forward, &inverse)?;
+    tx.commit()?;
+    outcome.tx_id = Some(tx_id);
+    Ok(outcome)
+}
+
+/// Creates or updates an M:N link inside an active SQLite transaction, appending Undo actions.
+pub(crate) fn link_records_actions_in_tx(
+    tx: &Connection,
+    relation_id: RelationId,
+    source_id: RecordId,
+    target_id: RecordId,
+    sort_order: i64,
+    forward_out: &mut Vec<UndoAction>,
+    inverse_out: &mut Vec<UndoAction>,
+) -> Result<CommandOutcome, StorageError> {
+    let rel = catalog::load_relation(tx, relation_id)?;
     if rel.kind != RelationKind::ManyToMany || rel.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "relation_not_active_many_to_many",
         });
     }
-    let src_tbl = catalog::load_table(&tx, rel.source_table_id)?;
-    let dst_tbl = catalog::load_table(&tx, rel.target_table_id)?;
+    let src_tbl = catalog::load_table(tx, rel.source_table_id)?;
+    let dst_tbl = catalog::load_table(tx, rel.target_table_id)?;
     if src_tbl.archived_at.is_some() || dst_tbl.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
         });
     }
-    if get_record(&tx, rel.source_table_id, source_id, false)?.is_none() {
+    if get_record(tx, rel.source_table_id, source_id, false)?.is_none() {
         return Err(StorageError::RecordNotFound {
             table_id: rel.source_table_id,
             record_id: source_id,
         });
     }
-    if get_record(&tx, rel.target_table_id, target_id, false)?.is_none() {
+    if get_record(tx, rel.target_table_id, target_id, false)?.is_none() {
         return Err(StorageError::RecordNotFound {
             table_id: rel.target_table_id,
             record_id: target_id,
@@ -71,7 +99,7 @@ pub(crate) fn link_records(
         None
     };
 
-    apply_link_raw(&tx, relation_id, source_id, target_id, sort_order)?;
+    apply_link_raw(tx, relation_id, source_id, target_id, sort_order)?;
     let inverse_action = match prev_sort {
         Some(old_sort) => UndoAction::LinkRaw {
             relation_id,
@@ -85,35 +113,31 @@ pub(crate) fn link_records(
             target_id,
         },
     };
-    let tx_id = record_undo_tx(
-        &tx,
-        "relation.link",
-        &[UndoAction::LinkRaw {
-            relation_id,
-            source_id,
-            target_id,
-            sort_order,
-        }],
-        &[inverse_action],
-    )?;
+    forward_out.push(UndoAction::LinkRaw {
+        relation_id,
+        source_id,
+        target_id,
+        sort_order,
+    });
+    inverse_out.push(inverse_action);
+
     let fw1 = crate::formulas::recompute_cross_table_formulas(
-        &tx,
+        tx,
         rel.source_table_id,
         source_id,
         None,
         &[(rel.target_table_id, target_id)],
     )?;
     let fw2 = crate::formulas::recompute_cross_table_formulas(
-        &tx,
+        tx,
         rel.target_table_id,
         target_id,
         None,
         &[(rel.source_table_id, source_id)],
     )?;
-    tx.commit()?;
 
     Ok(CommandOutcome {
-        tx_id: Some(tx_id),
+        tx_id: None,
         table_id: Some(rel.source_table_id),
         column_id: Some(rel.source_column_id),
         relation_id: Some(relation_id),
@@ -131,14 +155,40 @@ pub(crate) fn unlink_records(
     target_id: RecordId,
 ) -> Result<CommandOutcome, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let rel = catalog::load_relation(&tx, relation_id)?;
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
+    let mut outcome = unlink_records_actions_in_tx(
+        &tx,
+        relation_id,
+        source_id,
+        target_id,
+        &mut forward,
+        &mut inverse,
+    )?;
+    inverse.reverse();
+    let tx_id = record_undo_tx(&tx, "relation.unlink", &forward, &inverse)?;
+    tx.commit()?;
+    outcome.tx_id = Some(tx_id);
+    Ok(outcome)
+}
+
+/// Soft-removes an active M:N link inside an active SQLite transaction, appending Undo actions.
+pub(crate) fn unlink_records_actions_in_tx(
+    tx: &Connection,
+    relation_id: RelationId,
+    source_id: RecordId,
+    target_id: RecordId,
+    forward_out: &mut Vec<UndoAction>,
+    inverse_out: &mut Vec<UndoAction>,
+) -> Result<CommandOutcome, StorageError> {
+    let rel = catalog::load_relation(tx, relation_id)?;
     if rel.kind != RelationKind::ManyToMany || rel.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "relation_not_active_many_to_many",
         });
     }
-    let src_tbl = catalog::load_table(&tx, rel.source_table_id)?;
-    let dst_tbl = catalog::load_table(&tx, rel.target_table_id)?;
+    let src_tbl = catalog::load_table(tx, rel.source_table_id)?;
+    let dst_tbl = catalog::load_table(tx, rel.target_table_id)?;
     if src_tbl.archived_at.is_some() || dst_tbl.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
@@ -170,40 +220,35 @@ pub(crate) fn unlink_records(
         });
     };
 
-    apply_unlink_raw(&tx, relation_id, source_id, target_id)?;
-    let tx_id = record_undo_tx(
-        &tx,
-        "relation.unlink",
-        &[UndoAction::UnlinkRaw {
-            relation_id,
-            source_id,
-            target_id,
-        }],
-        &[UndoAction::LinkRaw {
-            relation_id,
-            source_id,
-            target_id,
-            sort_order,
-        }],
-    )?;
+    apply_unlink_raw(tx, relation_id, source_id, target_id)?;
+    forward_out.push(UndoAction::UnlinkRaw {
+        relation_id,
+        source_id,
+        target_id,
+    });
+    inverse_out.push(UndoAction::LinkRaw {
+        relation_id,
+        source_id,
+        target_id,
+        sort_order,
+    });
     let fw1 = crate::formulas::recompute_cross_table_formulas(
-        &tx,
+        tx,
         rel.source_table_id,
         source_id,
         None,
         &[(rel.target_table_id, target_id)],
     )?;
     let fw2 = crate::formulas::recompute_cross_table_formulas(
-        &tx,
+        tx,
         rel.target_table_id,
         target_id,
         None,
         &[(rel.source_table_id, source_id)],
     )?;
-    tx.commit()?;
 
     Ok(CommandOutcome {
-        tx_id: Some(tx_id),
+        tx_id: None,
         table_id: Some(rel.source_table_id),
         column_id: Some(rel.source_column_id),
         relation_id: Some(relation_id),

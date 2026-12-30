@@ -7,11 +7,13 @@
 pub mod command;
 pub mod decimal;
 pub mod error;
+pub mod exchange;
 pub mod ids;
 pub mod names;
 pub mod query;
 pub mod schema;
 pub mod value;
+pub mod views;
 
 pub use command::{
     CellIssue, ColumnSpec, Command, CommandOutcome, ConflictKind, IssueKind, IssueSeverity,
@@ -20,9 +22,16 @@ pub use command::{
 };
 pub use decimal::{Decimal, DecimalError, MAX_DECIMAL_SCALE};
 pub use error::{ModelError, ValidationCode, ValidationIssue};
+pub use exchange::{
+    CsvExportOptions, DateFormatHint, ExportFormat, FkLookupPolicy, ImportColumnMapping,
+    ImportErrorPolicy, ImportFormat, ImportPreview, ImportProfileConfig, ImportProfileDef,
+    ImportReport, ImportRowDiagnostic, ImportUpsertMode, InferredColumnPreview, SchemaDump,
+    TabularExportOptions,
+};
 pub use ids::{
-    BlobHash, ColumnId, ConflictId, DatabaseId, HlcError, HlcTimestamp, IssueId, MigrationId,
-    NodeId, OpId, RecordId, RelationId, SchemaVersion, ScriptId, TableId, TxId,
+    BlobHash, ColumnId, ConflictId, DashboardId, DatabaseId, HlcError, HlcTimestamp,
+    ImportProfileId, IssueId, MigrationId, NodeId, OpId, RecordId, RelationId, SchemaVersion,
+    ScriptId, TableId, TxId, ViewId,
 };
 pub use names::{ApiName, DisplayName};
 pub use query::{
@@ -38,3 +47,9 @@ pub use schema::{
     ScriptKind, ScriptTrust, SelectOption, TableDef, TextSubtype, TriggerEvent, TypeConfig,
 };
 pub use value::{CellValue, IsoDate, Record, Weekday};
+pub use views::{
+    ChartConfig, ChartKind, ConditionalFormatRule, DashboardActionButton, DashboardConfig,
+    DashboardDef, DashboardWidget, FormFieldItem, FormItemKind, FormLayout, FormSection,
+    GlobalDashboardFilter, SemanticTone, ViewConfig, ViewDef, ViewKind, ViewportClass,
+    WidgetGridRect, WidgetKind, WidgetLink,
+};

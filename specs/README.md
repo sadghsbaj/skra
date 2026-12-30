@@ -28,7 +28,8 @@ specs/
 │   ├── 01-storage-core.md
 │   ├── 02-query-engine.md
 │   ├── 03-scripting-and-formulas.md
-│   └── 04-sync-and-encryption.md
+│   ├── 04-sync-and-encryption.md
+│   └── 05-render-ir-contracts-and-ffi.md
 ├── roadmap/               # Phasen & Milestones
 │   └── roadmap.md
 ├── reviews/               # Strukturierte Codebase-Reviews, Red-Team-Audits & Verifikations-Logs
@@ -40,7 +41,8 @@ specs/
     ├── 0002-m1-storage-core.md
     ├── 0003-m2-query-engine.md
     ├── 0004-m2b-scripting-and-formulas.md
-    └── 0005-m3-sync-and-encryption.md
+    ├── 0005-m3-sync-and-encryption.md
+    └── 0006-pre-m5-core-contracts-and-ffi.md
 ```
 
 ## Rollenverteilung & Arbeitsweise
@@ -60,4 +62,4 @@ specs/
   - [ADR-0004](adrs/0004-scripting-formulas-and-mobile-efficiency.md) — QuickJS-ng, Sandbox, Formel-DAG, `.d.ts` & Mobile-Effizienz
   - [ADR-0005](adrs/0005-views-reports-i18n-and-parsing.md) — Views, Widget-Linking, Find Mode, Typst-Reports, i18n & AI-Grenzen
 - **Markt- & Nutzerstudie:** [specs/research/00-synthesis.md](research/00-synthesis.md) (5 Einzelstudien).
-- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0, **M1 Storage Core**, **M2a Query Engine**, **M2b QuickJS-ng Sandbox, Formel-DAG & `.d.ts`** & **M3 Sync-Engine, HLC-CRDT & Post-Quantum-E2EE** abgeschlossen → nächster Milestone: **M4 FFI / Desktop / Android Clients**).
+- **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0, **M1 Storage Core**, **M2 Query Engine & Import/Export**, **M3 QuickJS-ng Sandbox, Formel-DAG, `.d.ts` & Sync-Core**, sowie **M4 Shared Contracts, `skra-render` Render-IR/Charts, `skra-ffi` UniFFI & Android-NDK-Gate** umgesetzt → nächster Milestone: **M5 Desktop-App**).

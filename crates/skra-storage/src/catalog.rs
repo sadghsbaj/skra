@@ -457,12 +457,18 @@ pub(crate) fn load_catalog(conn: &Connection) -> Result<CatalogSnapshot, Storage
     let columns = load_all_columns(conn)?;
     let relations = load_all_relations(conn)?;
     let scripts = load_all_scripts(conn)?;
+    let views = crate::schema_v5::load_all_views(conn)?;
+    let dashboards = crate::schema_v5::load_all_dashboards(conn)?;
+    let import_profiles = crate::schema_v5::load_all_import_profiles(conn)?;
     Ok(CatalogSnapshot {
         schema_version,
         tables,
         columns,
         relations,
         scripts,
+        views,
+        dashboards,
+        import_profiles,
     })
 }
 

@@ -2935,13 +2935,19 @@ fn m2b_formulas_dag_cross_table_actions_triggers_and_v2_to_v3_migration() -> Tes
     assert!(db.verify()?.ok);
     drop(db);
 
-    // Simulate a v2 bundle (no `_skra_scripts`, `user_version = 2`) and reopen to verify v2->v3 upgrade!
+    // Simulate a v2 bundle (no `_skra_scripts`, `user_version = 2`) and reopen to verify v2->v5 upgrade!
     {
         let raw = Connection::open(db_dir.join("data.sqlite"))?;
-        raw.execute_batch("DROP TABLE _skra_scripts; PRAGMA user_version = 2;")?;
+        raw.execute_batch(
+            "DROP TABLE _skra_views;
+             DROP TABLE _skra_dashboards;
+             DROP TABLE _skra_import_profiles;
+             DROP TABLE _skra_scripts;
+             PRAGMA user_version = 2;",
+        )?;
     }
     let reopened = Database::open(&db_dir, StoragePolicy::default())?;
-    assert_eq!(reopened.db.manifest().format_version, 4);
+    assert_eq!(reopened.db.manifest().format_version, 5);
     assert!(reopened.db.verify()?.ok);
 
     Ok(())

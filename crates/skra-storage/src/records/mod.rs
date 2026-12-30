@@ -7,11 +7,13 @@ mod validation;
 #[allow(unused_imports)]
 pub(crate) use cascade::restore_record_in_tx;
 pub(crate) use cascade::{
-    restore_record, soft_delete_record, soft_delete_record_with_budget_in_tx,
+    restore_record, restore_record_actions_in_tx, soft_delete_record,
+    soft_delete_record_with_budget_in_tx,
 };
 pub(crate) use links::{
     apply_link_raw, apply_patch_raw, apply_restore_raw, apply_soft_delete_raw, apply_unlink_raw,
-    link_records, list_linked_targets, unlink_records,
+    link_records, link_records_actions_in_tx, list_linked_targets, unlink_records,
+    unlink_records_actions_in_tx,
 };
 pub(crate) use validation::{SoftWarning, record_constraint_violation, validate_value_constraints};
 
@@ -20,8 +22,8 @@ use std::collections::BTreeMap;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, TransactionBehavior, params};
 use skra_model::{
-    CellValue, ColumnDef, ColumnId, CommandOutcome, Enforcement, FieldType, Record, RecordId,
-    SyncOpKind, TableId, ValidationCode, ValidationIssue,
+    CellValue, ColumnDef, ColumnId, Command, CommandOutcome, Enforcement, FieldType, Record,
+    RecordId, SyncOpKind, TableDef, TableId, ValidationCode, ValidationIssue,
 };
 
 use crate::catalog::{self, now_ms};
@@ -57,14 +59,25 @@ pub(crate) fn get_record(
 ) -> Result<Option<Record>, StorageError> {
     let table = catalog::load_table(conn, table_id)?;
     let cols = active_physical_columns(conn, table_id)?;
+    get_record_with_schema(conn, &table, &cols, record_id, include_deleted)
+}
 
+/// Loads a single record using pre-loaded table and active physical column metadata, avoiding
+/// repeated catalog lookups during batch operations.
+pub(crate) fn get_record_with_schema(
+    conn: &Connection,
+    table: &TableDef,
+    cols: &[ColumnDef],
+    record_id: RecordId,
+    include_deleted: bool,
+) -> Result<Option<Record>, StorageError> {
     let mut select_cols = vec![
         "_id".to_owned(),
         "_created_at".to_owned(),
         "_updated_at".to_owned(),
         "_deleted_at".to_owned(),
     ];
-    for c in &cols {
+    for c in cols {
         select_cols.push(quote_ident(&c.physical_name));
     }
 
@@ -79,7 +92,7 @@ pub(crate) fn get_record(
     let mut rows = stmt.query(params![record_id.as_bytes().as_slice()])?;
 
     match rows.next()? {
-        Some(row) => Ok(Some(decode_record_row(row, table_id, &cols)?)),
+        Some(row) => Ok(Some(decode_record_row(row, table.id, cols)?)),
         None => Ok(None),
     }
 }
@@ -142,6 +155,164 @@ pub(super) fn decode_record_row(
     })
 }
 
+/// Executes a batch of composable record/link commands atomically inside a single
+/// `BEGIN IMMEDIATE` transaction with one unified `_skra_undo_log` entry.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn execute_record_batch(
+    conn: &mut Connection,
+    commands: &[Command],
+) -> Result<Vec<CommandOutcome>, StorageError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
+    let budget = skra_script::ScriptExecutionBudget::new(
+        skra_script::ScriptLimits::action_default(),
+        skra_script::MAX_SCRIPT_OPS_PER_RUN,
+        skra_script::DEFAULT_MAX_TRIGGERS_PER_TX,
+        None,
+    );
+
+    let mut outcomes = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        let outcome = match cmd {
+            Command::InsertRecord {
+                table_id,
+                record_id,
+                values,
+            } => {
+                let (rid, soft_warnings) = insert_record_with_budget_in_tx(
+                    &tx,
+                    *table_id,
+                    *record_id,
+                    values,
+                    &mut forward,
+                    &mut inverse,
+                    0,
+                    Some(&budget),
+                )?;
+                CommandOutcome {
+                    tx_id: None,
+                    table_id: Some(*table_id),
+                    column_id: None,
+                    relation_id: None,
+                    record_id: Some(rid),
+                    soft_warnings,
+                    schema_impact: None,
+                }
+            }
+            Command::UpdateRecord {
+                table_id,
+                record_id,
+                patch,
+            } => {
+                let soft_warnings = update_record_with_budget_in_tx(
+                    &tx,
+                    *table_id,
+                    *record_id,
+                    patch,
+                    &mut forward,
+                    &mut inverse,
+                    0,
+                    Some(&budget),
+                )?;
+                CommandOutcome {
+                    tx_id: None,
+                    table_id: Some(*table_id),
+                    column_id: None,
+                    relation_id: None,
+                    record_id: Some(*record_id),
+                    soft_warnings,
+                    schema_impact: None,
+                }
+            }
+            Command::SoftDeleteRecord {
+                table_id,
+                record_id,
+            } => {
+                let soft_warnings = soft_delete_record_with_budget_in_tx(
+                    &tx,
+                    *table_id,
+                    *record_id,
+                    &mut forward,
+                    &mut inverse,
+                    0,
+                    Some(&budget),
+                )?;
+                CommandOutcome {
+                    tx_id: None,
+                    table_id: Some(*table_id),
+                    column_id: None,
+                    relation_id: None,
+                    record_id: Some(*record_id),
+                    soft_warnings,
+                    schema_impact: None,
+                }
+            }
+            Command::RestoreRecord {
+                table_id,
+                record_id,
+            } => {
+                let soft_warnings = restore_record_actions_in_tx(
+                    &tx,
+                    *table_id,
+                    *record_id,
+                    &mut forward,
+                    &mut inverse,
+                )?;
+                CommandOutcome {
+                    tx_id: None,
+                    table_id: Some(*table_id),
+                    column_id: None,
+                    relation_id: None,
+                    record_id: Some(*record_id),
+                    soft_warnings,
+                    schema_impact: None,
+                }
+            }
+            Command::LinkRecords {
+                relation_id,
+                source_id,
+                target_id,
+                sort_order,
+            } => link_records_actions_in_tx(
+                &tx,
+                *relation_id,
+                *source_id,
+                *target_id,
+                *sort_order,
+                &mut forward,
+                &mut inverse,
+            )?,
+            Command::UnlinkRecords {
+                relation_id,
+                source_id,
+                target_id,
+            } => unlink_records_actions_in_tx(
+                &tx,
+                *relation_id,
+                *source_id,
+                *target_id,
+                &mut forward,
+                &mut inverse,
+            )?,
+            Command::Schema(_) | Command::Undo | Command::Redo => {
+                return Err(StorageError::InvalidState {
+                    code: "command_not_batchable",
+                });
+            }
+        };
+        outcomes.push(outcome);
+    }
+
+    inverse.reverse();
+    let tx_id = record_undo_tx(&tx, "record.batch", &forward, &inverse)?;
+    tx.commit()?;
+    for out in &mut outcomes {
+        out.tx_id = Some(tx_id);
+    }
+    Ok(outcomes)
+}
+
 /// Inserts a new record, applying column defaults, hard/soft constraints, formulas, triggers,
 /// Undo, and OpLog.
 pub(crate) fn insert_record(
@@ -179,7 +350,7 @@ pub(crate) fn insert_record(
 
 /// Inserts a new record inside an active SQLite transaction, appending Undo actions and firing
 /// trusted `AfterInsert` triggers with re-entrancy depth & shared budget tracking.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_record_with_budget_in_tx(
     tx: &Connection,
     table_id: TableId,
@@ -191,12 +362,66 @@ pub(crate) fn insert_record_with_budget_in_tx(
     script_budget: Option<&skra_script::ScriptExecutionBudget>,
 ) -> Result<(RecordId, u64), StorageError> {
     let table = catalog::load_table(tx, table_id)?;
+    let cols = active_physical_columns(tx, table_id)?;
+    insert_record_inner_in_tx(
+        tx,
+        &table,
+        &cols,
+        record_id,
+        values,
+        forward_out,
+        inverse_out,
+        trigger_depth,
+        script_budget,
+        false,
+    )
+}
+
+/// Bulk-import fast path: inserts a record with full validation, cell issues, OpLog/HLC, and Undo
+/// using pre-loaded table/column metadata while deferring FTS5 & materialized formula
+/// recomputation until once right before `COMMIT`.
+pub(crate) fn insert_record_deferred_in_tx(
+    tx: &Connection,
+    table: &TableDef,
+    cols: &[ColumnDef],
+    record_id: Option<RecordId>,
+    values: &BTreeMap<ColumnId, CellValue>,
+    forward_out: &mut Vec<UndoAction>,
+    inverse_out: &mut Vec<UndoAction>,
+) -> Result<(RecordId, u64), StorageError> {
+    insert_record_inner_in_tx(
+        tx,
+        table,
+        cols,
+        record_id,
+        values,
+        forward_out,
+        inverse_out,
+        0,
+        None,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn insert_record_inner_in_tx(
+    tx: &Connection,
+    table: &TableDef,
+    cols: &[ColumnDef],
+    record_id: Option<RecordId>,
+    values: &BTreeMap<ColumnId, CellValue>,
+    forward_out: &mut Vec<UndoAction>,
+    inverse_out: &mut Vec<UndoAction>,
+    trigger_depth: usize,
+    script_budget: Option<&skra_script::ScriptExecutionBudget>,
+    defer_post_hooks: bool,
+) -> Result<(RecordId, u64), StorageError> {
+    let table_id = table.id;
     if table.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
         });
     }
-    let cols = active_physical_columns(tx, table_id)?;
     let rid = record_id.unwrap_or_else(RecordId::new_v7);
     let ts = now_ms();
 
@@ -239,7 +464,7 @@ pub(crate) fn insert_record_with_budget_in_tx(
 
     // Materialize effective values (explicit input or column default or Null), canonicalized.
     let mut effective: BTreeMap<ColumnId, CellValue> = BTreeMap::new();
-    for col in &cols {
+    for col in cols {
         let val = values
             .get(&col.id)
             .map(canonicalize_cell_value)
@@ -248,8 +473,7 @@ pub(crate) fn insert_record_with_budget_in_tx(
         effective.insert(col.id, val);
     }
 
-    let (encoded_vals, soft_warnings) =
-        validate_and_encode_row(tx, &table, &cols, rid, &effective)?;
+    let (encoded_vals, soft_warnings) = validate_and_encode_row(tx, table, cols, rid, &effective)?;
 
     let mut col_names = vec![
         "_id".to_owned(),
@@ -302,7 +526,7 @@ pub(crate) fn insert_record_with_budget_in_tx(
         None,
         &serde_json::json!({ "created_at": ts }),
     )?;
-    for col in &cols {
+    for col in cols {
         let val = effective.get(&col.id).unwrap_or(&CellValue::Null);
         let has_non_null_default = col.default_value.as_ref().is_some_and(|d| !d.is_null());
         if !val.is_null() || has_non_null_default {
@@ -343,22 +567,26 @@ pub(crate) fn insert_record_with_budget_in_tx(
         issues: Vec::new(),
     });
 
-    let (local_fw, _) = crate::formulas::recompute_record_formulas(tx, table_id, rid, None, None)?;
-    let cross_fw = crate::formulas::recompute_cross_table_formulas(tx, table_id, rid, None, &[])?;
-    soft_count = soft_count.saturating_add(local_fw).saturating_add(cross_fw);
-    fts::upsert_record_fts(tx, table_id, rid)?;
+    if !defer_post_hooks {
+        let (local_fw, _) =
+            crate::formulas::recompute_record_formulas(tx, table_id, rid, None, None)?;
+        let cross_fw =
+            crate::formulas::recompute_cross_table_formulas(tx, table_id, rid, None, &[])?;
+        soft_count = soft_count.saturating_add(local_fw).saturating_add(cross_fw);
+        fts::upsert_record_fts(tx, table_id, rid)?;
 
-    crate::script_host::fire_record_triggers(
-        tx,
-        table_id,
-        rid,
-        skra_model::TriggerEvent::AfterInsert,
-        forward_out,
-        inverse_out,
-        &mut soft_count,
-        trigger_depth,
-        script_budget,
-    )?;
+        crate::script_host::fire_record_triggers(
+            tx,
+            table_id,
+            rid,
+            skra_model::TriggerEvent::AfterInsert,
+            forward_out,
+            inverse_out,
+            &mut soft_count,
+            trigger_depth,
+            script_budget,
+        )?;
+    }
 
     Ok((rid, soft_count))
 }
@@ -413,7 +641,7 @@ pub(crate) fn update_record_in_tx(
 
 /// Updates one or more cells on an active record inside an active SQLite transaction,
 /// appending Undo actions to the caller's accumulators and propagating a shared script budget.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_record_with_budget_in_tx(
     tx: &Connection,
     table_id: TableId,
@@ -425,18 +653,73 @@ pub(crate) fn update_record_with_budget_in_tx(
     script_budget: Option<&skra_script::ScriptExecutionBudget>,
 ) -> Result<u64, StorageError> {
     let table = catalog::load_table(tx, table_id)?;
+    let cols = active_physical_columns(tx, table_id)?;
+    update_record_inner_in_tx(
+        tx,
+        &table,
+        &cols,
+        record_id,
+        patch,
+        forward_actions,
+        inverse_actions,
+        trigger_depth,
+        script_budget,
+        false,
+    )
+}
+
+/// Bulk-import fast path: updates a record with full validation, cell issues, OpLog/HLC, and Undo
+/// using pre-loaded table/column metadata while deferring FTS5 & materialized formula
+/// recomputation until once right before `COMMIT`.
+pub(crate) fn update_record_deferred_in_tx(
+    tx: &Connection,
+    table: &TableDef,
+    cols: &[ColumnDef],
+    record_id: RecordId,
+    patch: &BTreeMap<ColumnId, CellValue>,
+    forward_actions: &mut Vec<UndoAction>,
+    inverse_actions: &mut Vec<UndoAction>,
+) -> Result<u64, StorageError> {
+    update_record_inner_in_tx(
+        tx,
+        table,
+        cols,
+        record_id,
+        patch,
+        forward_actions,
+        inverse_actions,
+        0,
+        None,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn update_record_inner_in_tx(
+    tx: &Connection,
+    table: &TableDef,
+    cols: &[ColumnDef],
+    record_id: RecordId,
+    patch: &BTreeMap<ColumnId, CellValue>,
+    forward_actions: &mut Vec<UndoAction>,
+    inverse_actions: &mut Vec<UndoAction>,
+    trigger_depth: usize,
+    script_budget: Option<&skra_script::ScriptExecutionBudget>,
+    defer_post_hooks: bool,
+) -> Result<u64, StorageError> {
+    let table_id = table.id;
     if table.archived_at.is_some() {
         return Err(StorageError::InvalidState {
             code: "table_is_archived",
         });
     }
-    let existing =
-        get_record(tx, table_id, record_id, false)?.ok_or(StorageError::RecordNotFound {
+    let existing = get_record_with_schema(tx, table, cols, record_id, false)?.ok_or(
+        StorageError::RecordNotFound {
             table_id,
             record_id,
-        })?;
+        },
+    )?;
 
-    let cols = active_physical_columns(tx, table_id)?;
     let mut patched_cols: Vec<ColumnDef> = Vec::with_capacity(patch.len());
     let mut canonical_patch: BTreeMap<ColumnId, CellValue> = BTreeMap::new();
     for (col_id, val) in patch {
@@ -457,7 +740,7 @@ pub(crate) fn update_record_with_budget_in_tx(
     }
 
     let (encoded_vals, soft_warnings) =
-        validate_and_encode_row(tx, &table, &patched_cols, record_id, &canonical_patch)?;
+        validate_and_encode_row(tx, table, &patched_cols, record_id, &canonical_patch)?;
 
     // Snapshot existing issues (including Quarantine!) per patched column before clearing.
     let mut old_issues_by_col: BTreeMap<ColumnId, Vec<SavedCellIssue>> = BTreeMap::new();
@@ -570,7 +853,7 @@ pub(crate) fn update_record_with_budget_in_tx(
         {
             clear_stale_soft_unique_peer(
                 tx,
-                &table,
+                table,
                 col,
                 prev_val,
                 forward_actions,
@@ -582,45 +865,47 @@ pub(crate) fn update_record_with_budget_in_tx(
     local_inverse.reverse();
     inverse_actions.extend(local_inverse);
 
-    let changed_col_ids: Vec<ColumnId> = patched_cols.iter().map(|c| c.id).collect();
-    // If a 1:N FK cell changed from parent A -> parent B, include old parent A so reverse formulas update!
-    let mut extra_cross_targets: Vec<(TableId, RecordId)> = Vec::new();
-    for col in &patched_cols {
-        if col.field_type == FieldType::Relation1ToN
-            && let Some(target_tid) = col.type_config.target_table_id
-            && let Some(CellValue::Relation(old_target_rid)) = old_values.get(&col.id)
-        {
-            extra_cross_targets.push((target_tid, *old_target_rid));
+    if !defer_post_hooks {
+        let changed_col_ids: Vec<ColumnId> = patched_cols.iter().map(|c| c.id).collect();
+        // If a 1:N FK cell changed from parent A -> parent B, include old parent A so reverse formulas update!
+        let mut extra_cross_targets: Vec<(TableId, RecordId)> = Vec::new();
+        for col in &patched_cols {
+            if col.field_type == FieldType::Relation1ToN
+                && let Some(target_tid) = col.type_config.target_table_id
+                && let Some(CellValue::Relation(old_target_rid)) = old_values.get(&col.id)
+            {
+                extra_cross_targets.push((target_tid, *old_target_rid));
+            }
         }
-    }
-    let (local_fw, _) = crate::formulas::recompute_record_formulas(
-        tx,
-        table_id,
-        record_id,
-        Some(&changed_col_ids),
-        None,
-    )?;
-    let cross_fw = crate::formulas::recompute_cross_table_formulas(
-        tx,
-        table_id,
-        record_id,
-        Some(&changed_col_ids),
-        &extra_cross_targets,
-    )?;
-    soft_count = soft_count.saturating_add(local_fw).saturating_add(cross_fw);
-    fts::upsert_record_fts(tx, table_id, record_id)?;
+        let (local_fw, _) = crate::formulas::recompute_record_formulas(
+            tx,
+            table_id,
+            record_id,
+            Some(&changed_col_ids),
+            None,
+        )?;
+        let cross_fw = crate::formulas::recompute_cross_table_formulas(
+            tx,
+            table_id,
+            record_id,
+            Some(&changed_col_ids),
+            &extra_cross_targets,
+        )?;
+        soft_count = soft_count.saturating_add(local_fw).saturating_add(cross_fw);
+        fts::upsert_record_fts(tx, table_id, record_id)?;
 
-    crate::script_host::fire_record_triggers(
-        tx,
-        table_id,
-        record_id,
-        skra_model::TriggerEvent::AfterUpdate,
-        forward_actions,
-        inverse_actions,
-        &mut soft_count,
-        trigger_depth,
-        script_budget,
-    )?;
+        crate::script_host::fire_record_triggers(
+            tx,
+            table_id,
+            record_id,
+            skra_model::TriggerEvent::AfterUpdate,
+            forward_actions,
+            inverse_actions,
+            &mut soft_count,
+            trigger_depth,
+            script_budget,
+        )?;
+    }
 
     Ok(soft_count)
 }

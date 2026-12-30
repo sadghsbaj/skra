@@ -3921,6 +3921,9 @@ fn materialized_formula_in_rollup_and_forward_1n_direct_join() -> TestResult {
             archived_at: None,
         }],
         scripts: Vec::new(),
+        views: Vec::new(),
+        dashboards: Vec::new(),
+        import_profiles: Vec::new(),
     };
 
     let ctx = ctx_en()?;

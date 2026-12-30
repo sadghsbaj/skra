@@ -177,10 +177,29 @@ pub(super) fn apply_rebuild_schema_op(
                 "DELETE FROM _skra_cell_issues WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
             )?;
+            if crate::sync_bridge::schema_v4::has_sync_v4_tables(&tx)? {
+                crate::sync_bridge::schema_v4::ensure_sync_v4_extensions(&tx)?;
+                let mut stmt =
+                    tx.prepare("SELECT script_id FROM _skra_scripts WHERE table_id = ?1")?;
+                let mut rows = stmt.query(params![table_id.as_bytes().as_slice()])?;
+                let mut script_ids: Vec<[u8; 16]> = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let id_b: Vec<u8> = r.get(0)?;
+                    if let Ok(arr) = <[u8; 16]>::try_from(id_b.as_slice()) {
+                        script_ids.push(arr);
+                    }
+                }
+                drop(rows);
+                drop(stmt);
+                for sid in &script_ids {
+                    crate::sync_bridge::schema_v4::mark_entity_purged(&tx, "script", sid, ts)?;
+                }
+            }
             tx.execute(
                 "DELETE FROM _skra_scripts WHERE table_id = ?1",
                 params![table_id.as_bytes().as_slice()],
             )?;
+            crate::schema_v5::delete_v5_rows_for_table(&tx, *table_id)?;
             tx.execute(
                 "DELETE FROM _skra_relations WHERE source_table_id = ?1 OR target_table_id = ?1",
                 params![table_id.as_bytes().as_slice()],

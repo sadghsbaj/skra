@@ -9,14 +9,18 @@ repository.workspace = true
 
 [dependencies]
 blake3.workspace = true
+calamine.workspace = true
+csv.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
+rust_xlsxwriter.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 skra-model.workspace = true
 skra-script.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

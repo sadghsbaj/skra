@@ -7,6 +7,7 @@ members = [
     "crates/skra-query",
     "crates/skra-script",
     "crates/skra-sync",
+    "crates/skra-render",
     "crates/skra-ffi",
     "crates/skra-cli",
     "xtask",
@@ -17,6 +18,7 @@ default-members = [
     "crates/skra-query",
     "crates/skra-script",
     "crates/skra-sync",
+    "crates/skra-render",
     "crates/skra-ffi",
     "crates/skra-cli",
 ]
@@ -34,25 +36,31 @@ skra-storage = { path = "crates/skra-storage" }
 skra-query = { path = "crates/skra-query" }
 skra-script = { path = "crates/skra-script" }
 skra-sync = { path = "crates/skra-sync" }
-argon2 = "0.5"
+skra-render = { path = "crates/skra-render" }
+argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
-blake3 = "1"
+blake3 = { version = "1", features = ["zeroize"] }
+calamine = "0.34"
 chacha20poly1305 = "0.10"
 criterion = "0.5"
+csv = "1"
 fips203 = "0.4"
 proptest = "1"
 rand_core = { version = "0.6", features = ["getrandom"] }
 regex = "1"
 rquickjs = { version = "0.15", features = ["classes", "properties"] }
 rusqlite = { version = "0.44", features = ["bundled", "backup", "blob", "limits", "hooks", "functions", "collation"] }
+rust_xlsxwriter = "0.94"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
+uniffi = "0.29"
 uuid = { version = "1", features = ["v7", "serde"] }
 x25519-dalek = "2"
 zeroize = { version = "1", features = ["derive"] }
+zip = { version = "7", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

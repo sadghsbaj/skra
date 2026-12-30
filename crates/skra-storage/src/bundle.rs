@@ -20,7 +20,7 @@ use crate::fts;
 pub const SKRA_APPLICATION_ID: i32 = 0x534B_5241;
 
 /// Current on-disk Skra catalog / engine format version stored in `PRAGMA user_version`.
-pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(4);
+pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(5);
 
 /// Safety-first SQLite runtime policy for opening a Skra database bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,56 +314,66 @@ pub fn read_manifest(bundle_dir: &Path) -> Result<BundleManifest, StorageError> 
     Ok(serde_json::from_slice(&raw)?)
 }
 
-/// Resolves symlinks on the deepest existing ancestor and collapses lexical `.`/`..` segments.
-fn resolve_normalized_path(path: &Path) -> PathBuf {
+/// Resolves `path` to an absolute canonical path by incrementally resolving symlinks on every
+/// existing prefix component BEFORE applying `..` segments, failing closed on non-`NotFound` errors.
+pub(crate) fn resolve_canonical_path_checked(path: &Path) -> Result<PathBuf, StorageError> {
+    if path.as_os_str().is_empty() {
+        return Err(StorageError::InvalidState { code: "empty_path" });
+    }
     let abs = if path.is_absolute() {
         path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
     } else {
-        path.to_path_buf()
+        std::env::current_dir()
+            .map_err(|e| StorageError::io(path, e))?
+            .join(path)
     };
 
-    if let Ok(canon) = fs::canonicalize(&abs) {
-        return canon;
-    }
-
-    // Collapse lexical `.` / `..` first, then canonicalize the deepest existing ancestor.
-    let mut normalized = PathBuf::new();
+    let mut resolved = PathBuf::new();
+    let mut diverged = false;
     for comp in abs.components() {
         match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if !diverged {
+                    match fs::canonicalize(&resolved) {
+                        Ok(canon) => resolved = canon,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            diverged = true;
+                        }
+                        Err(e) => return Err(StorageError::io(path, e)),
+                    }
+                }
             }
-            other => normalized.push(other.as_os_str()),
+            Component::ParentDir => {
+                if diverged {
+                    resolved.pop();
+                    match fs::canonicalize(&resolved) {
+                        Ok(canon) => {
+                            resolved = canon;
+                            diverged = false;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(StorageError::io(path, e)),
+                    }
+                } else {
+                    resolved.push("..");
+                    resolved =
+                        fs::canonicalize(&resolved).map_err(|e| StorageError::io(path, e))?;
+                }
+            }
         }
     }
-
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = normalized.as_path();
-    while !cursor.exists() {
-        if let Some(name) = cursor.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        match cursor.parent() {
-            Some(p) if p != cursor => cursor = p,
-            _ => return normalized,
-        }
-    }
-
-    let mut base = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
-    for part in suffix.into_iter().rev() {
-        base.push(part);
-    }
-    base
+    Ok(resolved)
 }
 
 /// Heuristic detector warning when a live Skra bundle is placed inside a third-party
 /// file-sync folder (Syncthing, Dropbox, iCloud, OneDrive, Google Drive, Nextcloud).
 #[must_use]
 pub fn detect_cloud_sync_folder(path: &Path) -> Option<String> {
-    let resolved = resolve_normalized_path(path);
+    let resolved = resolve_canonical_path_checked(path).unwrap_or_else(|_| path.to_path_buf());
 
     // Check ancestor directories for marker files like Syncthing's `.stfolder`.
     for ancestor in resolved.ancestors() {
@@ -543,42 +553,65 @@ pub(crate) fn run_integrity_check(conn: &Connection, full: bool) -> Result<(), S
     })
 }
 
+fn verify_backup_target_safe(
+    live_sqlite_path: &Path,
+    dest_clean: &Path,
+) -> Result<(PathBuf, PathBuf), StorageError> {
+    let resolved_live = resolve_canonical_path_checked(live_sqlite_path)?;
+    let resolved_dest = resolve_canonical_path_checked(dest_clean)?;
+    if let Some(live_root) = resolved_live.parent() {
+        if resolved_dest == live_root {
+            return Err(StorageError::InvalidState {
+                code: "backup_target_is_live_database",
+            });
+        }
+        if let Ok(rel) = resolved_dest.strip_prefix(live_root) {
+            let mut comps = rel.components();
+            if let Some(Component::Normal(first)) = comps.next() {
+                let lower = first.to_string_lossy().to_ascii_lowercase();
+                let is_leaf = comps.next().is_none();
+                if lower == "blobs"
+                    || (is_leaf
+                        && matches!(
+                            lower.as_str(),
+                            "data.sqlite"
+                                | "data.sqlite-wal"
+                                | "data.sqlite-shm"
+                                | "data.sqlite-journal"
+                                | "manifest.json"
+                        ))
+                {
+                    return Err(StorageError::InvalidState {
+                        code: "backup_target_is_live_database",
+                    });
+                }
+            }
+        }
+    }
+
+    let parent_dir = dest_clean
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let collapsed_parent = crate::exchange::ensure_no_symlink_ancestors_collapsed(parent_dir)?;
+    let collapsed_dest =
+        crate::exchange::ensure_dest_not_symlink_or_non_file(dest_clean, &collapsed_parent)?;
+    Ok((collapsed_parent, collapsed_dest))
+}
+
 /// Creates a consistent, crash-safe point-in-time backup using the SQLite Online Backup API.
 ///
 /// Stages the backup inside `dest_path`'s own parent directory (preventing cross-filesystem
-/// `EXDEV` rename errors), guards against overwriting the live `data.sqlite`, flushes via
-/// `sync_all`, and atomically renames into place.
+/// `EXDEV` rename errors), guards against overwriting any protected live bundle path, flushes via
+/// `sync_all`, re-verifies target safety right before rename, and atomically renames into place.
 pub(crate) fn create_online_backup(
     src: &Connection,
     live_sqlite_path: &Path,
     dest_path: &Path,
 ) -> Result<(), StorageError> {
-    let resolved_live = resolve_normalized_path(live_sqlite_path);
-    let mut wal_os = live_sqlite_path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let resolved_wal = resolve_normalized_path(Path::new(&wal_os));
-    let mut shm_os = live_sqlite_path.as_os_str().to_os_string();
-    shm_os.push("-shm");
-    let resolved_shm = resolve_normalized_path(Path::new(&shm_os));
-    let mut journal_os = live_sqlite_path.as_os_str().to_os_string();
-    journal_os.push("-journal");
-    let resolved_journal = resolve_normalized_path(Path::new(&journal_os));
-    let resolved_dest = resolve_normalized_path(dest_path);
-    if resolved_dest == resolved_live
-        || resolved_dest == resolved_wal
-        || resolved_dest == resolved_shm
-        || resolved_dest == resolved_journal
-    {
-        return Err(StorageError::InvalidState {
-            code: "backup_target_is_live_database",
-        });
-    }
-
-    let parent_dir = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent_dir).map_err(|e| StorageError::io(parent_dir, e))?;
+    let dest_clean = crate::exchange::strip_trailing_separators(dest_path);
+    let (parent_dir, target_dest) = verify_backup_target_safe(live_sqlite_path, &dest_clean)?;
+    fs::create_dir_all(&parent_dir).map_err(|e| StorageError::io(&parent_dir, e))?;
 
     let staged = parent_dir.join(format!(".skra-backup-{}.tmp", Uuid::now_v7()));
     let backup_res = (|| -> Result<(), StorageError> {
@@ -598,12 +631,17 @@ pub(crate) fn create_online_backup(
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&staged, dest_path) {
+    if let Err(err) = verify_backup_target_safe(live_sqlite_path, &target_dest) {
         let _ = fs::remove_file(&staged);
-        return Err(StorageError::io(dest_path, err));
+        return Err(err);
     }
 
-    sync_dir(parent_dir);
+    if let Err(err) = fs::rename(&staged, &target_dest) {
+        let _ = fs::remove_file(&staged);
+        return Err(StorageError::io(&target_dest, err));
+    }
+
+    sync_dir(&parent_dir);
     Ok(())
 }
 
@@ -644,6 +682,7 @@ pub(crate) fn bootstrap_new_database(
             fts::create_fts_v2(&tx)?;
             catalog::create_scripts_v3(&tx)?;
             crate::sync_bridge::schema_v4::create_sync_v4(&tx)?;
+            crate::schema_v5::create_v5_tables(&tx)?;
             catalog::ensure_hot_indexes(&tx)?;
             catalog::write_initial_meta(
                 &tx,
@@ -762,6 +801,7 @@ pub(crate) fn open_existing_database(
 
     catalog::ensure_hot_indexes(&conn)?;
     crate::sync_bridge::schema_v4::ensure_sync_v4_extensions(&conn)?;
+    crate::schema_v5::ensure_v5_tables(&conn)?;
 
     let authoritative_manifest = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)?;
     let disk_manifest = read_manifest(&paths.root).ok();
@@ -812,6 +852,7 @@ impl Drop for MigrationSyncGuard<'_> {
 /// Runs forward engine catalog migrations with mandatory pre-migration Online Backup,
 /// `PRAGMA synchronous = FULL` durability, idempotent `user_version` re-check inside
 /// `BEGIN IMMEDIATE`, and before/after `PRAGMA integrity_check`.
+#[allow(clippy::too_many_lines)]
 fn run_engine_migrations(
     conn: &mut Connection,
     paths: &BundlePaths,
@@ -906,6 +947,25 @@ fn run_engine_migrations(
                     mid.as_bytes().as_slice(),
                     4i64,
                     "{\"engine_migration\":\"v3_to_v4_sync_crdt\"}",
+                    "{}",
+                    backup_path.to_string_lossy().into_owned(),
+                    ts,
+                ],
+            )?;
+        }
+        if locked_ver < 5 {
+            let ts = now_ms();
+            crate::schema_v5::migrate_v4_to_v5(&tx)?;
+            tx.pragma_update(None, "user_version", 5u32)?;
+            let mid = skra_model::MigrationId::new_v7();
+            tx.execute(
+                "INSERT INTO _skra_migrations(
+                    migration_id, kind, schema_version, op_json, impact_json, backup_path, applied_at
+                 ) VALUES (?1, 'engine', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    mid.as_bytes().as_slice(),
+                    5i64,
+                    "{\"engine_migration\":\"v4_to_v5_views_dashboards_import_profiles\"}",
                     "{}",
                     backup_path.to_string_lossy().into_owned(),
                     ts,

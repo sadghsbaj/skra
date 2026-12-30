@@ -558,6 +558,32 @@ pub(crate) fn restore_record_in_tx(
     table_id: TableId,
     record_id: RecordId,
 ) -> Result<CommandOutcome, StorageError> {
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
+    let soft_warnings =
+        restore_record_actions_in_tx(tx, table_id, record_id, &mut forward, &mut inverse)?;
+    inverse.reverse();
+    let tx_id = record_undo_tx(tx, "record.restore", &forward, &inverse)?;
+    Ok(CommandOutcome {
+        tx_id: Some(tx_id),
+        table_id: Some(table_id),
+        column_id: None,
+        relation_id: None,
+        record_id: Some(record_id),
+        soft_warnings,
+        schema_impact: None,
+    })
+}
+
+/// Restores a previously soft-deleted record inside an active SQLite transaction, appending
+/// Undo actions to caller accumulators (caller reverses `inverse_out` once at commit).
+pub(crate) fn restore_record_actions_in_tx(
+    tx: &Connection,
+    table_id: TableId,
+    record_id: RecordId,
+    forward_out: &mut Vec<UndoAction>,
+    inverse_out: &mut Vec<UndoAction>,
+) -> Result<u64, StorageError> {
     let table = catalog::load_table(tx, table_id)?;
     if table.archived_at.is_some() {
         return Err(StorageError::InvalidState {
@@ -606,12 +632,12 @@ pub(crate) fn restore_record_in_tx(
         )?;
     }
 
-    let mut forward = vec![UndoAction::RestoreRecord {
+    forward_out.push(UndoAction::RestoreRecord {
         table_id,
         record_id,
-    }];
+    });
     if !saved_warnings.is_empty() {
-        forward.push(UndoAction::ReplaceCellIssues {
+        forward_out.push(UndoAction::ReplaceCellIssues {
             table_id,
             record_id,
             column_id: None,
@@ -619,36 +645,26 @@ pub(crate) fn restore_record_in_tx(
             issues: saved_warnings,
         });
     }
-    let inverse = vec![
-        UndoAction::ReplaceCellIssues {
-            table_id,
-            record_id,
-            column_id: None,
-            preserve_quarantine: true,
-            issues: Vec::new(),
-        },
-        UndoAction::SoftDeleteRaw {
-            table_id,
-            record_id,
-        },
-    ];
+    // Push in forward order; caller reverses `inverse_out` once at commit.
+    inverse_out.push(UndoAction::SoftDeleteRaw {
+        table_id,
+        record_id,
+    });
+    inverse_out.push(UndoAction::ReplaceCellIssues {
+        table_id,
+        record_id,
+        column_id: None,
+        preserve_quarantine: true,
+        issues: Vec::new(),
+    });
 
-    let tx_id = record_undo_tx(tx, "record.restore", &forward, &inverse)?;
     let (local_fw, _) =
         crate::formulas::recompute_record_formulas(tx, table_id, record_id, None, None)?;
     let cross_fw =
         crate::formulas::recompute_cross_table_formulas(tx, table_id, record_id, None, &[])?;
     crate::fts::upsert_record_fts(tx, table_id, record_id)?;
 
-    Ok(CommandOutcome {
-        tx_id: Some(tx_id),
-        table_id: Some(table_id),
-        column_id: None,
-        relation_id: None,
-        record_id: Some(record_id),
-        soft_warnings: soft_count.saturating_add(local_fw).saturating_add(cross_fw),
-        schema_impact: None,
-    })
+    Ok(soft_count.saturating_add(local_fw).saturating_add(cross_fw))
 }
 
 fn find_referencing_active_records(

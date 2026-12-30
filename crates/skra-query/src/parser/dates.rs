@@ -216,6 +216,26 @@ fn date_cmp_expr(
     }
 }
 
+/// Parses a standalone EN/DE smart-date expression or range (e.g. `"heute"`, `"diese woche"`,
+/// `"next 7 days"`, `"heute..+7d"`, `"30.12.2026"`, `"2026-12-30"`) into an inclusive
+/// `(start, end)` calendar date span.
+#[must_use]
+pub fn parse_smart_date(raw: &str, ctx: &QueryContext) -> Option<(IsoDate, IsoDate)> {
+    let trimmed = unquote(raw.trim()).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((lo_s, hi_s)) = split_date_range(trimmed) {
+        let lo = parse_single_date_expr(unquote(lo_s.trim()).trim(), ctx)?;
+        let hi = parse_single_date_expr(unquote(hi_s.trim()).trim(), ctx)?;
+        if lo.0 <= hi.1 {
+            return Some((lo.0, hi.1));
+        }
+        return None;
+    }
+    parse_single_date_expr(trimmed, ctx)
+}
+
 fn parse_single_date_expr(raw: &str, ctx: &QueryContext) -> Option<(IsoDate, IsoDate)> {
     let lower = raw.trim().to_lowercase();
     if let Some(spec) = parse_relative_date_phrase(&lower, ctx) {

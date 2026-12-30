@@ -384,6 +384,18 @@ fn record_local_watermark_from_op_assuming_v4(
                         mark_entity_purged(conn, "column", column_id.as_bytes(), ts)?;
                         purge_pending_ops_for_entity(conn, None, Some(*column_id), ts)?;
                     }
+                    SchemaOp::DeleteView { .. }
+                    | SchemaOp::DeleteDashboard { .. }
+                    | SchemaOp::DeleteImportProfile { .. } => {
+                        if let Some((ekind, eid, attr)) = super::v5_sync::v5_lww_key(&schema_op) {
+                            upsert_schema_hlc_monotonic(
+                                conn, ekind, &eid, attr, &op.hlc, op.op_id,
+                            )?;
+                            super::v5_sync::prune_superseded_pending_v5_ops(
+                                conn, ekind, &eid, &op.hlc, op.op_id, ts,
+                            )?;
+                        }
+                    }
                     _ => {
                         if let Some((ekind, eid, attr)) = schema_op_lww_key(conn, &schema_op) {
                             upsert_schema_hlc_monotonic(
@@ -418,7 +430,7 @@ pub(crate) fn upsert_schema_hlc_monotonic(
     Ok(())
 }
 
-/// Records an irreversibly purged table or column ID in `_skra_sync_purged_entities`.
+/// Records an irreversibly purged table, column, or script ID in `_skra_sync_purged_entities`.
 pub(crate) fn mark_entity_purged(
     conn: &Connection,
     entity_kind: &str,
@@ -461,6 +473,7 @@ pub(crate) fn purge_pending_ops_for_entity(
     let mut stmt = conn.prepare("SELECT op_id, op_json FROM _skra_sync_pending")?;
     let mut rows = stmt.query([])?;
     let mut to_remove = Vec::new();
+    let mut newly_purged_scripts = Vec::new();
     while let Some(r) = rows.next()? {
         let op_id_b: Vec<u8> = r.get(0)?;
         let op_json: String = r.get(1)?;
@@ -470,24 +483,80 @@ pub(crate) fn purge_pending_ops_for_entity(
         let Ok(op) = serde_json::from_str::<SyncOp>(&op_json) else {
             continue;
         };
+        let parsed_schema_op = (op.kind == SyncOpKind::SchemaOp)
+            .then(|| serde_json::from_str::<SchemaOp>(&op.payload_json).ok())
+            .flatten();
         let matches = purged_table.is_some_and(|tid| op.target_table == Some(tid))
             || purged_column.is_some_and(|cid| op.target_column == Some(cid))
-            || (op.kind == SyncOpKind::SchemaOp
-                && serde_json::from_str::<SchemaOp>(&op.payload_json)
-                    .is_ok_and(|sop| schema_op_matches_entity(&sop, purged_table, purged_column)));
+            || parsed_schema_op
+                .as_ref()
+                .is_some_and(|sop| schema_op_matches_entity(sop, purged_table, purged_column));
         if matches {
+            if let Some(SchemaOp::CreateScript {
+                script_id: Some(sid),
+                table_id: Some(_),
+                ..
+            }) = parsed_schema_op
+            {
+                newly_purged_scripts.push(sid);
+            }
             to_remove.push(op_id);
         }
     }
     drop(rows);
     drop(stmt);
 
+    for sid in &newly_purged_scripts {
+        mark_entity_purged(conn, "script", sid.as_bytes(), ts)?;
+    }
     for op_id in to_remove {
         conn.execute(
             "DELETE FROM _skra_sync_pending WHERE op_id = ?1",
             params![op_id.as_bytes().as_slice()],
         )?;
         mark_op_applied(conn, op_id, ts)?;
+    }
+
+    // Also drop any pending script-level ops (`UpdateScript`/`SetScriptTrust`/`ArchiveScript`)
+    // that targeted one of the newly purged table-scoped scripts.
+    if !newly_purged_scripts.is_empty() {
+        let mut stmt2 = conn.prepare("SELECT op_id, op_json FROM _skra_sync_pending")?;
+        let mut rows2 = stmt2.query([])?;
+        let mut script_ops_to_remove = Vec::new();
+        while let Some(r) = rows2.next()? {
+            let op_id_b: Vec<u8> = r.get(0)?;
+            let op_json: String = r.get(1)?;
+            let Ok(op_id) = OpId::from_slice(&op_id_b) else {
+                continue;
+            };
+            let Ok(op) = serde_json::from_str::<SyncOp>(&op_json) else {
+                continue;
+            };
+            if op.kind == SyncOpKind::SchemaOp
+                && let Ok(sop) = serde_json::from_str::<SchemaOp>(&op.payload_json)
+            {
+                let targets_purged_script = match sop {
+                    SchemaOp::UpdateScript { script_id, .. }
+                    | SchemaOp::SetScriptTrust { script_id, .. }
+                    | SchemaOp::ArchiveScript { script_id, .. } => {
+                        newly_purged_scripts.contains(&script_id)
+                    }
+                    _ => false,
+                };
+                if targets_purged_script {
+                    script_ops_to_remove.push(op_id);
+                }
+            }
+        }
+        drop(rows2);
+        drop(stmt2);
+        for op_id in script_ops_to_remove {
+            conn.execute(
+                "DELETE FROM _skra_sync_pending WHERE op_id = ?1",
+                params![op_id.as_bytes().as_slice()],
+            )?;
+            mark_op_applied(conn, op_id, ts)?;
+        }
     }
     Ok(())
 }
@@ -566,21 +635,43 @@ pub(crate) fn schema_op_matches_entity(
         | SchemaOp::UpdateScript { .. }
         | SchemaOp::SetScriptTrust { .. }
         | SchemaOp::ArchiveScript { .. } => false,
+        SchemaOp::UpsertView { .. }
+        | SchemaOp::DeleteView { .. }
+        | SchemaOp::UpsertDashboard { .. }
+        | SchemaOp::DeleteDashboard { .. }
+        | SchemaOp::UpsertImportProfile { .. }
+        | SchemaOp::DeleteImportProfile { .. } => {
+            super::v5_sync::v5_op_matches_entity(schema_op, purged_table, purged_column)
+        }
     }
 }
 
-/// Returns `true` if any table or column directly referenced by `schema_op` is recorded in
-/// `_skra_sync_purged_entities`.
+/// Returns `true` if any table, column, or script directly referenced by `schema_op` is recorded
+/// in `_skra_sync_purged_entities`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn schema_op_targets_purged_entity(
     conn: &Connection,
     schema_op: &SchemaOp,
 ) -> Result<bool, StorageError> {
     match schema_op {
-        SchemaOp::CreateTable { table_id, .. } | SchemaOp::CreateScript { table_id, .. } => {
-            match table_id {
-                Some(tid) => is_entity_purged(conn, "table", tid.as_bytes()),
-                None => Ok(false),
+        SchemaOp::CreateTable { table_id, .. } => match table_id {
+            Some(tid) => is_entity_purged(conn, "table", tid.as_bytes()),
+            None => Ok(false),
+        },
+        SchemaOp::CreateScript {
+            script_id,
+            table_id,
+            ..
+        } => {
+            if let Some(tid) = table_id
+                && is_entity_purged(conn, "table", tid.as_bytes())?
+            {
+                return Ok(true);
             }
+            if let Some(sid) = script_id {
+                return is_entity_purged(conn, "script", sid.as_bytes());
+            }
+            Ok(false)
         }
         SchemaOp::RenameTableDisplay { table_id, .. }
         | SchemaOp::RenameTableApi { table_id, .. }
@@ -654,11 +745,20 @@ pub(crate) fn schema_op_targets_purged_entity(
             }
             Ok(false)
         }
-        SchemaOp::UpdateRelationOnDelete { .. }
-        | SchemaOp::ArchiveRelation { .. }
-        | SchemaOp::UpdateScript { .. }
-        | SchemaOp::SetScriptTrust { .. }
-        | SchemaOp::ArchiveScript { .. } => Ok(false),
+        SchemaOp::UpdateScript { script_id, .. }
+        | SchemaOp::SetScriptTrust { script_id, .. }
+        | SchemaOp::ArchiveScript { script_id } => {
+            is_entity_purged(conn, "script", script_id.as_bytes())
+        }
+        SchemaOp::UpdateRelationOnDelete { .. } | SchemaOp::ArchiveRelation { .. } => Ok(false),
+        SchemaOp::UpsertView { .. }
+        | SchemaOp::DeleteView { .. }
+        | SchemaOp::UpsertDashboard { .. }
+        | SchemaOp::DeleteDashboard { .. }
+        | SchemaOp::UpsertImportProfile { .. }
+        | SchemaOp::DeleteImportProfile { .. } => {
+            super::v5_sync::v5_op_targets_purged_entity(conn, schema_op)
+        }
     }
 }
 
@@ -722,6 +822,12 @@ pub(crate) fn schema_op_lww_key(
         | SchemaOp::PurgeColumn { .. }
         | SchemaOp::CreateRelation { .. }
         | SchemaOp::CreateScript { .. } => None,
+        SchemaOp::UpsertView { .. }
+        | SchemaOp::DeleteView { .. }
+        | SchemaOp::UpsertDashboard { .. }
+        | SchemaOp::DeleteDashboard { .. }
+        | SchemaOp::UpsertImportProfile { .. }
+        | SchemaOp::DeleteImportProfile { .. } => super::v5_sync::v5_lww_key(op),
     }
 }
 

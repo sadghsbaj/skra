@@ -7,10 +7,12 @@ mod catalog;
 mod convert;
 mod ddl;
 pub mod error;
+pub mod exchange;
 pub mod formulas;
 pub mod fts;
 pub mod records;
 mod schema_ops;
+mod schema_v5;
 mod script_host;
 pub mod sync_bridge;
 mod undo;
@@ -73,12 +75,13 @@ pub mod codec {
 }
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::Connection;
 use skra_model::{
-    BlobHash, CatalogSnapshot, CellIssue, Command, CommandOutcome, RecordId, RelationId,
-    SchemaImpactReport, SchemaOp, TableId,
+    BlobHash, CatalogSnapshot, CellIssue, Command, CommandOutcome, CsvExportOptions, ImportFormat,
+    ImportPreview, ImportProfileConfig, ImportReport, RecordId, RelationId, SchemaDump,
+    SchemaImpactReport, SchemaOp, TableId, TabularExportOptions,
 };
 
 pub use blobs::{BlobMeta, BlobTier, GcReport, INLINE_BLOB_THRESHOLD_BYTES};
@@ -87,6 +90,7 @@ pub use bundle::{
     StoragePolicy, detect_cloud_sync_folder, read_manifest,
 };
 pub use error::StorageError;
+pub use exchange::{ArchiveExportSummary, DetectedTabularData};
 pub use skra_model::Record;
 pub use sync_bridge::{
     CellIssueEntry, CheckpointRebootstrapInput, ConflictResolution, PurgedEntityEntry,
@@ -257,6 +261,35 @@ impl Database {
         }
     }
 
+    /// Executes a sequence of composable record/link [`Command`]s atomically inside a single
+    /// `BEGIN IMMEDIATE` SQLite transaction with one unified `_skra_undo_log` entry.
+    ///
+    /// If `commands.len() == 1`, delegates directly to [`Database::execute`]. Multi-command
+    /// batches containing non-composable commands (`Schema`, `Undo`, `Redo`) are rejected up front
+    /// with `command_not_batchable`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if any command is non-batchable or fails validation/execution
+    /// (rolling back the entire transaction cleanly).
+    pub fn execute_batch(&self, commands: &[Command]) -> Result<Vec<CommandOutcome>, StorageError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        if commands.len() == 1 {
+            return self.execute(commands[0].clone()).map(|out| vec![out]);
+        }
+        if commands
+            .iter()
+            .any(|c| matches!(c, Command::Schema(_) | Command::Undo | Command::Redo))
+        {
+            return Err(StorageError::InvalidState {
+                code: "command_not_batchable",
+            });
+        }
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        records::execute_record_batch(&mut conn, commands)
+    }
+
     /// Executes a persisted trusted Stage-2 action script inside a single atomic SQLite
     /// transaction with unified Undo and automatic rollback on any error or limit violation.
     ///
@@ -326,6 +359,42 @@ impl Database {
         self.with_reader(|reader| catalog::list_cell_issues(reader, table_id))
     }
 
+    /// Lists persisted table views (optionally scoped to a single `table_id`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite or decoding failure.
+    pub fn list_views(
+        &self,
+        table_id: Option<TableId>,
+    ) -> Result<Vec<skra_model::ViewDef>, StorageError> {
+        self.with_reader(|reader| match table_id {
+            Some(tid) => schema_v5::load_views_for_table(reader, tid),
+            None => schema_v5::load_all_views(reader),
+        })
+    }
+
+    /// Lists all persisted dashboards ordered by `(sort_order, created_at)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite or decoding failure.
+    pub fn list_dashboards(&self) -> Result<Vec<skra_model::DashboardDef>, StorageError> {
+        self.with_reader(schema_v5::load_all_dashboards)
+    }
+
+    /// Lists persisted import profiles (optionally scoped to a single `table_id`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite or decoding failure.
+    pub fn list_import_profiles(
+        &self,
+        table_id: Option<TableId>,
+    ) -> Result<Vec<skra_model::ImportProfileDef>, StorageError> {
+        self.with_reader(|reader| match table_id {
+            Some(tid) => schema_v5::load_import_profiles_for_table(reader, tid),
+            None => schema_v5::load_all_import_profiles(reader),
+        })
+    }
+
     /// Stores a content-addressed blob (`< 64 KiB` inline, `>= 64 KiB` crash-safe external).
     ///
     /// # Errors
@@ -349,6 +418,37 @@ impl Database {
             data,
             thumbnail,
         )
+    }
+
+    /// Stores a content-addressed blob by streaming from `path` in 64 KiB chunks with
+    /// incremental BLAKE3 hashing (rejects symlinks and FIFOs; never buffers large files in RAM).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on path guard, I/O, or SQLite failure.
+    pub fn put_blob_from_file(
+        &self,
+        path: impl AsRef<Path>,
+        mime_type: &str,
+        original_name: Option<&str>,
+    ) -> Result<BlobMeta, StorageError> {
+        let staged = blobs::stage_blob_from_file(&self.paths, path.as_ref())?;
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        blobs::commit_staged_file_blob(&mut conn, &self.paths, &staged, mime_type, original_name)
+    }
+
+    /// Exports a blob by BLAKE3 hash directly to `dest_path` in 64 KiB chunks while verifying
+    /// exact size and checksum before atomic rename (rejects symlinks and live bundle targets).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::BlobNotFound`], [`StorageError::BlobCorrupted`], or I/O/path errors.
+    pub fn export_blob_to_file(
+        &self,
+        hash: BlobHash,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<BlobMeta, StorageError> {
+        self.with_reader(|reader| {
+            blobs::export_blob_to_file(reader, &self.paths, hash, dest_path.as_ref())
+        })
     }
 
     /// Reads a blob by BLAKE3 hash and verifies its integrity checksum.
@@ -448,6 +548,149 @@ impl Database {
     pub fn stats(&self) -> Result<DatabaseStats, StorageError> {
         self.with_reader(verify::collect_stats)
     }
+
+    pub(crate) const fn bundle_paths(&self) -> &BundlePaths {
+        &self.paths
+    }
+
+    pub(crate) fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.writer.lock().map_err(|_| StorageError::LockPoisoned)
+    }
+
+    /// Exports a portable `.skra` ZIP archive containing `manifest.json`, standalone
+    /// `data.sqlite`, and all BLAKE3-verified external blobs.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `dest_zip` is unsafe or archive creation fails.
+    pub fn export_skra_archive(
+        &self,
+        dest_zip: impl AsRef<Path>,
+    ) -> Result<ArchiveExportSummary, StorageError> {
+        exchange::export_skra_archive(self, dest_zip.as_ref())
+    }
+
+    /// Imports and verifies a portable `.skra` ZIP archive into a fresh/empty `dest_dir`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on security guard failure, corruption, or non-empty destination.
+    pub fn import_skra_archive(
+        archive_path: impl AsRef<Path>,
+        dest_dir: impl AsRef<Path>,
+    ) -> Result<Self, StorageError> {
+        exchange::import_skra_archive(archive_path.as_ref(), dest_dir.as_ref())
+    }
+
+    /// Exports a self-contained flat `.sqlite` snapshot (`journal_mode = DELETE`, zero sidecars).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `dest_sqlite` is unsafe or backup/checkpoint fails.
+    pub fn export_flat_sqlite(&self, dest_sqlite: impl AsRef<Path>) -> Result<(), StorageError> {
+        exchange::export_flat_sqlite(self, dest_sqlite.as_ref())
+    }
+
+    /// Exports a table to RFC 4180 CSV with optional BOM and formula-injection protection.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `table_id` is missing, `dest_path` is unsafe, or I/O fails.
+    pub fn export_table_csv(
+        &self,
+        table_id: TableId,
+        dest_path: impl AsRef<Path>,
+        opts: &CsvExportOptions,
+    ) -> Result<u64, StorageError> {
+        exchange::export_table_csv(self, table_id, dest_path.as_ref(), opts)
+    }
+
+    /// Exports a table to a typed Excel `.xlsx` workbook with frozen header row.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `table_id` is missing, `dest_path` is unsafe, or writing fails.
+    pub fn export_table_xlsx(
+        &self,
+        table_id: TableId,
+        dest_path: impl AsRef<Path>,
+        opts: &TabularExportOptions,
+    ) -> Result<u64, StorageError> {
+        exchange::export_table_xlsx(self, table_id, dest_path.as_ref(), opts)
+    }
+
+    /// Exports a table to a JSON array (`ndjson = false`) or NDJSON (`ndjson = true`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if `table_id` is missing, `dest_path` is unsafe, or I/O fails.
+    pub fn export_table_json(
+        &self,
+        table_id: TableId,
+        dest_path: impl AsRef<Path>,
+        ndjson: bool,
+    ) -> Result<u64, StorageError> {
+        exchange::export_table_json(self, table_id, dest_path.as_ref(), ndjson)
+    }
+
+    /// Produces a strictly deterministic, timestamp-free [`SchemaDump`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if catalog loading fails.
+    pub fn export_schema_dump(&self) -> Result<SchemaDump, StorageError> {
+        exchange::export_schema_dump(self)
+    }
+
+    /// Produces a strictly deterministic [`SchemaDump`] read-only without mutating `bundle_dir`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the bundle is invalid or catalog loading fails.
+    pub fn export_schema_dump_readonly(
+        bundle_dir: impl AsRef<Path>,
+    ) -> Result<SchemaDump, StorageError> {
+        exchange::export_schema_dump_readonly(bundle_dir.as_ref())
+    }
+
+    /// Writes a strictly deterministic canonical JSON schema dump to `dest_path` and returns it.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if catalog loading or atomic file writing fails.
+    pub fn export_schema_dump_json(
+        &self,
+        dest_path: impl AsRef<Path>,
+    ) -> Result<String, StorageError> {
+        exchange::export_schema_dump_json(self, dest_path.as_ref())
+    }
+
+    /// Runs a read-only dry-run preview of a CSV, XLSX, JSON, or NDJSON import file.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the file is unreadable, exceeds limits, or fails parsing.
+    pub fn preview_tabular_import(
+        path: impl AsRef<Path>,
+        format: ImportFormat,
+        delimiter_hint: Option<char>,
+        sheet_name: Option<&str>,
+        has_header: bool,
+        max_sample_rows: usize,
+    ) -> Result<ImportPreview, StorageError> {
+        exchange::preview_tabular_import(
+            path.as_ref(),
+            format,
+            delimiter_hint,
+            sheet_name,
+            has_header,
+            max_sample_rows,
+        )
+    }
+
+    /// Executes a transactional tabular import using `profile` (Upsert, FK lookup, quarantine,
+    /// OpLog/HLC, formulas, FTS5, and unified Undo).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on invalid file/profile or `AbortOnError` validation failure.
+    pub fn run_tabular_import(
+        &self,
+        table_id: TableId,
+        path: impl AsRef<Path>,
+        profile: &ImportProfileConfig,
+    ) -> Result<ImportReport, StorageError> {
+        exchange::run_tabular_import(self, table_id, path.as_ref(), profile)
+    }
 }
 
 #[cfg(test)]
@@ -460,6 +703,6 @@ mod tests {
         assert!(policy.wal_mode);
         assert!(policy.enforce_foreign_keys);
         assert!(policy.verify_on_open);
-        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(4));
+        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(5));
     }
 }

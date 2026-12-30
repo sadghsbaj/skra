@@ -1,6 +1,6 @@
 # Skra Roadmap
 
-- **Stand:** 2026-12-29
+- **Stand:** 2026-12-30
 - **Basis:** [ADR-0001](../adrs/0001-stack-monorepo-and-rendering.md) bis [ADR-0005](../adrs/0005-views-reports-i18n-and-parsing.md) & [Marktstudie](../research/00-synthesis.md)
 
 Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufbauende Milestones. Jeder Milestone schließt mit grünen Quality-Gates (`cargo tier2`, ab M1 zusätzlich Benchmarks/Property-Tests und schrittweise `cargo-mutants`/`cargo-fuzz`) ab.
@@ -14,7 +14,7 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M1 — Storage-Kern, Datenmodell & Atomare Migrationen
+## M1 — Storage-Kern, Datenmodell & Atomare Migrationen *(Abgeschlossen)*
 **Crates:** `skra-model`, `skra-storage`, `skra-cli`
 - Ordner-Bundle-Verwaltung (`manifest.json`, `data.sqlite`, `blobs/<2-char>/<blake3>` inkl. Crash-sicherem Temp+Rename & Inline-Tier `< 64 KB`).
 - `rusqlite` (`bundled`) mit verpflichtenden PRAGMAs (`application_id`, `user_version`, WAL, `foreign_keys = ON`, `quick_check`/`integrity_check`).
@@ -27,17 +27,17 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M2 — Query-Engine, Relationen, Suche & Import/Export
+## M2 — Query-Engine, Relationen, Suche & Import/Export *(Abgeschlossen)*
 **Crates:** `skra-query`, `skra-storage`, `skra-cli`
 - Keyset-paginierte Viewport-Queries (O(log N) bei 100k+ Zeilen) + `sqlite3_progress_handler`-Cancellation.
 - Filter-Builder (verschachtelte `AND`/`OR`-Gruppen, Relation-Filter, relative Daten), Mehrfach-Sortierung, Gruppierung & Summary-Views (`GROUP BY`).
 - 1:N-, N:M- und Kompositions-Relationen, Lookups, Rollups (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), dynamisch gefilterte Auswahlfelder.
 - Globale FTS5-Volltextsuche (< 50 ms), „Query by Form“-Suchmodell sowie deterministischer **Smart-Date- & Quick-Filter-Parser** (`de` / `en`).
-- Erstklassiger Import/Export: CSV/Excel/JSON/SQLite-Import mit Encoding-/Delimiter-Erkennung, Null-Führende-Ziffern-Schutz, gespeicherten **Import-Profilen mit Upsert** & FK-Auflösung; Export als `.skra`-ZIP-Archiv, flache `.sqlite`, CSV (inkl. Formula-Injection-Schutz), `.xlsx` und Git-fähiger Schema-/App-Text-Dump.
+- Erstklassiger Import/Export: CSV/Excel/JSON-Import mit Encoding-/Delimiter-Erkennung, Null-Führende-Ziffern-Schutz, gespeicherten **Import-Profilen mit Upsert** & FK-Auflösung; Export als `.skra`-ZIP-Archiv, flache `.sqlite`, CSV (inkl. Formula-Injection-Schutz), `.xlsx` und Git-fähiger Schema-/App-Text-Dump.
 
 ---
 
-## M3 — Sandboxed JavaScript, Formel-DAG & `.d.ts`-Codegen
+## M3 — Sandboxed JavaScript, Formel-DAG, `.d.ts`-Codegen & Sync-Kern *(Abgeschlossen)*
 **Crates:** `skra-script`, `skra-query`, `skra-cli`
 - Einbindung von **QuickJS-ng (`rquickjs`)** hinter `ScriptRuntime`-Trait inkl. Bytecode-Precompilation, Context-Pool und harten Memory-/Stack-/Timeout-Limits (Default-Deny-Sandbox).
 - Inkrementeller **Formel-DAG** mit Zyklenerkennung beim Speichern, materialisierten Cache-Spalten (null JS beim Scrollen), Markierung volatiler Formeln (`now()`, `today()`) und **Trigger-Formeln** (schreibend in editierbare Zellen).
@@ -47,12 +47,12 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M4 — Shared Contracts, Render-IR, Vektor-Charts & UniFFI-Grenze
-**Crates & Verträge:** `schemas/`, `skra-model`, `skra-query`, `skra-ffi`, `xtask/`
+## M4 — Shared Contracts, Render-IR, Vektor-Charts & UniFFI-Grenze *(Abgeschlossen)*
+**Crates & Verträge:** `schemas/`, `skra-model`, `skra-query`, `skra-render`, `skra-ffi`, `xtask/`
 - Gemeinsame `schemas/tokens/` (M3-Expressive Farbrollen, Spacing, Radii, Typografie, Spatial-/Effects-Motion-Springs) + Codegen-Tasks in `xtask/` (für Kotlin & CSS Custom Properties).
 - Deklarative JSON-Schemas (`schemas/views/`) für Liste, Tabelle, Custom-Formular (inkl. Untertabellen & Buttons), Kanban, Kalender, Galerie, Dashboards & **Widget-Linking („Select By“)**.
 - Rust **Render-IR** inkl. locale-bewusster Formatierung (`en` / `de`), 12-Spalten-Grid-Reflow- & Kollisions-Mathematik sowie **Vektor-Szene für Charts** (Bar, Line/Area, Donut/Pie, Scatter, Sparkline).
-- Grobgranulare **UniFFI-Fassade** (`skra-ffi`, nativer JNI-Backend-Pfad, Async → Kotlin Coroutines) inkl. typisierter i18n-Error-Codes.
+- Grobgranulare **UniFFI-Fassade** (`skra-ffi`, nativer JNI-Backend-Pfad, synchrone UniFFI-Aufrufe auf Android via `Dispatchers.IO` ausgeführt + kooperatives `FfiCancelToken`) inkl. typisierter i18n-Error-Codes.
 
 ---
 
@@ -77,7 +77,7 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M7 — Multi-Device-Sync & Post-Quantum-E2EE
+## M7 — Multi-Device-Sync & Post-Quantum-E2EE *(Core in M3 vorgezogen; Cloud-Adapter & Client-UI in M7)*
 **Crates:** `skra-sync`, `skra-storage`, Android (`WorkManager`), Desktop
 - Zellenbasiertes HLC-OpLog (`_skra_oplog`) + Konflikt-Historie (`_skra_conflicts`) + Konflikt-Center-UI (1-Klick-Wiederherstellung, Update-vs.-Delete-Markierung).
 - Versionierter E2EE-Envelope (`XChaCha20-Poly1305`, `BLAKE3`, `Argon2id`-Recovery-Key), QR-Code-/Copy-Code-Pairing und alle **4 Sync-Schutzschilde** (unabhängige Auto-Snapshots, Massenlöschungs-Fail-Safe, defensive Delta-Validierung + Start-Fresh-Schutz, aktive Cloud-Ordner-Warnung).

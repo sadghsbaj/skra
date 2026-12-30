@@ -52,7 +52,7 @@ use carryover::{
 /// `PurgeTable` / `PurgeColumn` tombstones survive compaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgedEntityEntry {
-    /// `"table"` or `"column"`.
+    /// `"table"`, `"column"`, or `"script"`.
     pub entity_kind: String,
     /// 16-byte entity UUID.
     pub entity_id: [u8; 16],
@@ -120,7 +120,7 @@ pub(super) fn restore_purged_entities_on_conn(
     }
     ensure_sync_v4_extensions(conn)?;
     for e in entries {
-        if !matches!(e.entity_kind.as_str(), "table" | "column") {
+        if !matches!(e.entity_kind.as_str(), "table" | "column" | "script") {
             continue;
         }
         conn.execute(

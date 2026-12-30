@@ -19,7 +19,7 @@ env:
 jobs:
   rust-core:
     name: Rust Core (Tier 1 & Tier 2)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -34,7 +34,87 @@ jobs:
           cargo clippy --version
 
       - name: Install supply-chain verification tools (cargo-deny, cargo-audit)
-        run: cargo install --locked cargo-deny cargo-audit
+        env:
+          RUSTFLAGS: ""
+        run: |
+          cargo install --locked cargo-deny --version 0.22.3
+          cargo install --locked cargo-audit --version 0.23.0
 
       - name: Run Tier 1 & Tier 2 checks via xtask
         run: cargo run --locked --package xtask -- tier2
+
+  android-ndk:
+    name: Android NDK Cross-Compile & Kotlin Bindings (API 28)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install libclang for rquickjs-sys Android bindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+
+      - name: Install Android Rust targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Configure Android NDK toolchain (API 28)
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-}"
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+            NDK_HOME="$(ls -d "${SDK_ROOT}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            echo "Android NDK not found on runner" >&2
+            exit 1
+          fi
+          TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SYSROOT="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          for bin in \
+            "$TOOLCHAIN/aarch64-linux-android28-clang" \
+            "$TOOLCHAIN/aarch64-linux-android28-clang++" \
+            "$TOOLCHAIN/x86_64-linux-android28-clang" \
+            "$TOOLCHAIN/x86_64-linux-android28-clang++" \
+            "$TOOLCHAIN/llvm-ar"; do
+            test -x "$bin" || { echo "Missing NDK tool: $bin" >&2; exit 1; }
+          done
+          test -d "$SYSROOT" || { echo "Missing NDK sysroot: $SYSROOT" >&2; exit 1; }
+          echo "Using Android NDK at $NDK_HOME"
+          {
+            echo "CC_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android28-clang"
+            echo "CXX_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android28-clang++"
+            echo "AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android28-clang"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android=--sysroot=$SYSROOT --target=aarch64-linux-android28"
+            echo "CC_x86_64_linux_android=$TOOLCHAIN/x86_64-linux-android28-clang"
+            echo "CXX_x86_64_linux_android=$TOOLCHAIN/x86_64-linux-android28-clang++"
+            echo "AR_x86_64_linux_android=$TOOLCHAIN/llvm-ar"
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$TOOLCHAIN/x86_64-linux-android28-clang"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android=--sysroot=$SYSROOT --target=x86_64-linux-android28"
+          } >> "$GITHUB_ENV"
+
+      - name: Cross-compile skra-ffi for aarch64-linux-android
+        run: cargo build --locked -p skra-ffi --lib --target aarch64-linux-android
+
+      - name: Cross-compile skra-ffi for x86_64-linux-android
+        run: cargo build --locked -p skra-ffi --lib --target x86_64-linux-android
+
+      - name: Generate and verify Kotlin UniFFI bindings from Android .so
+        run: |
+          set -euo pipefail
+          cargo run --locked -p skra-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
+            --no-format \
+            --library target/aarch64-linux-android/debug/libskra_ffi.so \
+            --language kotlin \
+            --out-dir target/kotlin-bindings
+          KT="target/kotlin-bindings/uniffi/skra_ffi/skra_ffi.kt"
+          test -s "$KT"
+          grep -q "package uniffi.skra_ffi" "$KT"
+          grep -q "class SkraSession" "$KT"
+          grep -q "class FfiCancelToken" "$KT"
+          grep -q "enum class FfiErrorCode" "$KT"

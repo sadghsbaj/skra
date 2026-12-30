@@ -82,6 +82,9 @@ fn redteam_blocks_wrapper_injection_in_validate_analyze_and_eval()
         )?],
         relations: vec![],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
 
     // Formula wrapper breakouts must fail immediately without executing `while(true){}`!
@@ -199,6 +202,9 @@ fn redteam_blocks_analyzer_soundness_and_volatility_bypasses()
         )?],
         relations: vec![],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
 
     // Dynamic / soundness bypasses that MUST be rejected!
@@ -550,6 +556,9 @@ fn redteam_dag_cross_table_self_relation_volatile_shadowing_and_codegen()
             },
         ],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
 
     // 7d: Self-referencing table `rel.children.length` must NOT falsely report `CycleDetected`!
@@ -811,6 +820,9 @@ fn redteam_blocks_regex_desync_breakout_and_default_param_bypasses()
         )?],
         relations: vec![],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
 
     // F-011: `if (1) /"/` parses as regex without quote desync; breakouts fail with zero exec!
@@ -888,6 +900,9 @@ fn redteam_round2_asi_regex_class_lookback_and_numeric_destructuring()
         )?],
         relations: vec![],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
 
     // F-011: ASI keywords (`debugger`, `break`, `continue`) and newline-separated function
@@ -1088,6 +1103,9 @@ fn redteam_self_ref_table_multiple_rel_formulas_no_false_cycle()
             archived_at: None,
         }],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
     let f1 = analyze_formula(
         &catalog,
@@ -1303,6 +1321,9 @@ fn redteam_round3_f011_labeled_break_ternary_colon_and_nested_extends_heritage()
         )?],
         relations: vec![],
         scripts: vec![],
+        views: vec![],
+        dashboards: vec![],
+        import_profiles: vec![],
     };
 
     // 1. Labeled `break lbl\n/"/` & `continue lbl\n/"/`

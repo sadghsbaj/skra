@@ -551,7 +551,9 @@ impl SyncBackend for LocalFolderBackend {
                 detail: "destination path became a symlink".to_owned(),
             });
         }
-        if let Err(e) = fs::rename(&tmp_path, &full) {
+        if path.starts_with("ops/") {
+            publish_immutable_no_overwrite(&tmp_path, &full, path, data)?;
+        } else if let Err(e) = fs::rename(&tmp_path, &full) {
             let _ = fs::remove_file(&tmp_path);
             return Err(SyncError::Backend(format!("atomic rename failed: {e}")));
         }
@@ -584,32 +586,113 @@ impl SyncBackend for LocalFolderBackend {
     }
 }
 
+fn publish_immutable_via_create_new(
+    full: &Path,
+    rel_path: &str,
+    data: &[u8],
+) -> Result<(), SyncError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let mut f = opts.open(full).map_err(|open_err| {
+        SyncError::Backend(format!(
+            "refusing to overwrite existing immutable sync batch {rel_path}: {open_err}"
+        ))
+    })?;
+    // Only unlink `full` if THIS caller created it and a subsequent write/fsync failed.
+    let write_res = (|| -> Result<(), SyncError> {
+        f.write_all(data)
+            .map_err(|io_err| SyncError::Backend(format!("write {rel_path} failed: {io_err}")))?;
+        f.sync_all()
+            .map_err(|io_err| SyncError::Backend(format!("fsync {rel_path} failed: {io_err}")))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        drop(f);
+        let _ = fs::remove_file(full);
+    }
+    write_res
+}
+
+/// Publishes `tmp_path` to immutable `full` without overwriting any pre-existing file.
+///
+/// Prefers `fs::hard_link` + unlink of `tmp_path` (atomic non-overwriting publish on POSIX/NTFS),
+/// falling back to `OpenOptions::create_new(true)` only on filesystems where hard links are
+/// unsupported (e.g. FAT32/exFAT).
+fn publish_immutable_no_overwrite(
+    tmp_path: &Path,
+    full: &Path,
+    rel_path: &str,
+    data: &[u8],
+) -> Result<(), SyncError> {
+    match fs::hard_link(tmp_path, full) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp_path);
+            Err(SyncError::Backend(format!(
+                "refusing to overwrite existing immutable sync batch {rel_path}: {e}"
+            )))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Fallback for filesystems without hard-link support: publish via create_new without
+            // ever unlinking an existing file created by another process.
+            let res = publish_immutable_via_create_new(full, rel_path, data);
+            let _ = fs::remove_file(tmp_path);
+            res
+        }
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path);
+            Err(SyncError::Backend(format!(
+                "atomic non-overwriting publish failed for {rel_path}: {e}"
+            )))
+        }
+    }
+}
+
 /// Platform `O_NOFOLLOW` constant without adding a `libc` dependency (`#![forbid(unsafe_code)]`).
 #[cfg(unix)]
 pub(crate) const fn libc_o_nofollow() -> i32 {
     #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "netbsd"
     ))]
     {
         0x0100
     }
     #[cfg(all(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )),
+        any(target_os = "linux", target_os = "android"),
         any(
-            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
             target_arch = "arm",
+            target_arch = "aarch64",
             target_arch = "powerpc",
             target_arch = "powerpc64",
             target_arch = "m68k"
@@ -619,24 +702,46 @@ pub(crate) const fn libc_o_nofollow() -> i32 {
         0o100_000
     }
     #[cfg(all(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k"
-        ))
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )
     ))]
     {
-        0o400_000
+        0x20000
+    }
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        )
+    )))]
+    {
+        compile_error!("unsupported unix target for O_NOFOLLOW");
     }
 }
 
@@ -644,69 +749,77 @@ pub(crate) const fn libc_o_nofollow() -> i32 {
 #[cfg(unix)]
 pub(crate) const fn libc_o_nonblock() -> i32 {
     #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "freebsd",
+        target_os = "dragonfly",
         target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
+        target_os = "netbsd"
     ))]
     {
         0x0004
     }
     #[cfg(all(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )),
+        any(target_os = "linux", target_os = "android"),
         any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6"
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
         )
+    ))]
+    {
+        0o4_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
     ))]
     {
         0x0080
     }
     #[cfg(all(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )),
+        any(target_os = "linux", target_os = "android"),
         any(target_arch = "sparc", target_arch = "sparc64")
     ))]
     {
         0x4000
     }
-    #[cfg(all(
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        )),
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "mips32r6",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        ))
-    ))]
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        )
+    )))]
     {
-        0o4_000
+        compile_error!("unsupported unix target for O_NONBLOCK");
     }
 }
 
@@ -797,6 +910,11 @@ impl SyncBackend for MemoryBackend {
             .objects
             .lock()
             .map_err(|_| SyncError::Backend("memory backend lock poisoned".to_owned()))?;
+        if path.starts_with("ops/") && map.contains_key(path) {
+            return Err(SyncError::Backend(format!(
+                "refusing to overwrite existing immutable sync batch {path}: already exists"
+            )));
+        }
         map.insert(path.to_owned(), data.to_vec());
         Ok(())
     }
@@ -868,6 +986,59 @@ mod tests {
         assert!(
             matches!(res, Err(SyncError::PathInvalid { .. })),
             "expected PathInvalid on FIFO, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn f011_create_new_fallback_preserves_existing_ops_batch_on_already_exists() {
+        let Ok(tmp) = tempfile::TempDir::new() else {
+            return;
+        };
+        let target = tmp.path().join("00000000000000000001.enc");
+        let committed = b"committed-ops-batch-bytes";
+        assert!(fs::write(&target, committed).is_ok());
+
+        let err = publish_immutable_via_create_new(
+            &target,
+            "ops/node1/00000000000000000001.enc",
+            b"competing-overwrite",
+        );
+        assert!(
+            matches!(err, Err(SyncError::Backend(_))),
+            "expected AlreadyExists backend error, got {err:?}"
+        );
+        assert!(
+            target.exists(),
+            "AlreadyExists must NEVER unlink an existing committed ops batch"
+        );
+        assert_eq!(
+            fs::read(&target).ok().as_deref(),
+            Some(committed.as_slice())
+        );
+    }
+
+    #[test]
+    fn f011_memory_backend_refuses_overwriting_existing_ops_key() {
+        let backend = MemoryBackend::new();
+        let ops_key = "ops/node1/00000000000000000001.enc";
+        assert!(backend.put_atomic(ops_key, b"first-batch").is_ok());
+        let dup = backend.put_atomic(ops_key, b"second-batch");
+        assert!(
+            matches!(dup, Err(SyncError::Backend(_))),
+            "MemoryBackend must reject overwriting existing ops/ key, got {dup:?}"
+        );
+        assert_eq!(
+            backend.get(ops_key).ok().flatten().as_deref(),
+            Some(b"first-batch".as_slice())
+        );
+
+        // Non-ops mutable keys (e.g. checkpoints) remain overwritable.
+        let ckpt_key = "checkpoints/latest.enc";
+        assert!(backend.put_atomic(ckpt_key, b"v1").is_ok());
+        assert!(backend.put_atomic(ckpt_key, b"v2").is_ok());
+        assert_eq!(
+            backend.get(ckpt_key).ok().flatten().as_deref(),
+            Some(b"v2".as_slice())
         );
     }
 }

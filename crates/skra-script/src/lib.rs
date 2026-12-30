@@ -244,6 +244,9 @@ mod tests {
             ],
             relations: vec![],
             scripts: vec![],
+            views: vec![],
+            dashboards: vec![],
+            import_profiles: vec![],
         };
 
         // 1. Analyzer handles comments, template strings, destructuring, and skips string literals!

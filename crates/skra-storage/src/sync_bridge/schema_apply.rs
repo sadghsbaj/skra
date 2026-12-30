@@ -42,7 +42,25 @@ pub(super) fn apply_remote_schema_op(
 
     // Drop any op targeting an irreversibly purged table/column so it never wedges `_skra_sync_pending`.
     if schema_op_targets_purged_entity(conn, &schema_op)? {
+        // If a concurrent `CreateScript` for a now-purged table is discarded, also record its
+        // `script_id` as purged so concurrent `UpsertDashboard(ActionButtons { script_id })`
+        // converges symmetrically with peers that purged the table after receiving the script.
+        if let SchemaOp::CreateScript {
+            script_id: Some(sid),
+            table_id: Some(_),
+            ..
+        } = &schema_op
+        {
+            mark_entity_purged(conn, "script", sid.as_bytes(), now_ms())?;
+        }
         return Ok(SchemaApplyResult::Superseded);
+    }
+
+    // Engine Format v5 views, dashboards, and import profiles use dedicated LWW + tombstone apply.
+    if let Some(v5_result) =
+        super::v5_sync::try_apply_remote_v5_op(conn, paths, &schema_op, sync_op)?
+    {
+        return Ok(v5_result);
     }
 
     // Idempotency & causal deferral checks (matching strictly on `*NotFound` so real DB errors propagate!).

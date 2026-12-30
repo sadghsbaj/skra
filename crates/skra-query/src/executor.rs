@@ -153,6 +153,7 @@ pub struct GlobalSearchHit {
 
 enum ReaderSource<'a> {
     Database(&'a Database),
+    SharedDatabase(Arc<Database>),
     ReadOnlyDir(PathBuf),
 }
 
@@ -256,6 +257,19 @@ impl<'a> QueryEngine<'a> {
         }
     }
 
+    /// Creates a `'static` [`QueryEngine`] sharing an [`Arc<Database>`] handle (used by FFI
+    /// sessions so reader pooling and catalog caching persist across calls without duplicating
+    /// database handles).
+    #[must_use]
+    pub const fn from_arc(db: Arc<Database>) -> QueryEngine<'static> {
+        QueryEngine {
+            source: ReaderSource::SharedDatabase(db),
+            format_version: CATALOG_SCHEMA_VERSION.0,
+            readers: Mutex::new(Vec::new()),
+            cached_catalog: Mutex::new(None),
+        }
+    }
+
     /// Opens a strictly read-only [`QueryEngine`] directly against a Skra bundle directory
     /// without mutating any files (suitable for CLI diagnostics and read-only media).
     ///
@@ -302,6 +316,7 @@ impl<'a> QueryEngine<'a> {
         } else {
             let c = match &self.source {
                 ReaderSource::Database(db) => db.open_reader()?,
+                ReaderSource::SharedDatabase(db) => db.open_reader()?,
                 ReaderSource::ReadOnlyDir(dir) => open_readonly_validated(dir)?.0,
             };
             register_query_extensions(&c)?;

@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use skra_model::{
-    BlobHash, ColumnId, DecimalError, HlcError, ModelError, RecordId, RelationId, ScriptId,
-    TableId, ValidationIssue,
+    BlobHash, ColumnId, DashboardId, DecimalError, HlcError, ImportProfileId, ModelError, RecordId,
+    RelationId, ScriptId, TableId, ValidationIssue, ViewId,
 };
 use thiserror::Error;
 
@@ -98,6 +98,15 @@ pub enum StorageError {
     /// Requested persisted script does not exist.
     #[error("script not found: {0}")]
     ScriptNotFound(ScriptId),
+    /// Requested persisted view does not exist.
+    #[error("view not found: {0}")]
+    ViewNotFound(ViewId),
+    /// Requested persisted dashboard does not exist.
+    #[error("dashboard not found: {0}")]
+    DashboardNotFound(DashboardId),
+    /// Requested persisted import profile does not exist.
+    #[error("import profile not found: {0}")]
+    ImportProfileNotFound(ImportProfileId),
     /// Requested record does not exist or has an incompatible active/deleted state.
     #[error("record {record_id} not found in table {table_id}")]
     RecordNotFound {

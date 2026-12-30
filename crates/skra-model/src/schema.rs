@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::decimal::DEFAULT_DECIMAL_SCALE;
+use crate::exchange::ImportProfileDef;
 use crate::ids::{ColumnId, RelationId, SchemaVersion, ScriptId, TableId};
 use crate::names::{ApiName, DisplayName};
 use crate::query::{RelationDirection, RollupConfig};
 use crate::value::CellValue;
+use crate::views::{DashboardDef, ViewDef};
 
 /// Semantic field type of a logical Skra column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -681,4 +683,13 @@ pub struct CatalogSnapshot {
     /// All persisted Stage-2 action scripts and triggers (active and archived).
     #[serde(default)]
     pub scripts: Vec<ScriptDef>,
+    /// All persisted table views (Engine v5).
+    #[serde(default)]
+    pub views: Vec<ViewDef>,
+    /// All persisted dashboards (Engine v5).
+    #[serde(default)]
+    pub dashboards: Vec<DashboardDef>,
+    /// All persisted import profiles (Engine v5).
+    #[serde(default)]
+    pub import_profiles: Vec<ImportProfileDef>,
 }

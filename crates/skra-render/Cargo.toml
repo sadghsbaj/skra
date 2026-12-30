@@ -1,0 +1,23 @@
+[package]
+name = "skra-render"
+description = "Platform-agnostic Render-IR, locale formatting, Find Mode compiler, 12-column dashboard reflow, and vector chart scene engine for Skra."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+skra-model.workspace = true
+skra-query.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+skra-storage.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

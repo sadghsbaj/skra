@@ -49,7 +49,10 @@ fn engine_v3_to_v4_migration_backfills_watermarks_and_supports_readonly_inspecti
     {
         let raw = rusqlite::Connection::open(mig_dir.join("data.sqlite"))?;
         raw.execute_batch(
-            "DROP TABLE _skra_cell_hlc;
+            "DROP TABLE _skra_views;
+             DROP TABLE _skra_dashboards;
+             DROP TABLE _skra_import_profiles;
+             DROP TABLE _skra_cell_hlc;
              DROP TABLE _skra_record_hlc;
              DROP TABLE _skra_link_hlc;
              DROP TABLE _skra_schema_hlc;
@@ -68,9 +71,9 @@ fn engine_v3_to_v4_migration_backfills_watermarks_and_supports_readonly_inspecti
     let ro_conflicts = Database::list_conflicts_readonly(&mig_dir, false)?;
     assert_eq!(ro_conflicts.len(), 0);
 
-    // Opening read-write migrates v3 -> v4 automatically and backfills HLC watermarks.
+    // Opening read-write migrates v3 -> v5 automatically and backfills HLC watermarks.
     let opened = Database::open(&mig_dir, StoragePolicy::default())?;
-    assert_eq!(opened.db.manifest().format_version, 4);
+    assert_eq!(opened.db.manifest().format_version, 5);
     assert!(opened.db.verify()?.ok);
     let status = opened.db.sync_status()?;
     assert_eq!(status.open_conflicts, 0);

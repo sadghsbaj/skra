@@ -20,7 +20,7 @@ use super::validation::{
     validate_constraints, validate_rollup_type_config, validate_type_config,
     validation_code_to_issue_kind,
 };
-use super::{MAX_PREVIEW_SAMPLES, load_column, validate_schema_op_preconditions};
+use super::{MAX_PREVIEW_SAMPLES, load_column, validate_schema_op_preconditions_with_mode};
 use crate::catalog;
 use crate::convert::{ConversionResult, decode_sql_value, encode_cell_value};
 use crate::ddl::quote_ident;
@@ -43,13 +43,21 @@ fn is_dependency_guard_err(err: &StorageError) -> bool {
     )
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn preview_schema_op(
     conn: &Connection,
     op: &SchemaOp,
 ) -> Result<SchemaImpactReport, StorageError> {
+    preview_schema_op_with_mode(conn, op, false)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn preview_schema_op_with_mode(
+    conn: &Connection,
+    op: &SchemaOp,
+    is_remote_v5: bool,
+) -> Result<SchemaImpactReport, StorageError> {
     let mut dependency_guard_hits = 0u64;
-    if let Err(err) = validate_schema_op_preconditions(conn, op) {
+    if let Err(err) = validate_schema_op_preconditions_with_mode(conn, op, is_remote_v5) {
         if is_dependency_guard_err(&err) {
             dependency_guard_hits = dependency_guard_hits.saturating_add(1);
         } else {

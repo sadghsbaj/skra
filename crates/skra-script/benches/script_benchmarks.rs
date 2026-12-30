@@ -142,6 +142,9 @@ fn bench_dts_codegen_50_tables_500_cols(c: &mut Criterion) {
         columns,
         relations: Vec::new(),
         scripts: Vec::new(),
+        views: Vec::new(),
+        dashboards: Vec::new(),
+        import_profiles: Vec::new(),
     };
 
     c.bench_function("dts_codegen_50_tables_500_cols", |b| {
@@ -236,6 +239,9 @@ fn bench_dag_incremental_recalc_lookup(c: &mut Criterion) {
         columns,
         relations: Vec::new(),
         scripts: Vec::new(),
+        views: Vec::new(),
+        dashboards: Vec::new(),
+        import_profiles: Vec::new(),
     };
     let Ok(dag) = FormulaDag::from_catalog(&catalog) else {
         return;

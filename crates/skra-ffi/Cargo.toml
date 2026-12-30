@@ -7,5 +7,48 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[lints]
-workspace = true
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+skra-model.workspace = true
+skra-query.workspace = true
+skra-render.workspace = true
+skra-script.workspace = true
+skra-storage.workspace = true
+skra-sync.workspace = true
+uniffi = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# UniFFI proc-macro scaffolding expands to FFI extern blocks that require unsafe.
+# All hand-written logic remains strictly panic-free and clippy-clean; all 6 core
+# crates keep `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"

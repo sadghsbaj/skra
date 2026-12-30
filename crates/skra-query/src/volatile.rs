@@ -5,16 +5,18 @@
 //! [`QueryContext`], honoring live cancellation, remaining query timeout, chained local volatile
 //! dependencies, and `QuerySpec::include_cell_issues`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use rusqlite::Connection;
+use rusqlite::types::Value as SqlValue;
 use skra_model::{
     CatalogSnapshot, CellIssue, CellValue, ColumnDef, ColumnId, FieldType, FormulaDep, IssueId,
-    IssueKind, IssueSeverity, QueryContext, RelationDirection, RelationKind, TableId,
+    IssueKind, IssueSeverity, QueryContext, Record, RecordId, RelationDirection, RelationKind,
+    TableId,
 };
 use skra_script::{FormulaDag, QuickJsRuntime, ScriptCancelToken, ScriptError, ScriptLimits};
-use skra_storage::codec::{build_formula_row_input, load_record_readonly};
+use skra_storage::codec::{build_formula_row_input, decode_sql_value, quote_ident};
 
 use crate::error::QueryError;
 use crate::executor::{QueryOptions, QueryRow};
@@ -109,17 +111,29 @@ pub(crate) fn evaluate_volatile_formulas_for_page(
         }
     }
 
+    // Batch-fetch all rows missing any required local column in a SINGLE SQL round-trip
+    // instead of an N+1 per-row `load_record_readonly` loop.
+    let missing_ids: Vec<RecordId> = rows
+        .iter()
+        .filter(|row| {
+            required_local_cols
+                .iter()
+                .any(|cid| !row.record.values.contains_key(cid))
+        })
+        .map(|row| row.record.id)
+        .collect();
+
+    let mut reloaded_by_id = if missing_ids.is_empty() {
+        HashMap::new()
+    } else {
+        batch_load_records_readonly(conn, catalog, table_id, &missing_ids)?
+    };
+
     let mut full_records = Vec::with_capacity(rows.len());
     for row in rows.iter() {
-        let needs_reload = required_local_cols
-            .iter()
-            .any(|cid| !row.record.values.contains_key(cid));
-        let full = if needs_reload {
-            load_record_readonly(conn, table_id, row.record.id, true)?
-                .unwrap_or_else(|| row.record.clone())
-        } else {
-            row.record.clone()
-        };
+        let full = reloaded_by_id
+            .remove(&row.record.id)
+            .unwrap_or_else(|| row.record.clone());
         full_records.push(full);
     }
 
@@ -233,4 +247,80 @@ pub(crate) fn evaluate_volatile_formulas_for_page(
     }
 
     Ok(())
+}
+
+/// Fetches all requested `record_ids` (including soft-deleted rows) from `table_id` in a single
+/// batched SQL `WHERE _id IN (?1, ?2, ...)` round-trip.
+fn batch_load_records_readonly(
+    conn: &Connection,
+    catalog: &CatalogSnapshot,
+    table_id: TableId,
+    record_ids: &[RecordId],
+) -> Result<HashMap<RecordId, Record>, QueryError> {
+    if record_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let table = catalog
+        .tables
+        .iter()
+        .find(|t| t.id == table_id)
+        .ok_or(QueryError::TableNotFound(table_id))?;
+
+    let cols: Vec<&ColumnDef> = catalog
+        .columns
+        .iter()
+        .filter(|c| {
+            c.table_id == table_id && c.archived_at.is_none() && c.field_type.has_physical_column()
+        })
+        .collect();
+
+    let mut select_cols = Vec::with_capacity(4 + cols.len());
+    select_cols.push("_id".to_owned());
+    select_cols.push("_created_at".to_owned());
+    select_cols.push("_updated_at".to_owned());
+    select_cols.push("_deleted_at".to_owned());
+    for c in &cols {
+        select_cols.push(quote_ident(&c.physical_name));
+    }
+
+    let placeholders: Vec<String> = (1..=record_ids.len()).map(|i| format!("?{i}")).collect();
+    let tbl_q = quote_ident(&table.physical_name);
+    let sql = format!(
+        "SELECT {} FROM {tbl_q} WHERE _id IN ({})",
+        select_cols.join(", "),
+        placeholders.join(", ")
+    );
+    let params: Vec<SqlValue> = record_ids
+        .iter()
+        .map(|rid| SqlValue::Blob(rid.as_bytes().to_vec()))
+        .collect();
+
+    let mut stmt = conn.prepare(&sql)?;
+    let mut sql_rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut out = HashMap::with_capacity(record_ids.len());
+    while let Some(r) = sql_rows.next()? {
+        let id_bytes: Vec<u8> = r.get(0)?;
+        let id = RecordId::from_slice(&id_bytes)?;
+        let created_at: i64 = r.get(1)?;
+        let updated_at: i64 = r.get(2)?;
+        let deleted_at: Option<i64> = r.get(3)?;
+        let mut values = BTreeMap::new();
+        for (idx, col) in cols.iter().enumerate() {
+            let sql_val: SqlValue = r.get(idx + 4)?;
+            let decoded = decode_sql_value(sql_val, col.field_type, &col.type_config)?;
+            values.insert(col.id, decoded);
+        }
+        out.insert(
+            id,
+            Record {
+                id,
+                table_id,
+                created_at,
+                updated_at,
+                deleted_at,
+                values,
+            },
+        );
+    }
+    Ok(out)
 }

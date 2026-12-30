@@ -15,6 +15,11 @@ serde_json.workspace = true
 skra-model.workspace = true
 thiserror.workspace = true
 
+# `rquickjs-sys` does not ship pre-generated Android bindings; enable `bindgen`
+# strictly on Android targets so desktop/CI Linux builds stay fast and bindgen-free.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true

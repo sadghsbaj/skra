@@ -1032,6 +1032,9 @@ mod tests {
                 archived_at: None,
             }],
             scripts: Vec::new(),
+            views: Vec::new(),
+            dashboards: Vec::new(),
+            import_profiles: Vec::new(),
         };
         let ctx = QueryContext::new(0, IsoDate::new(2026, 12, 29)?, 0, Locale::En);
         let sort = vec![SortClause {
