@@ -1,7 +1,7 @@
 # Skra Roadmap
 
 - **Stand:** 2026-12-30
-- **Basis:** [ADR-0001](../adrs/0001-stack-monorepo-and-rendering.md) bis [ADR-0005](../adrs/0005-views-reports-i18n-and-parsing.md) & [Marktstudie](../research/00-synthesis.md)
+- **Basis:** [ADR-0001](../adrs/0001-stack-monorepo-and-rendering.md) bis [ADR-0006](../adrs/0006-desktop-client-gpui-and-spike.md), Architektur-Specs `01`–`09` & [Marktstudie](../research/00-synthesis.md)
 
 Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufbauende Milestones. Jeder Milestone schließt mit grünen Quality-Gates (`cargo tier2`, ab M1 zusätzlich Benchmarks/Property-Tests und schrittweise `cargo-mutants`/`cargo-fuzz`) ab.
 
@@ -56,24 +56,31 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M5 — Erster Client: Desktop-App (Tauri v2 — Windows, Linux, macOS)
-*(Bewusst vor Android: schneller UI-/DevTools-/HMR-Iterationszyklus und sofortiges lokales Dogfooding gegen den fertigen Rust-Core. Android bleibt durch das NDK-Cross-Compile-Gate ab M3 sowie Render-IR/UniFFI ab M4 von Anfang an erstklassig abgesichert.)*
-**App:** `apps/desktop/`
-- Tauri v2 + `tauri-specta` v2 (gepinnte Versionen) gegen denselben Rust-Core.
-- React 19 (React Compiler) + TypeScript, TanStack Table + TanStack Virtual, TanStack Query, Zustand v5 (Tabs, Split-Panes, Detail-Drawer, History), React Aria Components (`en` + `de`), Vanilla CSS Modules + generierte M3-Token-Variablen.
-- `Ctrl+K` Command Palette (React Aria `Dialog` + `Autocomplete`), `motion/react` (mit gemeinsamen Spring-Tokens, `NumberFlow`, `Torph`, `prefers-reduced-motion`).
-- Pointer-Event-DnD (`dnd-kit` für Listen/Spalten/Kanban + eigener Pointer-Events-/XState-v5-Controller für das 2D-Dashboard-Grid gegen die Rust-Reflow-Engine; OS-File-Drops via Tauri v2).
-- Interne Dev-Gallery & Playwright-E2E-/Screenshot-Tests gegen die Render-IR.
+## M4b — Unified Action Bus, Engine Format v6 & API-Parität *(Vorbereitung direkt vor M5)*
+**Crates:** `skra-model`, `skra-storage`, `skra-action`, `skra-cli`, `xtask`
+- Engine Format v6: `api_name` für Views/Dashboards/Import-Profile, gerätelokales `_skra_idempotency` & `_skra_audit_log`, `caller_kind`/`caller_id` auf `_skra_undo_log`, strikt monotones `_updated_at`, einheitliche `change_seq`/`revision` + `#[serde(deny_unknown_fields)]` auf Input-DTOs.
+- `crates/skra-action`: Erschöpfende `ActionId`/`ActionMeta`-Registry (Compile-Time-Parität über UI, KI/BYOK, CLI, IPC, MCP, HTTP, Android), `CatalogResolver` (`api_name` + UUIDv7), `CallerContext` + 4-Stufen-Risiko/Scope-Durchsetzung, universelles `dry_run: true` (`SAVEPOINT`), `record.upsert`, Blast-Radius-Circuit-Breaker, Shared-Rust Command-Palette-Ranking.
+- `cargo xtask codegen-schemas --check` in `tier1` (`schemars` aus `skra-ffi` ausgeschlossen) + `check-api-compat` in `tier2` + CI-Alignment auf Android NDK r30 LTS.
+
+---
+
+## M5 — Erster Client: Native Desktop-App (GPUI + `gpui-kit` — Windows, Linux, macOS)
+*(Gemäß [ADR-0006](../adrs/0006-desktop-client-gpui-and-spike.md) — Tauri v2 nach lokalen Benchmarks ersetzt durch 100 % nativen GPU-Desktop-Client direkt gegen die Rust-Crates.)*
+**App & Crates:** `apps/desktop/`, `crates/skra-ipc`
+- GPUI `0.3.x` + `gpui-kit` `1.2.x` + `mold`-Linker + Headless-Lavapipe-PNG-Visual-Tests (`skra-desktop-preview`).
+- Shell gemäß [09-shell-and-macro-layout.md](../architecture/09-shell-and-macro-layout.md) & [07-client-design-system-and-preferences.md](../architecture/07-client-design-system-and-preferences.md): Neutral-Inverted-OKLCH-Tokens (Standard + High Contrast), Squircle-Geometrie, 1 DB pro Fenster (Multi-Window), konfigurierbare Titlebar (`Integrated` | `Native` | `Borderless` mit Tiling-WM-Auto-Erkennung), komplett einfahrbare & anpassbare Sidebar, optionale OS-Vibrancy/Mica, anpassbare Statusleiste, App-Skalierung, Custom Fonts, Cubic-Bezier + gezielte Springs.
+- Shared-Rust `Ctrl+K` Command Palette, 100k-Zeilen virtualisierte Tabellen, `Daten ↔ Struktur`-Wechsel, direkte GPU-`canvas()`-Charts aus `skra-render`, Drag-&-Drop Dashboard-Grid, 3-stufiges Lösch-Muster (Soft-Delete/Undo-Toast, Inline-Morph, Hold-to-Delete).
+- `crates/skra-ipc` (UDS `0600` / Windows Named Pipe + `File::try_lock()` + `BundleIdentity`), `skra` CLI (JSON/NDJSON/`watch`/POSIX-Exit-Codes), Read-Only-Default MCP `stdio`, natives Desktop-Approval-Sheet & Activity-Timeline, opt-in Local HTTP (`127.0.0.1`).
 
 ---
 
 ## M6 — Zweiter Client: Native Android-App (Kotlin + Jetpack Compose + Material 3 Expressive)
 **App:** `apps/android/`
-- Native Kotlin + Jetpack Compose + Material 3 Expressive (`1.5+`, Dynamic Color, `MaterialTheme.motionScheme`, `SharedTransitionLayout`, `en` + `de` via `strings.xml`) direkt gegen die bereits verifizierte `skra-ffi`- & Render-IR-Schicht.
-- Adaptive Architektur (`NavigationSuiteScaffold`, `ListDetailPaneScaffold`) für Smartphones (Listen-/Karten-Default + Formular-Bottom-Sheet + 1-Tap-Grid mit Sticky-Spalte & Predictive-Back-Schutz), Tablets (Master-Detail + Split-Screen-Resilienz) und Android-Laptops (Desktop Windowing, `captionBar`, Multi-Instance, Hover, Rechtsklick, volle Keyboard-Shortcuts).
-- Volle Schema-, Formel-, View- und Dashboard-Bearbeitung offline auf dem Gerät (keine Companion-Degradierung).
-- Zero-Permission Photo Picker & SAF (Import/Export/Backup), Glance-Widgets, App-Shortcuts, Share-Sheet-Intake (`ACTION_SEND`).
-- **Performance- & Paritäts-Gate:** Baseline Profiles + R8 Full Mode + Macrobenchmark auf Budget-Hardware (< 500 ms Kaltstart, 60/120 fps) sowie **Cross-Platform Golden Visual Tests** (Android Roborazzi/Paparazzi vs. Desktop Playwright gegen dieselbe Render-IR).
+- Native Kotlin + Jetpack Compose + Material 3 Expressive (`material3` + `material3-adaptive`), **Jetpack Navigation 3** (`androidx.navigation3`), **`haze`** (dezentes Frosted Chrome mit Solid-Fallback), **`androidx.datastore:datastore-preferences`**, **`coil3`**, explizites manuelles DI (`AppContainer`, kein Hilt-Overhead), **Lucide**-Icons & **Squircle**-Formen, gegen `skra-ffi` (NDK r30 LTS, 16-KB-Page-Size).
+- Adaptive Shell (`NavigationSuiteScaffold`, `movableContentOf`, `ListDetail`/`SupportingPane`) für Smartphones (Bottom-Bar, gezielter FAB, Bottom-Sheets), Tablets (Galaxy Tab S9 FE / S Pen / DeX) und Android-Desktops (Googlebook `desktop_api37`, `captionBar`, Multi-Instance, `PRECISE_POINTER`, volle Keyboard-Shortcuts inkl. `Ctrl+K` Command Palette).
+- Volle Schema-, Formel-, View- und Dashboard-Bearbeitung offline auf dem Gerät (keine Companion-Degradierung), Neutral-Inverted-Default + Material You Opt-in, Custom-Font-Import (`.ttf`/`.otf`), App-Skalierung.
+- Zero-Permission Photo Picker & SAF, Share-Sheet-Intake (`ShareCaptureActivity`), Read-Only-Deep-Links, opt-in Tasker/MacroDroid-Automation (Android Keystore Secret).
+- **CLI-Workflow & Performance-Gate:** `android preview render :app --daemon` (Headless-Compose-PNG-Loop), Baseline Profiles + R8 Full Mode + Macrobenchmark (< 500 ms Kaltstart, 60/120 fps).
 
 ---
 
@@ -93,4 +100,6 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 ## M8 — Typst-Reports, AI-Schnittstellen & Feinschliff
 - **Zweischichtige Typst-Engine (in Rust):** Kuratierte, visuell konfigurierbare Vorlagen (DIN-5008-Rechnung/Angebot inkl. PDF/A-3 **ZUGFeRD / Factur-X**, Avery/Zweckform/Thermodruck-Etiketten mit Start-Offset, gruppierte Listen) + direkter `.typ`-Editor mit Live-Preview & Stapel-Generierung.
 - **Freiwillige AI-Schnittstellen (Zero-AI-by-Default):** Read-Only-Default-MCP-Server (Desktop) mit typisierten Schreib-Tools (Dry-Run-Diff + Human-in-the-Loop) und optionales BYOK (inkl. lokaler OpenAI-kompatibler Endpunkte) für Schema/Formel/Template-Generierung & Batch-Extraktion.
-- **Optionale Erweiterungen:** Offline Barcode-/QR-Scan auf Android (CameraX + ZXing), optionale lokale Verschlüsselung at-rest (SQLCipher-Evaluierung), Community-Template-Export/-Import, weitere Cloud-Adapter (Google Drive, Dropbox) und perspektivisch visueller Banded-Report-Designer.
+- **Optionale Erweiterungen (Post-1.0 / Future):**
+  - **Wear OS Companion-App (fokussiert, ohne eigenen Rust-Core auf der Uhr):** Angepinnte KPI-Tiles, Zifferblatt-Complications und 1-Tap Quick-Capture (Zähler, Checkbox, kurze Sprachnotiz) über Googles Wearable Data Layer API (`WearableListenerService` weckt die Android-App im Hintergrund auf und ruft gezielt `skra-action` auf).
+  - Offline Barcode-/QR-Scan auf Android (CameraX + ZXing), optionale lokale Verschlüsselung at-rest (SQLCipher-Evaluierung), Community-Template-Export/-Import, weitere Cloud-Adapter (Google Drive, Dropbox) und perspektivisch visueller Banded-Report-Designer.
