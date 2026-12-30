@@ -126,15 +126,16 @@ fn render_scene_png(
     Ok(())
 }
 
-fn render_gallery_png(
-    appearance: AppearancePref,
-    contrast: ContrastPref,
-    scale: UiScale,
-    section: LabSection,
-    width: f32,
-    height: f32,
-    out_path: &PathBuf,
-) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum GallerySetup {
+    Default,
+    InputsError,
+    MenuOpen,
+    MenuMorph,
+    FeedbackOpen,
+}
+
+fn render_gallery_png(spec: &GallerySceneSpec, out_path: &PathBuf) -> Result<(), String> {
     let start = Instant::now();
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
@@ -149,11 +150,14 @@ fn render_gallery_png(
     });
 
     let prefs = AppPreferences {
-        appearance,
-        contrast,
-        ui_scale: scale,
+        appearance: spec.appearance,
+        contrast: spec.contrast,
+        ui_scale: spec.scale,
         ..AppPreferences::default()
     };
+    let section = spec.section;
+    let width = spec.width;
+    let height = spec.height;
     let opening = cx.update(|cx| {
         gpui_kit::open_window(
             WindowOptions {
@@ -177,13 +181,50 @@ fn render_gallery_png(
         )
     });
     cx.run_until_parked();
-    let (handle, _view_entity) =
+    let (handle, view_entity) =
         poll_ready(opening)?.map_err(|e| format!("failed opening gallery window: {e}"))?;
 
+    // Frame 1 populates `on_prepaint` / `on_children_prepainted` layout bounds (SegmentedControl
+    // sliding pills, menu trigger anchors, tooltip target bounds).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .map_err(|e| format!("gallery layout frame failed: {e}"))?;
+    cx.run_until_parked();
+
+    if !matches!(spec.setup, GallerySetup::Default) {
+        let setup = spec.setup;
+        cx.update_window(handle, |_, window, cx| {
+            view_entity.update(cx, |view, cx| match setup {
+                GallerySetup::Default => {}
+                GallerySetup::InputsError => view.prepare_inputs_error_preview(cx),
+                GallerySetup::MenuOpen => view.prepare_menu_preview(false, window, cx),
+                GallerySetup::MenuMorph => view.prepare_menu_preview(true, window, cx),
+                GallerySetup::FeedbackOpen => view.prepare_feedback_preview(window, cx),
+            });
+        })
+        .map_err(|e| format!("gallery setup failed: {e}"))?;
+        cx.run_until_parked();
+    }
+
+    // Frame 2 starts overlay entrance animations (anchored popovers, tooltips, toasts).
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
     })
     .map_err(|e| format!("gallery render_frame failed: {e}"))?;
+
+    if matches!(
+        spec.setup,
+        GallerySetup::MenuOpen | GallerySetup::MenuMorph | GallerySetup::FeedbackOpen
+    ) {
+        // Advance GPUI's simulated scheduler clock so entrance animations & springs settle cleanly.
+        cx.advance_clock(std::time::Duration::from_millis(320));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .map_err(|e| format!("gallery settled render_frame failed: {e}"))?;
+    }
 
     let image = cx
         .capture_screenshot(handle)
@@ -213,6 +254,7 @@ struct GallerySceneSpec {
     contrast: ContrastPref,
     scale: UiScale,
     section: LabSection,
+    setup: GallerySetup,
     width: f32,
     height: f32,
 }
@@ -224,6 +266,7 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct100,
         section: LabSection::Surfaces,
+        setup: GallerySetup::Default,
         width: 1240.0,
         height: 800.0,
     },
@@ -233,6 +276,7 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct100,
         section: LabSection::Surfaces,
+        setup: GallerySetup::Default,
         width: 1240.0,
         height: 800.0,
     },
@@ -242,6 +286,7 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct100,
         section: LabSection::Colors,
+        setup: GallerySetup::Default,
         width: 1240.0,
         height: 800.0,
     },
@@ -251,6 +296,7 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct100,
         section: LabSection::Colors,
+        setup: GallerySetup::Default,
         width: 1240.0,
         height: 800.0,
     },
@@ -260,6 +306,7 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::High,
         scale: UiScale::Pct100,
         section: LabSection::Surfaces,
+        setup: GallerySetup::Default,
         width: 1240.0,
         height: 800.0,
     },
@@ -269,6 +316,7 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct125,
         section: LabSection::Typography,
+        setup: GallerySetup::Default,
         width: 1240.0,
         height: 800.0,
     },
@@ -278,8 +326,89 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct100,
         section: LabSection::Motion,
+        setup: GallerySetup::Default,
         width: 600.0,
         height: 760.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-buttons-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Buttons,
+        setup: GallerySetup::Default,
+        width: 1240.0,
+        height: 840.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-buttons-light.png",
+        appearance: AppearancePref::Light,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Buttons,
+        setup: GallerySetup::Default,
+        width: 1240.0,
+        height: 840.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-controls-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Controls,
+        setup: GallerySetup::Default,
+        width: 1240.0,
+        height: 880.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-controls-light.png",
+        appearance: AppearancePref::Light,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Controls,
+        setup: GallerySetup::Default,
+        width: 1240.0,
+        height: 880.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-inputs-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Inputs,
+        setup: GallerySetup::InputsError,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-menus-open-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Menus,
+        setup: GallerySetup::MenuOpen,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-menus-morph-light.png",
+        appearance: AppearancePref::Light,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Menus,
+        setup: GallerySetup::MenuMorph,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-feedback-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Feedback,
+        setup: GallerySetup::FeedbackOpen,
+        width: 1240.0,
+        height: 800.0,
     },
 ];
 
@@ -322,15 +451,7 @@ fn main() -> ExitCode {
 
     for spec in GALLERY_SCENES {
         let out_path = out_dir.join(spec.filename);
-        if let Err(err) = render_gallery_png(
-            spec.appearance,
-            spec.contrast,
-            spec.scale,
-            spec.section,
-            spec.width,
-            spec.height,
-            &out_path,
-        ) {
+        if let Err(err) = render_gallery_png(spec, &out_path) {
             eprintln!("Gallery preview failed for {}: {err}", spec.filename);
             return ExitCode::FAILURE;
         }

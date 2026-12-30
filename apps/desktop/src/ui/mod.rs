@@ -1,0 +1,300 @@
+//! Skra Desktop Base UI Component Kit (`apps/desktop/src/ui/`).
+//!
+//! Cohesive, accessible, GPU-animated desktop primitives built strictly around Skra's
+//! `SkraTheme`, `n = 4.0` super-ellipses, analytical Gaussian shadows, continuous top-lit
+//! Dark-Mode rims, Neutral Inverted discipline, native default arrow cursor, and `Reduced Motion`.
+
+pub mod button;
+pub mod checkbox;
+pub mod input;
+pub mod menu;
+pub mod segmented;
+pub mod slider;
+pub mod switch;
+pub mod toast;
+pub mod tooltip;
+
+use gpui_kit::{
+    Div, Hsla, LineCap, LineJoin, ParentElement as _, PathBuilder, PathStyle, Pixels,
+    StrokeOptions, Styled as _, canvas, div, hsla, point, px,
+};
+
+use crate::theme::SkraTheme;
+use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_canvas};
+
+/// Shared desktop control sizing tiers calibrated at `100%` scale (`16 px` base body).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlSize {
+    /// Compact control (`28 px` height, `8.5 px` squircle radius).
+    Sm,
+    /// Standard desktop control (`36 px` height, `11.0 px` squircle radius).
+    #[default]
+    Md,
+    /// Prominent control (`42 px` height, `13.5 px` squircle radius).
+    Lg,
+}
+
+impl ControlSize {
+    /// Nominal unscaled control height in logical pixels.
+    #[must_use]
+    pub const fn height_px(self) -> f32 {
+        match self {
+            Self::Sm => 28.0,
+            Self::Md => 36.0,
+            Self::Lg => 42.0,
+        }
+    }
+
+    /// Proportional `n = 4.0` super-ellipse radius (`r * 1.42 < h * 0.5`).
+    #[must_use]
+    pub const fn radius_px(self) -> f32 {
+        match self {
+            Self::Sm => 8.5,
+            Self::Md => 11.0,
+            Self::Lg => 13.5,
+        }
+    }
+
+    /// Horizontal text padding in logical pixels.
+    #[must_use]
+    pub const fn pad_x_px(self) -> f32 {
+        match self {
+            Self::Sm => 11.0,
+            Self::Md => 15.0,
+            Self::Lg => 20.0,
+        }
+    }
+
+    /// Label font size in logical pixels.
+    #[must_use]
+    pub const fn font_size_px(self) -> f32 {
+        match self {
+            Self::Sm => 13.5,
+            Self::Md => 14.5,
+            Self::Lg => 15.5,
+        }
+    }
+
+    /// Leading/trailing icon box size in logical pixels.
+    #[must_use]
+    pub const fn icon_px(self) -> f32 {
+        match self {
+            Self::Sm => 14.0,
+            Self::Md => 16.0,
+            Self::Lg => 18.0,
+        }
+    }
+
+    /// Gap between icon and label in logical pixels.
+    #[must_use]
+    pub const fn gap_px(self) -> f32 {
+        match self {
+            Self::Sm => 6.0,
+            Self::Md => 7.0,
+            Self::Lg => 8.0,
+        }
+    }
+}
+
+/// Builds a concentric GPU super-ellipse focus-visible ring overlay positioned `2 px` outside
+/// its parent element without shifting layout.
+#[must_use]
+pub fn focus_ring_overlay(theme: &SkraTheme, radius_px: f32, on_inverted: bool) -> Div {
+    let p = theme.palette;
+    let ring_color = if theme.is_high_contrast {
+        p.primary
+    } else if theme.is_dark {
+        scale_alpha(p.primary, 0.44)
+    } else {
+        scale_alpha(p.primary, 0.34)
+    };
+    let ring_width = if theme.is_high_contrast {
+        px(2.5)
+    } else {
+        px(2.0)
+    };
+    let outer_r = theme.scaled(radius_px + 2.5);
+    let offset = theme.scaled(2.5);
+
+    let mut ring = div()
+        .absolute()
+        .top(-offset)
+        .bottom(-offset)
+        .left(-offset)
+        .right(-offset)
+        .child(
+            squircle_canvas(SquircleStyle::outline(outer_r, ring_color, ring_width))
+                .absolute()
+                .inset_0()
+                .size_full(),
+        );
+
+    if on_inverted && !theme.is_high_contrast {
+        let sep = if theme.is_dark {
+            hsla(0.0, 0.0, 0.04, 0.85)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.90)
+        };
+        let inner_offset = theme.scaled(1.0);
+        ring = ring.child(
+            squircle_canvas(SquircleStyle::outline(
+                theme.scaled(radius_px + 1.0),
+                sep,
+                px(1.0),
+            ))
+            .absolute()
+            .top(inner_offset)
+            .bottom(inner_offset)
+            .left(inner_offset)
+            .right(inner_offset),
+        );
+    }
+
+    ring
+}
+
+/// Builds Skra's elevated solid overlay surface style for `DropdownMenu`, `Select`, and `Toast`.
+#[must_use]
+pub fn overlay_panel_style(theme: &SkraTheme, radius_px: f32) -> SquircleStyle {
+    let p = theme.palette;
+    let r = theme.scaled(radius_px);
+    if theme.is_high_contrast {
+        SquircleStyle::filled(r, p.surface).with_border(p.outline, px(1.5))
+    } else if theme.is_dark {
+        SquircleStyle::filled(r, p.surface_container_high)
+            .with_elevation_shadow(ShadowElevation::Overlay, hsla(0.0, 0.0, 0.0, 0.56))
+            .with_top_highlight(hsla(0.0, 0.0, 1.0, 0.13), hsla(0.0, 0.0, 1.0, 0.055))
+    } else {
+        SquircleStyle::filled(r, p.surface_bright)
+            .with_elevation_shadow(ShadowElevation::Overlay, hsla(0.0, 0.0, 0.0, 0.11))
+            .with_border(hsla(0.0, 0.0, 0.0, 0.08), px(1.0))
+    }
+}
+
+/// Creates a `PathBuilder` configured with silky rounded caps and rounded joins.
+#[must_use]
+pub fn rounded_stroke(width_px: f32) -> PathBuilder {
+    let w = if width_px.is_finite() && width_px > 0.0 {
+        width_px
+    } else {
+        1.5
+    };
+    PathBuilder::stroke(px(w)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }))
+}
+
+/// Crisp vector icons rendered directly via GPU `PathBuilder` with rounded caps and joins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiIcon {
+    /// `×` close / clear glyph.
+    Close,
+    /// `✓` checkmark glyph.
+    Check,
+    /// Downward chevron (`DropdownMenu`).
+    ChevronDown,
+    /// Rightward chevron (`Submenu`).
+    ChevronRight,
+    /// Leftward chevron (`Morph Submenu` back button).
+    ChevronLeft,
+    /// Stacked up/down chevrons (`Select` trigger).
+    ChevronsUpDown,
+    /// `+` add glyph.
+    Plus,
+    /// Magnifying glass search glyph.
+    Search,
+}
+
+/// Renders a GPU-stroked [`UiIcon`] centered inside a square `size` box.
+#[must_use]
+pub fn render_icon(icon: UiIcon, size: Pixels, stroke_px: f32, color: Hsla) -> Div {
+    div().w(size).h(size).flex_shrink_0().child(
+        canvas(
+            move |_bounds, _window, _cx| (),
+            move |bounds, (), window, _cx| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if !w.is_finite() || !h.is_finite() || w <= 1.0 || h <= 1.0 {
+                    return;
+                }
+                let x0 = f32::from(bounds.origin.x);
+                let y0 = f32::from(bounds.origin.y);
+                let pt = |nx: f32, ny: f32| point(px(x0 + nx * w), px(y0 + ny * h));
+                let mut pb = rounded_stroke(stroke_px);
+                trace_icon(&mut pb, icon, pt);
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .size_full(),
+    )
+}
+
+fn trace_icon(
+    pb: &mut PathBuilder,
+    icon: UiIcon,
+    pt: impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
+) {
+    match icon {
+        UiIcon::Close => {
+            pb.move_to(pt(0.24, 0.24));
+            pb.line_to(pt(0.76, 0.76));
+            pb.move_to(pt(0.76, 0.24));
+            pb.line_to(pt(0.24, 0.76));
+        }
+        UiIcon::Check => {
+            pb.move_to(pt(0.20, 0.53));
+            pb.line_to(pt(0.42, 0.75));
+            pb.line_to(pt(0.82, 0.28));
+        }
+        UiIcon::ChevronDown => {
+            pb.move_to(pt(0.24, 0.38));
+            pb.line_to(pt(0.50, 0.64));
+            pb.line_to(pt(0.76, 0.38));
+        }
+        UiIcon::ChevronRight => {
+            pb.move_to(pt(0.38, 0.24));
+            pb.line_to(pt(0.64, 0.50));
+            pb.line_to(pt(0.38, 0.76));
+        }
+        UiIcon::ChevronLeft => {
+            pb.move_to(pt(0.62, 0.24));
+            pb.line_to(pt(0.36, 0.50));
+            pb.line_to(pt(0.62, 0.76));
+        }
+        UiIcon::ChevronsUpDown => {
+            pb.move_to(pt(0.30, 0.38));
+            pb.line_to(pt(0.50, 0.20));
+            pb.line_to(pt(0.70, 0.38));
+            pb.move_to(pt(0.30, 0.62));
+            pb.line_to(pt(0.50, 0.80));
+            pb.line_to(pt(0.70, 0.62));
+        }
+        UiIcon::Plus => {
+            pb.move_to(pt(0.50, 0.20));
+            pb.line_to(pt(0.50, 0.80));
+            pb.move_to(pt(0.20, 0.50));
+            pb.line_to(pt(0.80, 0.50));
+        }
+        UiIcon::Search => {
+            // 12-segment circle centered at (0.44, 0.44), r = 0.26, plus handle.
+            let steps = 12usize;
+            for i in 0..=steps {
+                let t = (f32::from(u16::try_from(i).unwrap_or(0)) / 12.0) * core::f32::consts::TAU;
+                let (s, c) = t.sin_cos();
+                let p = pt(0.44 + 0.26 * c, 0.44 + 0.26 * s);
+                if i == 0 {
+                    pb.move_to(p);
+                } else {
+                    pb.line_to(p);
+                }
+            }
+            pb.move_to(pt(0.63, 0.63));
+            pb.line_to(pt(0.84, 0.84));
+        }
+    }
+}

@@ -24,6 +24,20 @@ pub const DEFAULT_SQUIRCLE_EXPONENT: f32 = 4.0;
 /// Smooth sampling resolution per corner quadrant (12 segments × 4 corners = 48 vertices).
 const CORNER_STEPS: usize = 12;
 
+/// Analytical GPU Gaussian drop-shadow tier for [`SquircleStyle`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShadowElevation {
+    /// No drop shadow.
+    #[default]
+    None,
+    /// Tight, subtle lift for thumbs (`Switch`, `Slider`) and Light-Mode segmented pills.
+    Micro,
+    /// Soft Tailwind `shadow-sm` lift for Light-Mode Level-1 floating cards.
+    Card,
+    /// Deep floating elevation for `DropdownMenu`, `Select`, `Tooltip`, and `Toast` overlays.
+    Overlay,
+}
+
 /// Visual styling specification for a painted [`Squircle`] surface.
 #[derive(Clone, Copy, Debug)]
 pub struct SquircleStyle {
@@ -42,8 +56,12 @@ pub struct SquircleStyle {
     /// seamlessly down into the continuous subtle `base_rim_color` around the sides and bottom
     /// (never dying to 0% mid-edge, matching Linear/Raycast/Apple dark cards).
     pub top_highlight: Option<(Hsla, Hsla)>,
-    /// Optional analytical GPU Gaussian drop shadow tint (used for Light-Mode floating cards).
+    /// Optional analytical GPU Gaussian drop shadow tint.
     pub shadow_color: Option<Hsla>,
+    /// Elevation preset controlling blur/offset/spread when `shadow_color` is set.
+    pub shadow_elevation: ShadowElevation,
+    /// Optional inward inset in logical pixels (used for zero-reflow tactile press squeeze).
+    pub extra_inset: Pixels,
 }
 
 impl SquircleStyle {
@@ -58,10 +76,30 @@ impl SquircleStyle {
             border_width: px(0.0),
             top_highlight: None,
             shadow_color: None,
+            shadow_elevation: ShadowElevation::None,
+            extra_inset: px(0.0),
         }
     }
 
-    /// Attaches a perimeter squircle border stroke (used for WCAG AAA High-Contrast outlines).
+    /// Creates a stroke-only squircle outline (ideal for concentric focus-visible rings and
+    /// validation pulse halos).
+    #[must_use]
+    pub const fn outline(radius: Pixels, border_color: Hsla, border_width: Pixels) -> Self {
+        Self {
+            radius,
+            exponent: DEFAULT_SQUIRCLE_EXPONENT,
+            fill: None,
+            border_color: Some(border_color),
+            border_width,
+            top_highlight: None,
+            shadow_color: None,
+            shadow_elevation: ShadowElevation::None,
+            extra_inset: px(0.0),
+        }
+    }
+
+    /// Attaches a perimeter squircle border stroke (used for WCAG AAA High-Contrast outlines
+    /// or crisp light-mode overlay hairlines).
     #[must_use]
     pub const fn with_border(mut self, color: Hsla, width: Pixels) -> Self {
         self.border_color = Some(color);
@@ -78,11 +116,27 @@ impl SquircleStyle {
         self
     }
 
-    /// Attaches a silky analytical GPU Gaussian drop shadow (`shadow-sm` character) for
-    /// Light-Mode floating white cards.
+    /// Attaches a silky analytical GPU Gaussian drop shadow (`Card` elevation) for Light-Mode
+    /// floating white cards.
     #[must_use]
     pub const fn with_shadow(mut self, color: Hsla) -> Self {
         self.shadow_color = Some(color);
+        self.shadow_elevation = ShadowElevation::Card;
+        self
+    }
+
+    /// Attaches an analytical GPU Gaussian drop shadow with an explicit [`ShadowElevation`].
+    #[must_use]
+    pub const fn with_elevation_shadow(mut self, elevation: ShadowElevation, color: Hsla) -> Self {
+        self.shadow_color = Some(color);
+        self.shadow_elevation = elevation;
+        self
+    }
+
+    /// Insets the painted squircle inward without altering layout metrics (tactile press).
+    #[must_use]
+    pub const fn with_inset(mut self, inset: Pixels) -> Self {
+        self.extra_inset = inset;
         self
     }
 
@@ -217,8 +271,13 @@ fn resolve_geometry(
     };
     let inset = stroke_inset + extra;
 
-    let x0 = f32::from(bounds.origin.x) + inset;
-    let y0 = f32::from(bounds.origin.y) + inset;
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    if !ox.is_finite() || !oy.is_finite() {
+        return None;
+    }
+    let x0 = ox + inset;
+    let y0 = oy + inset;
     let iw = (w - inset * 2.0).max(0.0);
     let ih = (h - inset * 2.0).max(0.0);
     if iw <= 0.0 || ih <= 0.0 {
@@ -226,6 +285,9 @@ fn resolve_geometry(
     }
     let x1 = x0 + iw;
     let y1 = y0 + ih;
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
 
     let raw_r: f32 = radius.into();
     let r = if raw_r.is_finite() && raw_r > 0.0 {
@@ -251,7 +313,13 @@ fn resolve_geometry(
 #[must_use]
 pub fn scale_alpha(color: Hsla, factor: f32) -> Hsla {
     let mut out = color;
-    out.a = (color.a * factor.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let base_a = if color.a.is_finite() { color.a } else { 0.0 };
+    let safe_f = if factor.is_finite() {
+        factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    out.a = (base_a * safe_f).clamp(0.0, 1.0);
     out
 }
 
@@ -267,26 +335,61 @@ fn highlight_fade_stop(bounds: Bounds<Pixels>) -> f32 {
     }
 }
 
-/// Builds a two-layer analytical GPU Gaussian [`BoxShadow`] pair (`shadow-sm` character):
-/// one subtle ambient lift + one soft contact shadow directly beneath the floating surface.
+/// Builds a two-layer analytical GPU Gaussian [`BoxShadow`] pair calibrated for
+/// [`ShadowElevation`].
 #[must_use]
-fn gaussian_card_shadows(shadow: Hsla) -> [BoxShadow; 2] {
-    [
-        BoxShadow {
-            color: scale_alpha(shadow, 0.85),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(10.0),
-            spread_radius: px(-2.0),
-            inset: false,
-        },
-        BoxShadow {
-            color: scale_alpha(shadow, 0.60),
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(3.0),
-            spread_radius: px(-1.0),
-            inset: false,
-        },
-    ]
+fn gaussian_shadows(elevation: ShadowElevation, shadow: Hsla) -> Option<[BoxShadow; 2]> {
+    match elevation {
+        ShadowElevation::None => None,
+        ShadowElevation::Micro => Some([
+            BoxShadow {
+                color: scale_alpha(shadow, 1.0),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: scale_alpha(shadow, 0.58),
+                offset: point(px(0.0), px(0.5)),
+                blur_radius: px(1.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]),
+        ShadowElevation::Card => Some([
+            BoxShadow {
+                color: scale_alpha(shadow, 0.85),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(10.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: scale_alpha(shadow, 0.60),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(-1.0),
+                inset: false,
+            },
+        ]),
+        ShadowElevation::Overlay => Some([
+            BoxShadow {
+                color: scale_alpha(shadow, 1.0),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-6.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: scale_alpha(shadow, 0.60),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+        ]),
+    }
 }
 
 /// Paints a GPU super-ellipse background, analytical GPU Gaussian drop shadow, per-pixel
@@ -296,20 +399,44 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
     canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
-            // True analytical GPU Gaussian drop shadow behind Light-Mode floating cards.
-            if let Some(shadow) = style.shadow_color {
-                let r = style.radius;
-                let radii = Corners::all(r);
-                let shadows = gaussian_card_shadows(shadow);
+            // True analytical GPU Gaussian drop shadow behind floating surfaces/thumbs/overlays.
+            let box_w = f32::from(bounds.size.width);
+            let box_h = f32::from(bounds.size.height);
+            let origin_x = f32::from(bounds.origin.x);
+            let origin_y = f32::from(bounds.origin.y);
+            let raw_r = f32::from(style.radius);
+            let valid_shadow_bounds = box_w.is_finite()
+                && box_h.is_finite()
+                && origin_x.is_finite()
+                && origin_y.is_finite()
+                && box_w > 0.0
+                && box_h > 0.0;
+            if valid_shadow_bounds
+                && let Some(shadow) = style.shadow_color
+                && let Some(shadows) = gaussian_shadows(style.shadow_elevation, shadow)
+            {
+                let safe_r = if raw_r.is_finite() && raw_r > 0.0 {
+                    px(raw_r.min(box_w.min(box_h) * 0.5))
+                } else {
+                    px(0.0)
+                };
+                let radii = Corners::all(safe_r);
                 window.paint_drop_shadows(bounds, radii, &shadows);
             }
+
+            let base_inset: f32 = style.extra_inset.into();
+            let extra_px = if base_inset.is_finite() && base_inset > 0.0 {
+                base_inset
+            } else {
+                0.0
+            };
 
             let bw: f32 = style.border_width.into();
             let has_valid_border = style.border_color.is_some() && bw.is_finite() && bw > 0.0;
             let fill_inset = if has_valid_border {
-                px(bw * 0.5)
+                px(extra_px + bw * 0.5)
             } else {
-                px(0.0)
+                px(extra_px)
             };
 
             if let Some(fill) = style.fill
@@ -326,10 +453,11 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
 
             if has_valid_border
                 && let Some(border_color) = style.border_color
-                && let Some(path) = build_squircle_path(
+                && let Some(path) = build_squircle_path_inset(
                     bounds,
                     style.radius,
                     style.exponent,
+                    px(extra_px),
                     Some(style.border_width),
                 )
             {
@@ -341,7 +469,11 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
             // smoothly settles into the subtle continuous `base_rim` around the lower sides and
             // bottom so the contour stays cohesive without dying mid-edge.
             if let Some((top_color, base_rim)) = style.top_highlight {
-                let hi_inset = if has_valid_border { px(bw) } else { px(0.0) };
+                let hi_inset = if has_valid_border {
+                    px(extra_px + bw)
+                } else {
+                    px(extra_px)
+                };
                 if let Some(path) = build_squircle_path_inset(
                     bounds,
                     style.radius,

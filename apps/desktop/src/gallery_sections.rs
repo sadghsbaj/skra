@@ -18,16 +18,25 @@ const CHART_LABELS: [&str; 8] = [
 
 impl GalleryFoundationView {
     /// Renders the currently selected Design Lab section.
-    pub(crate) fn render_active_section(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_active_section(
+        &self,
+        window: &gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match self.active_section {
             LabSection::Surfaces => self.section_surfaces(),
             LabSection::Typography => self.section_typography(),
             LabSection::Colors => self.section_colors(),
             LabSection::Motion => self.section_motion(cx),
+            LabSection::Buttons => self.section_buttons(window, cx),
+            LabSection::Controls => self.section_controls(window, cx),
+            LabSection::Inputs => self.section_inputs(window, cx),
+            LabSection::Menus => self.section_menus(window, cx),
+            LabSection::Feedback => self.section_feedback(window, cx),
         }
     }
 
-    fn section_title(&self, title: &'static str) -> Div {
+    pub(crate) fn section_title(&self, title: &'static str) -> Div {
         div()
             .text_size(self.theme.scaled(26.0))
             .font_weight(FontWeight::SEMIBOLD)
@@ -35,7 +44,7 @@ impl GalleryFoundationView {
             .child(title)
     }
 
-    fn subheading(&self, title: &'static str) -> Div {
+    pub(crate) fn subheading(&self, title: &'static str) -> Div {
         div()
             .text_size(self.theme.scaled(18.0))
             .font_weight(FontWeight::SEMIBOLD)

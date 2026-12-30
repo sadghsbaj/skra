@@ -1,0 +1,911 @@
+//! Rendering & interaction handlers for [`MenuController`] (`DropdownMenu`, `Select`,
+//! `Flyout Submenu`, and `Morph Submenu`).
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{
+    Anchor, Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, SharedString, SpringAnimation, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, hsla, point, px,
+};
+
+use crate::theme::SkraTheme;
+use crate::theme::motion::{REDUCED_FADE_MS, ease_out_cubic, spatial_overlay};
+use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_box, squircle_canvas};
+use crate::ui::menu::{
+    MenuController, MenuItem, MenuItemTone, MenuTriggerKind, MorphDirection, OpenGesture,
+    SubmenuMode, first_interactive_index, last_interactive_index, step_interactive_index,
+};
+use crate::ui::{UiIcon, focus_ring_overlay, overlay_panel_style, render_icon};
+
+/// Estimated logical height per row used for smooth `Morph Submenu` height spring targeting.
+#[must_use]
+fn estimate_page_height(items: &[MenuItem], has_back_header: bool) -> f32 {
+    let mut h = 10.0_f32; // 5 px top + 5 px bottom outer padding
+    if has_back_header {
+        h += 37.0;
+    }
+    for item in items {
+        h += match item {
+            MenuItem::Action { .. } | MenuItem::Submenu { .. } => 32.0,
+            MenuItem::Separator => 11.0,
+            MenuItem::Header(_) => 24.0,
+        };
+    }
+    h.min(360.0)
+}
+
+impl MenuController {
+    /// Renders the menu trigger plus deferred anchored popover (and Flyout submenu if open).
+    pub fn render_menu(&self, theme: &SkraTheme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut root = div()
+            .relative()
+            .child(self.render_trigger(theme, window, cx));
+        if self.is_open() {
+            root = root.child(self.render_popover(theme, cx));
+        }
+        root
+    }
+
+    fn trigger_surface_style(&self, theme: &SkraTheme) -> SquircleStyle {
+        let p = theme.palette;
+        let open = self.is_open();
+        let hovered = self.trigger_hovered.get();
+        let (bg, border) = if theme.is_high_contrast {
+            (
+                if open {
+                    p.surface_container_high
+                } else {
+                    p.surface
+                },
+                Some((if open { p.primary } else { p.outline }, 1.5)),
+            )
+        } else if theme.is_dark {
+            let fill_a = if open {
+                0.115
+            } else if hovered {
+                0.088
+            } else {
+                0.062
+            };
+            (
+                hsla(0.0, 0.0, 1.0, fill_a),
+                open.then_some((hsla(0.0, 0.0, 1.0, 0.14), 1.0)),
+            )
+        } else {
+            let fill_a = if open {
+                0.095
+            } else if hovered {
+                0.072
+            } else {
+                0.052
+            };
+            (
+                hsla(0.0, 0.0, 0.0, fill_a),
+                open.then_some((hsla(0.0, 0.0, 0.0, 0.12), 1.0)),
+            )
+        };
+        let mut style = SquircleStyle::filled(theme.scaled(11.0), bg);
+        if let Some((bc, bw)) = border {
+            style = style.with_border(bc, px(bw));
+        }
+        style
+    }
+
+    fn render_trigger(
+        &self,
+        theme: &SkraTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = theme.palette;
+        let style = self.trigger_surface_style(theme);
+        let icon = match self.kind {
+            MenuTriggerKind::Dropdown => UiIcon::ChevronDown,
+            MenuTriggerKind::Select => UiIcon::ChevronsUpDown,
+        };
+        let show_focus = self.trigger_focus.is_focused(window) && window.last_input_was_keyboard();
+        let hov = Rc::clone(&self.trigger_hovered);
+        let bounds_sink = Rc::clone(&self.trigger_bounds);
+
+        let is_open_now = self.is_open();
+        let mut trigger = div()
+            .id(ElementId::from(SharedString::from(format!(
+                "{}-trigger",
+                self.id
+            ))))
+            .relative()
+            .h(theme.scaled(36.0))
+            .min_w(theme.scaled(168.0))
+            .px(theme.scaled(13.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(theme.scaled(10.0))
+            .child(squircle_canvas(style).absolute().inset_0().size_full())
+            .child(
+                div()
+                    .text_size(theme.scaled(14.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.on_surface)
+                    .child(self.resolved_trigger_label()),
+            )
+            .child(render_icon(
+                icon,
+                theme.scaled(15.0),
+                1.75,
+                p.on_surface_variant,
+            ))
+            .track_focus(&self.trigger_focus)
+            .on_prepaint(move |b, window, _cx| {
+                if bounds_sink.get() != b {
+                    bounds_sink.set(b);
+                    if is_open_now {
+                        window.on_next_frame(|w, _cx| w.refresh());
+                    }
+                }
+            })
+            .on_hover(move |is_hov, window, _cx| {
+                hov.set(*is_hov);
+                window.refresh();
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_from_pointer_down(ev.position, window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "enter" | "space" | "down" => {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.open_latched(window, cx);
+                    }
+                    "up" => {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.open_latched_at_end(window, cx);
+                    }
+                    _ => {}
+                }
+            }));
+
+        if show_focus {
+            trigger = trigger.child(focus_ring_overlay(theme, 11.0, false));
+        }
+        trigger
+    }
+
+    fn build_animated_page(&self, theme: &SkraTheme, cx: &mut Context<Self>) -> AnyElement {
+        let (back_title, page_items) = self.current_page();
+        let mut list = v_flex().w_full().p(theme.scaled(5.0));
+        if let Some(title) = back_title {
+            list = list.child(self.render_morph_back_header(theme, title, cx));
+        }
+        let has_leading = page_items.iter().any(|it| match it {
+            MenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
+            MenuItem::Submenu { icon, .. } => icon.is_some(),
+            _ => false,
+        }) || self.kind == MenuTriggerKind::Select;
+
+        for (idx, item) in page_items.iter().enumerate() {
+            list = list.child(self.render_menu_item(theme, idx, item, has_leading, false, cx));
+        }
+
+        if self.morph_dir == MorphDirection::None || theme.reduced_motion {
+            return list.into_any_element();
+        }
+        let start_x = match self.morph_dir {
+            MorphDirection::Forward => 20.0_f32,
+            MorphDirection::Backward => -20.0_f32,
+            MorphDirection::None => 0.0,
+        };
+        list.with_animation(
+            SharedString::from(format!("{}-morph-{}", self.id, self.morph_epoch)),
+            Animation::new(Duration::from_millis(160)),
+            move |el, delta: f32| {
+                let eased = ease_out_cubic(delta);
+                el.opacity(0.15 + 0.85 * eased)
+                    .left(px(start_x * (1.0 - eased)))
+            },
+        )
+        .into_any_element()
+    }
+
+    fn render_popover(&self, theme: &SkraTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let (back_title, page_items) = self.current_page();
+        let target_h = theme.scaled(estimate_page_height(page_items, back_title.is_some()));
+        let trigger_b = self.trigger_bounds.get();
+        let min_w = f32::from(trigger_b.size.width).max(f32::from(theme.scaled(248.0)));
+        let animated_list = self.build_animated_page(theme, cx);
+
+        let scroll_body = div()
+            .id(ElementId::from(SharedString::from(format!(
+                "{}-scroll",
+                self.id
+            ))))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(animated_list);
+
+        let panel_box = squircle_box(overlay_panel_style(theme, 14.0))
+            .id(ElementId::from(SharedString::from(format!(
+                "{}-panel",
+                self.id
+            ))))
+            .min_w(px(min_w))
+            .max_w(theme.scaled(340.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .occlude()
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(Self::handle_menu_key_down))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, _cx| {
+                    this.latch_if_press_hold();
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                let in_flyout = this.flyout_idx.is_some()
+                    && this.flyout_panel_bounds.get().contains(&ev.position);
+                if this.trigger_bounds.get().contains(&ev.position) || in_flyout {
+                    return;
+                }
+                this.close(false, window, cx);
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    let in_flyout = this.flyout_idx.is_some()
+                        && this.flyout_panel_bounds.get().contains(&ev.position);
+                    if in_flyout {
+                        return;
+                    }
+                    this.handle_pointer_up_outside(ev.position, window, cx);
+                }),
+            )
+            .child(scroll_body)
+            .test_support()
+            .with_spring(
+                SharedString::from(format!("{}-panel-h", self.id)),
+                SpringAnimation::new(spatial_overlay())
+                    .to(target_h)
+                    .with_epsilon(0.25),
+                gpui_kit::Styled::h,
+            );
+
+        let reduced = theme.reduced_motion;
+        let open_dur = if reduced {
+            Duration::from_millis(REDUCED_FADE_MS)
+        } else {
+            Duration::from_millis(130)
+        };
+        let open_wrapped = div().child(panel_box).with_animation(
+            SharedString::from(format!("{}-open-{}", self.id, self.open_epoch)),
+            Animation::new(open_dur),
+            move |el, d: f32| {
+                let eased = ease_out_cubic(d);
+                let dy = if reduced { 0.0 } else { -4.0 * (1.0 - eased) };
+                el.opacity(0.15 + 0.85 * eased).top(px(dy))
+            },
+        );
+
+        let mut overlay = div().child(
+            deferred(
+                anchored()
+                    .attach(trigger_b, Anchor::BottomLeft)
+                    .anchor(Anchor::TopLeft)
+                    .offset(point(px(0.0), theme.scaled(6.0)))
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(open_wrapped),
+            )
+            .with_priority(10),
+        );
+        if let Some(sub_items) = self.flyout_items() {
+            overlay = overlay.child(self.render_flyout_panel(theme, sub_items, cx));
+        }
+        overlay
+    }
+
+    fn render_morph_back_header(
+        &self,
+        theme: &SkraTheme,
+        title: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = theme.palette;
+        let sep_color = if theme.is_dark {
+            hsla(0.0, 0.0, 1.0, 0.08)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.07)
+        };
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .id(ElementId::from(SharedString::from(format!(
+                        "{}-morph-back",
+                        self.id
+                    ))))
+                    .w_full()
+                    .h(theme.scaled(32.0))
+                    .px(theme.scaled(8.0))
+                    .items_center()
+                    .gap(theme.scaled(6.0))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            this.pop_morph(cx);
+                        }),
+                    )
+                    .child(render_icon(
+                        UiIcon::ChevronLeft,
+                        theme.scaled(14.0),
+                        1.85,
+                        p.on_surface_variant,
+                    ))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(theme.scaled(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child(title.clone()),
+                    )
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my(theme.scaled(2.0))
+                    .bg(sep_color),
+            )
+    }
+
+    fn render_flyout_panel(
+        &self,
+        theme: &SkraTheme,
+        sub_items: &[MenuItem],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fly_idx = self.flyout_idx.unwrap_or(0);
+        let row_b = self
+            .flyout_row_bounds
+            .borrow()
+            .get(&fly_idx)
+            .copied()
+            .unwrap_or_else(|| self.trigger_bounds.get());
+        let has_leading = sub_items.iter().any(|it| match it {
+            MenuItem::Action { icon, checked, .. } => icon.is_some() || *checked,
+            MenuItem::Submenu { icon, .. } => icon.is_some(),
+            _ => false,
+        });
+        let mut list = v_flex().w_full().p(theme.scaled(5.0));
+        for (idx, item) in sub_items.iter().enumerate() {
+            list = list.child(self.render_menu_item(theme, idx, item, has_leading, true, cx));
+        }
+
+        let bounds_sink = Rc::clone(&self.flyout_panel_bounds);
+        let reduced = theme.reduced_motion;
+        let dur = if reduced {
+            Duration::from_millis(REDUCED_FADE_MS)
+        } else {
+            Duration::from_millis(120)
+        };
+        let panel = squircle_box(overlay_panel_style(theme, 14.0))
+            .id(ElementId::from(SharedString::from(format!(
+                "{}-flyout",
+                self.id
+            ))))
+            .min_w(theme.scaled(196.0))
+            .max_h(theme.scaled(360.0))
+            .overflow_y_scroll()
+            .occlude()
+            .on_prepaint(move |b, _window, _cx| {
+                bounds_sink.set(b);
+            })
+            .on_hover(cx.listener(|this, is_hov, _window, _cx| {
+                if *is_hov {
+                    this.cancel_flyout_close();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, _cx| {
+                    this.latch_if_press_hold();
+                }),
+            )
+            .child(list)
+            .with_animation(
+                SharedString::from(format!("{}-fly-in-{fly_idx}", self.id)),
+                Animation::new(dur),
+                move |el, d: f32| {
+                    let eased = ease_out_cubic(d);
+                    let dx = if reduced { 0.0 } else { -4.0 * (1.0 - eased) };
+                    el.opacity(0.15 + 0.85 * eased).left(px(dx))
+                },
+            );
+
+        deferred(
+            anchored()
+                .attach(row_b, Anchor::TopRight)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(-2.0), px(-5.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(panel),
+        )
+        .with_priority(20)
+    }
+
+    fn render_menu_item(
+        &self,
+        theme: &SkraTheme,
+        idx: usize,
+        item: &MenuItem,
+        reserve_leading: bool,
+        in_flyout: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        match item {
+            MenuItem::Separator => {
+                let c = if theme.is_high_contrast {
+                    p.outline_variant
+                } else if theme.is_dark {
+                    hsla(0.0, 0.0, 1.0, 0.085)
+                } else {
+                    hsla(0.0, 0.0, 0.0, 0.075)
+                };
+                div()
+                    .w_full()
+                    .px(theme.scaled(10.0))
+                    .py(theme.scaled(5.0))
+                    .child(div().w_full().h(px(1.0)).bg(c))
+                    .into_any_element()
+            }
+            MenuItem::Header(title) => div()
+                .w_full()
+                .h(theme.scaled(24.0))
+                .px(theme.scaled(10.0))
+                .pt(theme.scaled(5.0))
+                .text_size(theme.scaled(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.on_surface_variant)
+                .child(title.clone())
+                .into_any_element(),
+            MenuItem::Action { .. } => {
+                self.render_action_row(theme, idx, item, reserve_leading, in_flyout, cx)
+            }
+            MenuItem::Submenu { .. } => {
+                self.render_submenu_row(theme, idx, item, reserve_leading, in_flyout, cx)
+            }
+        }
+    }
+
+    fn render_action_row(
+        &self,
+        theme: &SkraTheme,
+        idx: usize,
+        item: &MenuItem,
+        reserve_leading: bool,
+        in_flyout: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let MenuItem::Action {
+            id,
+            label,
+            shortcut,
+            icon,
+            tone,
+            checked,
+            disabled,
+        } = item
+        else {
+            return div().into_any_element();
+        };
+        let is_selected = *checked
+            || (self.kind == MenuTriggerKind::Select && self.selected_id.as_ref() == Some(id));
+        let active = if in_flyout {
+            self.flyout_highlighted == Some(idx)
+        } else {
+            self.highlighted == Some(idx)
+        } && !*disabled;
+
+        let fg = Self::item_fg(theme, *tone, *disabled);
+        let mut row = self.item_row_shell(theme, idx, *tone, active, in_flyout);
+        if reserve_leading {
+            let lead_icon = if is_selected {
+                Some(UiIcon::Check)
+            } else {
+                *icon
+            };
+            row = row.child(Self::render_leading_slot(theme, lead_icon, fg));
+        }
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_size(theme.scaled(14.5))
+                .font_weight(if is_selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(fg)
+                .child(label.clone()),
+        );
+        if let Some(sc) = shortcut {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .pl(theme.scaled(18.0))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(theme.scaled(12.5))
+                    .text_color(scale_alpha(theme.palette.on_surface_variant, 0.78))
+                    .child(sc.clone()),
+            );
+        }
+        if !*disabled {
+            let action_id = id.clone();
+            row = row
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                    this.on_item_pointer_move(idx, in_flyout, ev.dragging(), None, window, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, window, cx| {
+                        cx.stop_propagation();
+                        this.commit_action(&action_id, false, window, cx);
+                    }),
+                );
+        }
+        row.into_any_element()
+    }
+
+    fn render_submenu_row(
+        &self,
+        theme: &SkraTheme,
+        idx: usize,
+        item: &MenuItem,
+        reserve_leading: bool,
+        in_flyout: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let MenuItem::Submenu {
+            label,
+            icon,
+            mode,
+            disabled,
+            ..
+        } = item
+        else {
+            return div().into_any_element();
+        };
+        let active = if in_flyout {
+            self.flyout_highlighted == Some(idx)
+        } else {
+            self.highlighted == Some(idx) || self.flyout_idx == Some(idx)
+        } && !*disabled;
+        let fg = Self::item_fg(theme, MenuItemTone::Default, *disabled);
+        let mut row = self.item_row_shell(theme, idx, MenuItemTone::Default, active, in_flyout);
+        if reserve_leading {
+            row = row.child(Self::render_leading_slot(theme, *icon, fg));
+        }
+        row = row
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .pr(theme.scaled(12.0))
+                    .text_size(theme.scaled(14.5))
+                    .text_color(fg)
+                    .child(label.clone()),
+            )
+            .child(render_icon(
+                UiIcon::ChevronRight,
+                theme.scaled(14.0),
+                1.75,
+                theme.palette.on_surface_variant,
+            ));
+
+        if !*disabled && !in_flyout {
+            let sub_mode = *mode;
+            let sink = Rc::clone(&self.flyout_row_bounds);
+            let is_this_flyout_open =
+                sub_mode == SubmenuMode::Flyout && self.flyout_idx == Some(idx);
+            row = row
+                .on_prepaint(move |b, window, _cx| {
+                    if sub_mode == SubmenuMode::Flyout {
+                        let mut map = sink.borrow_mut();
+                        let prev = map.insert(idx, b);
+                        if is_this_flyout_open && prev != Some(b) {
+                            window.on_next_frame(|w, _cx| w.refresh());
+                        }
+                    }
+                })
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                    this.on_item_pointer_move(
+                        idx,
+                        false,
+                        ev.dragging(),
+                        Some(sub_mode),
+                        window,
+                        cx,
+                    );
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.latch_if_press_hold();
+                        match sub_mode {
+                            SubmenuMode::Morph => {
+                                this.push_morph(idx, cx);
+                            }
+                            SubmenuMode::Flyout => {
+                                this.open_flyout(idx, cx);
+                            }
+                        }
+                    }),
+                );
+        }
+        row.into_any_element()
+    }
+
+    fn item_fg(theme: &SkraTheme, tone: MenuItemTone, disabled: bool) -> gpui_kit::Hsla {
+        let base = match tone {
+            MenuItemTone::Default => theme.palette.on_surface,
+            MenuItemTone::Destructive => theme.palette.error,
+        };
+        if disabled {
+            scale_alpha(base, if theme.is_high_contrast { 0.55 } else { 0.42 })
+        } else {
+            base
+        }
+    }
+
+    fn item_row_shell(
+        &self,
+        theme: &SkraTheme,
+        idx: usize,
+        tone: MenuItemTone,
+        active: bool,
+        in_flyout: bool,
+    ) -> Stateful<Div> {
+        let p = theme.palette;
+        let bg = if !active {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        } else if theme.is_high_contrast {
+            p.surface_container_highest
+        } else if tone == MenuItemTone::Destructive {
+            if theme.is_dark {
+                scale_alpha(p.error, 0.14)
+            } else {
+                scale_alpha(p.error, 0.10)
+            }
+        } else if theme.is_dark {
+            hsla(0.0, 0.0, 1.0, 0.092)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.062)
+        };
+
+        let mut style = SquircleStyle::filled(theme.scaled(9.0), bg);
+        if active && theme.is_high_contrast {
+            style = style.with_border(p.outline, px(1.0));
+        }
+
+        let item_id = if in_flyout {
+            format!("{}-fly-item-{idx}", self.id)
+        } else {
+            format!("{}-item-{idx}", self.id)
+        };
+
+        squircle_box(style)
+            .id(ElementId::from(SharedString::from(item_id)))
+            .w_full()
+            .h(theme.scaled(32.0))
+            .px(theme.scaled(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(theme.scaled(9.0))
+    }
+
+    fn render_leading_slot(theme: &SkraTheme, icon: Option<UiIcon>, color: gpui_kit::Hsla) -> Div {
+        let slot = div()
+            .w(theme.scaled(16.0))
+            .h(theme.scaled(16.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center();
+        match icon {
+            Some(ic) => slot.child(render_icon(ic, theme.scaled(14.5), 2.0, color)),
+            None => slot,
+        }
+    }
+
+    fn on_item_pointer_move(
+        &mut self,
+        idx: usize,
+        in_flyout: bool,
+        dragging: bool,
+        submenu_mode: Option<SubmenuMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dragging
+            && let OpenGesture::PressHold {
+                ref mut entered_item,
+                ..
+            } = self.gesture
+        {
+            *entered_item = true;
+        }
+        let mut changed = false;
+        if in_flyout {
+            self.cancel_flyout_close();
+            if self.flyout_highlighted != Some(idx) {
+                self.flyout_highlighted = Some(idx);
+                changed = true;
+            }
+        } else {
+            if self.highlighted != Some(idx) {
+                self.highlighted = Some(idx);
+                changed = true;
+            }
+            if submenu_mode == Some(SubmenuMode::Flyout) {
+                self.open_flyout(idx, cx);
+                return;
+            } else if self.flyout_idx.is_some() {
+                self.schedule_flyout_close(window, cx);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_menu_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev.keystroke.key.as_str() {
+            "escape" => {
+                if self.handle_escape(window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }
+            "tab" => {
+                self.close(true, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+            }
+            "home" => {
+                if let Some(sub) = self.flyout_items() {
+                    self.flyout_highlighted = first_interactive_index(sub);
+                } else {
+                    self.highlighted = first_interactive_index(self.current_page_items());
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+            }
+            "end" => {
+                if let Some(sub) = self.flyout_items() {
+                    self.flyout_highlighted = last_interactive_index(sub);
+                } else {
+                    self.highlighted = last_interactive_index(self.current_page_items());
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+            }
+            "down" | "up" => {
+                let delta = if ev.keystroke.key == "down" { 1 } else { -1 };
+                if let Some(sub) = self.flyout_items() {
+                    self.flyout_highlighted =
+                        step_interactive_index(sub, self.flyout_highlighted, delta);
+                } else {
+                    self.highlighted =
+                        step_interactive_index(self.current_page_items(), self.highlighted, delta);
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+            }
+            "right" => {
+                if self.flyout_idx.is_none()
+                    && let Some(idx) = self.highlighted
+                    && let Some(MenuItem::Submenu {
+                        mode,
+                        disabled: false,
+                        ..
+                    }) = self.current_page_items().get(idx).cloned()
+                {
+                    match mode {
+                        SubmenuMode::Flyout => self.open_flyout(idx, cx),
+                        SubmenuMode::Morph => {
+                            self.push_morph(idx, cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }
+            "left" | "backspace" => {
+                if self.flyout_idx.is_some() {
+                    self.clear_flyout();
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    cx.notify();
+                } else if self.pop_morph(cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }
+            "enter" | "space" => {
+                cx.stop_propagation();
+                window.prevent_default();
+                self.activate_highlighted(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sub) = self.flyout_items()
+            && let Some(idx) = self.flyout_highlighted
+            && let Some(MenuItem::Action {
+                id,
+                disabled: false,
+                ..
+            }) = sub.get(idx).cloned()
+        {
+            self.commit_action(&id, true, window, cx);
+            return;
+        }
+
+        if let Some(idx) = self.highlighted {
+            match self.current_page_items().get(idx).cloned() {
+                Some(MenuItem::Action {
+                    id,
+                    disabled: false,
+                    ..
+                }) => self.commit_action(&id, true, window, cx),
+                Some(MenuItem::Submenu {
+                    mode: SubmenuMode::Morph,
+                    disabled: false,
+                    ..
+                }) => {
+                    self.push_morph(idx, cx);
+                }
+                Some(MenuItem::Submenu {
+                    mode: SubmenuMode::Flyout,
+                    disabled: false,
+                    ..
+                }) => self.open_flyout(idx, cx),
+                _ => {}
+            }
+        }
+    }
+}

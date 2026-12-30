@@ -52,6 +52,16 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
     println!("==> [Desktop] Checking formatting (rustfmt)");
     run_cargo_in_dir(&desktop_dir, &["fmt", "--all", "--", "--check"])?;
 
+    println!("==> [Desktop] Checking production binaries without dev/test-support features");
+    let mut prod_check_args = vec!["check", "--lib", "--bins"];
+    if in_ci {
+        prod_check_args.push("--locked");
+    }
+    if offline {
+        prod_check_args.push("--offline");
+    }
+    run_cargo_in_dir(&desktop_dir, &prod_check_args)?;
+
     println!("==> [Desktop] Running Clippy (-D warnings)");
     let mut clippy_args = vec!["clippy", "--all-targets"];
     if in_ci {
@@ -90,11 +100,24 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
     }
     run_cargo_in_dir(&desktop_dir, &test_args)?;
 
-    let skip_supply_chain = env::var_os("SKRA_SKIP_SUPPLY_CHAIN").is_some();
+    run_desktop_supply_chain_checks(root, &desktop_dir, in_ci, offline)?;
 
-    if skip_supply_chain {
+    println!("==> [Desktop] All checks passed.");
+    Ok(())
+}
+
+fn run_desktop_supply_chain_checks(
+    root: &Path,
+    desktop_dir: &Path,
+    in_ci: bool,
+    offline: bool,
+) -> Result<(), String> {
+    if env::var_os("SKRA_SKIP_SUPPLY_CHAIN").is_some() {
         println!("==> [Desktop] Skipping cargo-deny/cargo-audit (SKRA_SKIP_SUPPLY_CHAIN set)");
-    } else if has_cargo_subcommand("deny") {
+        return Ok(());
+    }
+
+    if has_cargo_subcommand("deny") {
         println!("==> [Desktop] Running cargo-deny against root deny.toml");
         let deny_cfg = root.join("deny.toml");
         let deny_cfg_str = deny_cfg.to_string_lossy().into_owned();
@@ -102,7 +125,7 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
         if offline {
             deny_args.push("--offline");
         }
-        run_cargo_in_dir(&desktop_dir, &deny_args)?;
+        run_cargo_in_dir(desktop_dir, &deny_args)?;
     } else if in_ci {
         return Err(
             "cargo-deny is required in CI (install via `cargo install --locked cargo-deny`)"
@@ -112,14 +135,12 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
         println!("==> [Desktop] Skipping cargo-deny (not installed locally)");
     }
 
-    if skip_supply_chain {
-        // Already logged above.
-    } else if has_cargo_subcommand("audit") {
+    if has_cargo_subcommand("audit") {
         if offline {
             println!("==> [Desktop] Skipping cargo-audit (CARGO_NET_OFFLINE is set)");
         } else {
             println!("==> [Desktop] Running cargo-audit");
-            run_cargo_in_dir(&desktop_dir, &["audit"])?;
+            run_cargo_in_dir(desktop_dir, &["audit"])?;
         }
     } else if in_ci {
         return Err(
@@ -130,7 +151,6 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
         println!("==> [Desktop] Skipping cargo-audit (not installed locally)");
     }
 
-    println!("==> [Desktop] All checks passed.");
     Ok(())
 }
 

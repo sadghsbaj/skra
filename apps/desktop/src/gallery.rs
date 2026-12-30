@@ -17,21 +17,25 @@
 //!   is reserved for primary CTA buttons.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowControlArea,
-    div, hsla, px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    WindowControlArea, div, hsla, px,
 };
 
+use crate::gallery_components::LabComponentsState;
 use crate::prefs::os::{OsSignals, PortalSignals, ResolvedWindowChrome};
 use crate::prefs::{
     AppPreferences, AppearancePref, ContrastPref, MotionPref, UiScale, WindowBackdropPref,
 };
 use crate::theme::SkraTheme;
 use crate::theme::palette::generated::breakpoints;
-use crate::theme::squircle::{SquircleStyle, squircle_box};
+use crate::theme::squircle::{ShadowElevation, SquircleStyle, squircle_box};
+use crate::ui::segmented::{SegmentedItem, SegmentedProps, SegmentedSize, segmented_control};
+use crate::ui::toast::{ToastSeverity, ToastSpec};
 
 /// Selectable sections in the Design Lab sidebar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,11 +49,44 @@ pub enum LabSection {
     Colors,
     /// Live tactile spring physics demos & OS environment readout.
     Motion,
+    /// Button variants, sizes, icons, disabled states, and `CloseButton` controls.
+    Buttons,
+    /// `SegmentedControl`, tri-state Checkbox, stretched Switch, and Slider.
+    Controls,
+    /// Recessed `TextInput` with native IME, clear button, and validate-on-commit pulse.
+    Inputs,
+    /// `DropdownMenu`, Select, Flyout Submenu, and Morph Submenu.
+    Menus,
+    /// Warm-group Tooltips and calm bottom-right Toast queue.
+    Feedback,
 }
 
 impl LabSection {
-    /// Ordered navigation tabs shown in the Lab sidebar.
-    pub const ALL: [Self; 4] = [Self::Surfaces, Self::Typography, Self::Colors, Self::Motion];
+    /// Foundation navigation tabs.
+    pub const FOUNDATIONS: [Self; 4] =
+        [Self::Surfaces, Self::Typography, Self::Colors, Self::Motion];
+
+    /// Interactive component workbench tabs.
+    pub const COMPONENTS: [Self; 5] = [
+        Self::Buttons,
+        Self::Controls,
+        Self::Inputs,
+        Self::Menus,
+        Self::Feedback,
+    ];
+
+    /// Ordered navigation tabs shown in the Lab sidebar / narrow header.
+    pub const ALL: [Self; 9] = [
+        Self::Surfaces,
+        Self::Typography,
+        Self::Colors,
+        Self::Motion,
+        Self::Buttons,
+        Self::Controls,
+        Self::Inputs,
+        Self::Menus,
+        Self::Feedback,
+    ];
 
     /// English display label shown in the sidebar.
     #[must_use]
@@ -59,6 +96,11 @@ impl LabSection {
             Self::Typography => "Typography",
             Self::Colors => "Colors",
             Self::Motion => "Motion",
+            Self::Buttons => "Buttons",
+            Self::Controls => "Controls",
+            Self::Inputs => "Inputs",
+            Self::Menus => "Menus",
+            Self::Feedback => "Feedback",
         }
     }
 
@@ -70,11 +112,16 @@ impl LabSection {
             Self::Typography => "nav-lab-typography",
             Self::Colors => "nav-lab-colors",
             Self::Motion => "nav-lab-motion",
+            Self::Buttons => "nav-lab-buttons",
+            Self::Controls => "nav-lab-controls",
+            Self::Inputs => "nav-lab-inputs",
+            Self::Menus => "nav-lab-menus",
+            Self::Feedback => "nav-lab-feedback",
         }
     }
 }
 
-/// Focused M5.1 Design Lab view.
+/// Focused M5.1 / M5.1b Design Lab view.
 pub struct GalleryFoundationView {
     pub(crate) prefs: AppPreferences,
     pub(crate) os_signals: OsSignals,
@@ -83,7 +130,8 @@ pub struct GalleryFoundationView {
     pub(crate) active_section: LabSection,
     pub(crate) spring_slot: usize,
     pub(crate) drawer_expanded: bool,
-    _appearance_sub: Subscription,
+    pub(crate) lab: LabComponentsState,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl GalleryFoundationView {
@@ -103,9 +151,73 @@ impl GalleryFoundationView {
             Some(cx),
         );
         theme.apply_to_gpui(Some(window), cx);
-        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
-            this.recompute_theme(window, cx);
+        let lab = LabComponentsState::new(window, cx);
+
+        let weak_sel = cx.entity().downgrade();
+        let toast_for_sel = lab.toast_host.clone();
+        lab.select_view.update(cx, |ctrl, _| {
+            ctrl.set_on_select(Rc::new(move |id, window, cx| {
+                let _ = weak_sel.update(cx, |this, cx| {
+                    this.lab.last_menu_action = SharedString::from(format!("select:{id}"));
+                    cx.notify();
+                });
+                toast_for_sel.update(cx, |h, cx| {
+                    h.push(
+                        ToastSpec {
+                            title: format!("View switched to {id}").into(),
+                            description: None,
+                            severity: ToastSeverity::Info,
+                            dedupe_key: Some("view-switch".into()),
+                            action: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }));
         });
+
+        let weak_dd = cx.entity().downgrade();
+        let toast_for_dd = lab.toast_host.clone();
+        lab.dropdown_actions.update(cx, |ctrl, _| {
+            ctrl.set_on_select(Rc::new(move |id, window, cx| {
+                let _ = weak_dd.update(cx, |this, cx| {
+                    this.lab.last_menu_action = SharedString::from(format!("action:{id}"));
+                    cx.notify();
+                });
+                let sev = if id.as_ref() == "delete" {
+                    ToastSeverity::Warning
+                } else {
+                    ToastSeverity::Success
+                };
+                toast_for_dd.update(cx, |h, cx| {
+                    h.push(
+                        ToastSpec {
+                            title: format!("Executed {id}").into(),
+                            description: None,
+                            severity: sev,
+                            dedupe_key: None,
+                            action: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }));
+        });
+
+        let mut subs = vec![
+            cx.observe_window_appearance(window, |this, window, cx| {
+                this.recompute_theme(window, cx);
+            }),
+            cx.observe(&lab.toast_host, |_, _, cx| cx.notify()),
+            cx.observe(&lab.select_view, |_, _, cx| cx.notify()),
+            cx.observe(&lab.dropdown_actions, |_, _, cx| cx.notify()),
+        ];
+        for tt in &lab.tooltips {
+            subs.push(cx.observe(tt, |_, _, cx| cx.notify()));
+        }
+
         Self {
             prefs,
             os_signals,
@@ -114,8 +226,69 @@ impl GalleryFoundationView {
             active_section: LabSection::Surfaces,
             spring_slot: 0,
             drawer_expanded: false,
-            _appearance_sub: appearance_sub,
+            lab,
+            _subscriptions: subs,
         }
+    }
+
+    /// Opens the demo dropdown menu (optionally drilling into the Morph submenu) for
+    /// deterministic headless preview captures and tests.
+    pub fn prepare_menu_preview(
+        &mut self,
+        morph_into_folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = LabSection::Menus;
+        self.lab.dropdown_actions.update(cx, |ctrl, cx| {
+            ctrl.open_latched(window, cx);
+            if morph_into_folder {
+                let _ = ctrl.push_morph(3, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Shows a visible tooltip and sample toasts for deterministic headless preview captures.
+    pub fn prepare_feedback_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_section = LabSection::Feedback;
+        self.lab.tooltips[0].update(cx, |tt, cx| tt.force_visible(true, cx));
+        self.lab.toast_host.update(cx, |host, cx| {
+            host.push(
+                ToastSpec {
+                    title: "Changes saved".into(),
+                    description: Some("3 records updated locally.".into()),
+                    severity: ToastSeverity::Success,
+                    dedupe_key: None,
+                    action: None,
+                },
+                window,
+                cx,
+            );
+            host.push(
+                ToastSpec {
+                    title: "Record moved to trash".into(),
+                    description: Some("Invoice #2026-042".into()),
+                    severity: ToastSeverity::Neutral,
+                    dedupe_key: None,
+                    action: Some(crate::ui::toast::ToastAction {
+                        label: "Undo".into(),
+                        on_trigger: Rc::new(|_, _| {}),
+                    }),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    /// Triggers the validate-on-commit error state on the Inputs tab for preview verification.
+    pub fn prepare_inputs_error_preview(&mut self, cx: &mut Context<Self>) {
+        self.active_section = LabSection::Inputs;
+        self.lab.email_error = Some("Enter a valid email address.".into());
+        self.lab.input_ui[2].trigger_error_pulse();
+        cx.notify();
     }
 
     /// Switches the active Design Lab tab.
@@ -300,7 +473,8 @@ impl GalleryFoundationView {
         } else if self.theme.is_dark {
             SquircleStyle::filled(radius, hsla(0.0, 0.0, 1.0, 0.12))
         } else {
-            SquircleStyle::filled(radius, p.surface_bright).with_shadow(hsla(0.0, 0.0, 0.0, 0.05))
+            SquircleStyle::filled(radius, p.surface_bright)
+                .with_elevation_shadow(ShadowElevation::Micro, hsla(0.0, 0.0, 0.0, 0.12))
         }
     }
 
@@ -400,51 +574,79 @@ impl GalleryFoundationView {
         }
     }
 
+    fn render_sidebar_nav_item(
+        &self,
+        section: LabSection,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.theme.palette;
+        let active = self.active_section == section;
+        let fill = if active {
+            if self.theme.is_high_contrast {
+                p.surface_container_highest
+            } else if self.theme.is_dark {
+                hsla(0.0, 0.0, 1.0, 0.085)
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.060)
+            }
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        };
+        let fg = if active {
+            p.on_surface
+        } else {
+            p.on_surface_variant
+        };
+        let mut style = SquircleStyle::filled(self.theme.scaled(11.0), fill);
+        if active && self.theme.is_high_contrast {
+            style = style.with_border(p.outline, px(1.0));
+        }
+
+        squircle_box(style)
+            .id(section.id())
+            .w_full()
+            .px(self.theme.scaled(12.0))
+            .py(self.theme.scaled(8.0))
+            .text_size(self.theme.scaled(14.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.set_section(section, cx);
+            }))
+            .child(section.label())
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.theme.palette;
-        let nav_items = LabSection::ALL.into_iter().map(|section| {
-            let active = self.active_section == section;
-            let fill = if active {
-                if self.theme.is_high_contrast {
-                    p.surface_container_highest
-                } else if self.theme.is_dark {
-                    hsla(0.0, 0.0, 1.0, 0.085)
-                } else {
-                    hsla(0.0, 0.0, 0.0, 0.060)
-                }
-            } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
-            };
-            let fg = if active {
-                p.on_surface
-            } else {
-                p.on_surface_variant
-            };
-            let mut style = SquircleStyle::filled(self.theme.scaled(12.0), fill);
-            if active && self.theme.is_high_contrast {
-                style = style.with_border(p.outline, px(1.0));
-            }
+        let group_label = |title: &'static str| {
+            div()
+                .px(self.theme.scaled(12.0))
+                .pb(self.theme.scaled(4.0))
+                .text_size(self.theme.scaled(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.on_surface_variant)
+                .child(title)
+        };
 
-            squircle_box(style)
-                .id(section.id())
-                .w_full()
-                .px(self.theme.scaled(14.0))
-                .py(self.theme.scaled(10.0))
-                .text_size(self.theme.scaled(15.0))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(fg)
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.set_section(section, cx);
-                }))
-                .child(section.label())
-        });
+        let mut foundations = v_flex()
+            .w_full()
+            .gap(self.theme.scaled(2.0))
+            .child(group_label("Foundations"));
+        for sec in LabSection::FOUNDATIONS {
+            foundations = foundations.child(self.render_sidebar_nav_item(sec, cx));
+        }
+        let mut components = v_flex()
+            .w_full()
+            .gap(self.theme.scaled(2.0))
+            .child(group_label("Components"));
+        for sec in LabSection::COMPONENTS {
+            components = components.child(self.render_sidebar_nav_item(sec, cx));
+        }
 
-        // Unified shell sidebar: shares the exact calm window shell ground (zero hard color
-        // slab, zero floating rounded card, zero vertical divider line).
         div()
             .w(self.theme.scaled(220.0))
             .flex_shrink_0()
@@ -455,10 +657,10 @@ impl GalleryFoundationView {
                 v_flex()
                     .w_full()
                     .h_full()
-                    .gap(self.theme.scaled(20.0))
+                    .gap(self.theme.scaled(18.0))
                     .child(
                         v_flex()
-                            .px(self.theme.scaled(10.0))
+                            .px(self.theme.scaled(12.0))
                             .gap(self.theme.scaled(2.0))
                             .child(
                                 div()
@@ -469,17 +671,13 @@ impl GalleryFoundationView {
                             )
                             .child(
                                 div()
-                                    .text_size(self.theme.scaled(13.5))
+                                    .text_size(self.theme.scaled(13.0))
                                     .text_color(p.on_surface_variant)
                                     .child("Design Lab"),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(self.theme.scaled(4.0))
-                            .children(nav_items),
-                    ),
+                    .child(foundations)
+                    .child(components),
             )
     }
 
@@ -497,7 +695,7 @@ impl GalleryFoundationView {
         track
     }
 
-    fn control_block(&self, title: &'static str, track: Div) -> Div {
+    fn control_block(&self, title: &'static str, control: impl IntoElement) -> Div {
         h_flex()
             .items_center()
             .gap(self.theme.scaled(8.0))
@@ -508,121 +706,165 @@ impl GalleryFoundationView {
                     .text_color(self.theme.palette.on_surface_variant)
                     .child(title),
             )
-            .child(track)
+            .child(control)
     }
 
-    fn render_mode_track(&self, cx: &mut Context<Self>) -> Div {
-        self.seg_track()
-            .child(self.seg_button(
-                "btn-gallery-light",
-                "Light",
-                !self.theme.is_dark,
-                |this, w, cx| this.set_appearance(AppearancePref::Light, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-dark",
-                "Dark",
-                self.theme.is_dark,
-                |this, w, cx| this.set_appearance(AppearancePref::Dark, w, cx),
-                cx,
-            ))
+    fn render_mode_track(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = [
+            SegmentedItem::new("btn-gallery-light", "Light"),
+            SegmentedItem::new("btn-gallery-dark", "Dark"),
+        ];
+        let weak = cx.entity().downgrade();
+        segmented_control(
+            &self.theme,
+            SegmentedProps {
+                id_prefix: "top-mode",
+                size: SegmentedSize::Sm,
+                items: &items,
+                selected: usize::from(self.theme.is_dark),
+                focus_handle: None,
+            },
+            &self.lab.mode_seg,
+            window,
+            move |idx, window, cx| {
+                let pref = if idx == 0 {
+                    AppearancePref::Light
+                } else {
+                    AppearancePref::Dark
+                };
+                let _ = weak.update(cx, |this, cx| this.set_appearance(pref, window, cx));
+            },
+        )
     }
 
-    fn render_contrast_track(&self, cx: &mut Context<Self>) -> Div {
-        self.seg_track()
-            .child(self.seg_button(
-                "btn-gallery-contrast-std",
-                "Standard",
-                !self.theme.is_high_contrast,
-                |this, w, cx| this.set_contrast(ContrastPref::Standard, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-contrast-hc",
-                "High",
-                self.theme.is_high_contrast,
-                |this, w, cx| this.set_contrast(ContrastPref::High, w, cx),
-                cx,
-            ))
+    fn render_contrast_track(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = [
+            SegmentedItem::new("btn-gallery-contrast-std", "Standard"),
+            SegmentedItem::new("btn-gallery-contrast-hc", "High"),
+        ];
+        let weak = cx.entity().downgrade();
+        segmented_control(
+            &self.theme,
+            SegmentedProps {
+                id_prefix: "top-contrast",
+                size: SegmentedSize::Sm,
+                items: &items,
+                selected: usize::from(self.theme.is_high_contrast),
+                focus_handle: None,
+            },
+            &self.lab.contrast_seg,
+            window,
+            move |idx, window, cx| {
+                let pref = if idx == 0 {
+                    ContrastPref::Standard
+                } else {
+                    ContrastPref::High
+                };
+                let _ = weak.update(cx, |this, cx| this.set_contrast(pref, window, cx));
+            },
+        )
     }
 
-    fn render_scale_track(&self, cx: &mut Context<Self>) -> Div {
-        self.seg_track()
-            .child(self.seg_button(
-                "btn-gallery-scale-85",
-                "85%",
-                self.prefs.ui_scale == UiScale::Pct85,
-                |this, w, cx| this.set_scale(UiScale::Pct85, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-scale-100",
-                "100%",
-                matches!(self.prefs.ui_scale, UiScale::System | UiScale::Pct100),
-                |this, w, cx| this.set_scale(UiScale::Pct100, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-scale-110",
-                "110%",
-                self.prefs.ui_scale == UiScale::Pct110,
-                |this, w, cx| this.set_scale(UiScale::Pct110, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-scale-125",
-                "125%",
-                self.prefs.ui_scale == UiScale::Pct125,
-                |this, w, cx| this.set_scale(UiScale::Pct125, w, cx),
-                cx,
-            ))
+    fn render_scale_track(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = [
+            SegmentedItem::new("btn-gallery-scale-85", "85%"),
+            SegmentedItem::new("btn-gallery-scale-100", "100%"),
+            SegmentedItem::new("btn-gallery-scale-110", "110%"),
+            SegmentedItem::new("btn-gallery-scale-125", "125%"),
+        ];
+        let sel = match self.prefs.ui_scale {
+            UiScale::Pct85 => 0,
+            UiScale::Pct110 => 2,
+            UiScale::Pct125 => 3,
+            UiScale::System | UiScale::Pct90 | UiScale::Pct100 => 1,
+        };
+        let weak = cx.entity().downgrade();
+        segmented_control(
+            &self.theme,
+            SegmentedProps {
+                id_prefix: "top-scale",
+                size: SegmentedSize::Sm,
+                items: &items,
+                selected: sel,
+                focus_handle: None,
+            },
+            &self.lab.scale_seg,
+            window,
+            move |idx, window, cx| {
+                let pref = match idx {
+                    0 => UiScale::Pct85,
+                    2 => UiScale::Pct110,
+                    3 => UiScale::Pct125,
+                    _ => UiScale::Pct100,
+                };
+                let _ = weak.update(cx, |this, cx| this.set_scale(pref, window, cx));
+            },
+        )
     }
 
-    fn render_motion_track(&self, cx: &mut Context<Self>) -> Div {
-        self.seg_track()
-            .child(self.seg_button(
-                "btn-gallery-motion-full",
-                "Full",
-                !self.theme.reduced_motion,
-                |this, w, cx| this.set_motion(MotionPref::Full, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-motion-reduced",
-                "Reduced",
-                self.theme.reduced_motion,
-                |this, w, cx| this.set_motion(MotionPref::Reduced, w, cx),
-                cx,
-            ))
+    fn render_motion_track(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = [
+            SegmentedItem::new("btn-gallery-motion-full", "Full"),
+            SegmentedItem::new("btn-gallery-motion-reduced", "Reduced"),
+        ];
+        let weak = cx.entity().downgrade();
+        segmented_control(
+            &self.theme,
+            SegmentedProps {
+                id_prefix: "top-motion",
+                size: SegmentedSize::Sm,
+                items: &items,
+                selected: usize::from(self.theme.reduced_motion),
+                focus_handle: None,
+            },
+            &self.lab.motion_seg,
+            window,
+            move |idx, window, cx| {
+                let pref = if idx == 0 {
+                    MotionPref::Full
+                } else {
+                    MotionPref::Reduced
+                };
+                let _ = weak.update(cx, |this, cx| this.set_motion(pref, window, cx));
+            },
+        )
     }
 
-    fn render_backdrop_track(&self, cx: &mut Context<Self>) -> Div {
-        self.seg_track()
-            .child(self.seg_button(
-                "btn-gallery-backdrop-solid",
-                "Solid",
-                self.theme.backdrop == WindowBackdropPref::Solid,
-                |this, w, cx| this.set_backdrop(WindowBackdropPref::Solid, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-backdrop-sidebar",
-                "Sidebar",
-                self.theme.backdrop == WindowBackdropPref::Sidebar,
-                |this, w, cx| this.set_backdrop(WindowBackdropPref::Sidebar, w, cx),
-                cx,
-            ))
-            .child(self.seg_button(
-                "btn-gallery-backdrop-full",
-                "Window",
-                self.theme.backdrop == WindowBackdropPref::FullWindow,
-                |this, w, cx| this.set_backdrop(WindowBackdropPref::FullWindow, w, cx),
-                cx,
-            ))
+    fn render_backdrop_track(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = [
+            SegmentedItem::new("btn-gallery-backdrop-solid", "Solid"),
+            SegmentedItem::new("btn-gallery-backdrop-sidebar", "Sidebar"),
+            SegmentedItem::new("btn-gallery-backdrop-full", "Window"),
+        ];
+        let sel = match self.theme.backdrop {
+            WindowBackdropPref::Solid => 0,
+            WindowBackdropPref::Sidebar => 1,
+            WindowBackdropPref::FullWindow => 2,
+        };
+        let weak = cx.entity().downgrade();
+        segmented_control(
+            &self.theme,
+            SegmentedProps {
+                id_prefix: "top-backdrop",
+                size: SegmentedSize::Sm,
+                items: &items,
+                selected: sel,
+                focus_handle: None,
+            },
+            &self.lab.backdrop_seg,
+            window,
+            move |idx, window, cx| {
+                let pref = match idx {
+                    1 => WindowBackdropPref::Sidebar,
+                    2 => WindowBackdropPref::FullWindow,
+                    _ => WindowBackdropPref::Solid,
+                };
+                let _ = weak.update(cx, |this, cx| this.set_backdrop(pref, window, cx));
+            },
+        )
     }
 
-    fn render_global_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_global_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = div()
             .w_full()
             .px(self.theme.scaled(28.0))
@@ -637,11 +879,11 @@ impl GalleryFoundationView {
                 .items_center()
                 .gap_x(self.theme.scaled(20.0))
                 .gap_y(self.theme.scaled(10.0))
-                .child(self.control_block("Mode", self.render_mode_track(cx)))
-                .child(self.control_block("Contrast", self.render_contrast_track(cx)))
-                .child(self.control_block("Scale", self.render_scale_track(cx)))
-                .child(self.control_block("Motion", self.render_motion_track(cx)))
-                .child(self.control_block("Backdrop", self.render_backdrop_track(cx))),
+                .child(self.control_block("Mode", self.render_mode_track(window, cx)))
+                .child(self.control_block("Contrast", self.render_contrast_track(window, cx)))
+                .child(self.control_block("Scale", self.render_scale_track(window, cx)))
+                .child(self.control_block("Motion", self.render_motion_track(window, cx)))
+                .child(self.control_block("Backdrop", self.render_backdrop_track(window, cx))),
         )
     }
 }
@@ -667,15 +909,21 @@ impl Render for GalleryFoundationView {
                     .max_w(self.theme.scaled(840.0))
                     .gap(self.theme.scaled(28.0))
                     .pb(self.theme.scaled(28.0))
-                    .child(self.render_active_section(cx)),
+                    .child(self.render_active_section(window, cx)),
             );
 
         let workspace = self.workspace_frame().flex_1().min_w_0().h_full().child(
             v_flex()
                 .size_full()
-                .child(self.render_global_controls(cx))
+                .child(self.render_global_controls(window, cx))
                 .child(main_scroll),
         );
+
+        let theme_copy = self.theme.clone();
+        let toast_overlay = self
+            .lab
+            .toast_host
+            .update(cx, |host, cx| host.render_overlay(&theme_copy, window, cx));
 
         let mut root = v_flex()
             .id("gallery-root")
@@ -688,7 +936,7 @@ impl Render for GalleryFoundationView {
             root = root.child(self.render_csd_drag_bar(cx));
         }
 
-        if is_narrow {
+        let body = if is_narrow {
             root.child(
                 v_flex()
                     .flex_1()
@@ -717,6 +965,12 @@ impl Render for GalleryFoundationView {
                             .child(workspace),
                     ),
             )
+        };
+
+        if let Some(overlay) = toast_overlay {
+            body.child(overlay)
+        } else {
+            body
         }
     }
 }

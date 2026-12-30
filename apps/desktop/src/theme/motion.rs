@@ -32,8 +32,16 @@ pub const STAGGER_STEP_MS: u64 = 35;
 /// [`SpringConfig`] (`mass = 1.0`, `damping = 2 * zeta * sqrt(k)`).
 #[must_use]
 pub fn spring_from_token(token: SpringToken) -> SpringConfig {
-    let k = token.stiffness.max(1.0);
-    let zeta = token.damping_ratio.clamp(0.1, 2.0);
+    let k = if token.stiffness.is_finite() {
+        token.stiffness.clamp(1.0, 10_000.0)
+    } else {
+        300.0
+    };
+    let zeta = if token.damping_ratio.is_finite() {
+        token.damping_ratio.clamp(0.1, 2.0)
+    } else {
+        0.85
+    };
     let damping = 2.0 * zeta * k.sqrt();
     SpringConfig::new(k, damping, 1.0)
 }
@@ -50,15 +58,48 @@ pub fn spatial_fast() -> SpringConfig {
     spring_from_token(motion::spatial::FAST)
 }
 
-/// Tactile, visibly lively spring (`stiffness = 300`, `damping_ratio = 0.68`) for interactive
-/// switches, sliding pill indicators, and drawer reveals where physical momentum should feel
-/// smooth and unmistakable (automatically bypassed when `cx.reduce_motion()` is active).
+/// Tactile, visibly lively spring (`stiffness = 300`, `damping_ratio = 0.68`) for larger
+/// drawers and expressive demos (automatically bypassed when `cx.reduce_motion()` is active).
 #[must_use]
 pub fn spatial_expressive() -> SpringConfig {
     spring_from_token(SpringToken {
         stiffness: 300.0,
         damping_ratio: 0.68,
         duration_ms_fallback: 320,
+    })
+}
+
+/// Crisp precision spring (`stiffness = 560`, `damping_ratio = 0.84`, ~195 ms settle with
+/// sub-1% micro-settle) for `SegmentedControl` pills, `Switch` thumbs, `Slider` jumps, and
+/// `Checkbox` vertex morphs.
+#[must_use]
+pub fn spatial_control() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 560.0,
+        damping_ratio: 0.84,
+        duration_ms_fallback: 195,
+    })
+}
+
+/// Snappy critically-damped overlay spring (`stiffness = 640`, `damping_ratio = 0.92`, ~160 ms,
+/// zero bounce) for `DropdownMenu`, `Select`, and `Morph Submenu` height/slide transitions.
+#[must_use]
+pub fn spatial_overlay() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 640.0,
+        damping_ratio: 0.92,
+        duration_ms_fallback: 160,
+    })
+}
+
+/// Smooth stack spring (`stiffness = 460`, `damping_ratio = 0.86`, ~220 ms) for `Toast`
+/// entrance and stack reflow transitions.
+#[must_use]
+pub fn spatial_toast() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 460.0,
+        damping_ratio: 0.86,
+        duration_ms_fallback: 220,
     })
 }
 
@@ -91,6 +132,9 @@ pub const fn validation_feedback_duration(reduced_motion: bool) -> Duration {
 /// Standard `ease-out-cubic` (`1 - (1 - t)^3`) clamped to `0.0..=1.0`.
 #[must_use]
 pub fn ease_out_cubic(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
     let c = t.clamp(0.0, 1.0);
     let inv = 1.0 - c;
     1.0 - inv * inv * inv
@@ -99,6 +143,9 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 /// Crisp `ease-in-out-cubic` clamped to `0.0..=1.0`.
 #[must_use]
 pub fn ease_in_out_cubic(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
     let c = t.clamp(0.0, 1.0);
     if c < 0.5 {
         4.0 * c * c * c
@@ -116,6 +163,9 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
 ///   border with zero oscillation.
 #[must_use]
 pub fn validation_pulse_alpha(t: f32, reduced_motion: bool) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
     let c = t.clamp(0.0, 1.0);
     if reduced_motion {
         return ease_out_cubic(c);
