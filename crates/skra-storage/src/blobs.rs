@@ -18,8 +18,10 @@ use crate::catalog::{self, now_ms};
 use crate::ddl::quote_ident;
 use crate::error::StorageError;
 #[cfg(unix)]
-use crate::exchange::o_nofollow_nonblock;
-use crate::exchange::{open_regular_file_nofollow, sync_dir, verify_output_path_safe};
+use crate::safe_io::o_nofollow_nonblock;
+use crate::safe_io::{
+    open_regular_file_nofollow, strip_trailing_separators, sync_dir, verify_output_path_safe,
+};
 
 /// Threshold separating inline SQLite blobs (`< 64 KiB`) from external sharded files (`>= 64 KiB`).
 pub const INLINE_BLOB_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -423,7 +425,7 @@ pub(crate) fn export_blob_to_file(
     hash: BlobHash,
     dest_path: &Path,
 ) -> Result<BlobMeta, StorageError> {
-    let clean_dest = crate::exchange::strip_trailing_separators(dest_path);
+    let clean_dest = strip_trailing_separators(dest_path);
     let (parent, target_dest) = verify_output_path_safe(&clean_dest, Some(&paths.root))?;
     let row: Option<BlobPayloadRow> = conn
         .query_row(

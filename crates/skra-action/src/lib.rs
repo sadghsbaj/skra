@@ -10,6 +10,7 @@
 
 mod batch;
 pub mod dispatcher;
+mod dispatcher_helpers;
 pub mod envelope;
 pub mod error;
 pub mod manifest;
@@ -22,7 +23,7 @@ mod registry_meta;
 pub mod resolver;
 mod scope_guards;
 
-pub use dispatcher::ActionDispatcher;
+pub use dispatcher::{ActionDispatcher, DispatchOptions};
 pub use envelope::{
     ApiWarning, CallerContext, CallerIdentity, EffectiveScope, IdempotencyMeta, IdempotencyStatus,
     PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope, ResponseMeta, SUPPORTED_PROTOCOL_VERSIONS,

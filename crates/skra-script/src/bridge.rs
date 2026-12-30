@@ -270,30 +270,22 @@ pub(crate) fn rust_dec_bridge(
     let a = parse_d(a_raw)?;
     match op {
         "parse" => Ok(a.to_string()),
-        "abs" => Ok(Decimal::new(
-            a.mantissa()
-                .checked_abs()
-                .ok_or_else(|| Exception::throw_range(ctx, "decimal overflow on abs"))?,
-            a.scale(),
-        )
-        .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?
-        .to_string()),
-        "neg" => Ok(Decimal::new(
-            a.mantissa()
-                .checked_neg()
-                .ok_or_else(|| Exception::throw_range(ctx, "decimal overflow on neg"))?,
-            a.scale(),
-        )
-        .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?
-        .to_string()),
+        "abs" => Ok(a
+            .checked_abs()
+            .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?
+            .to_string()),
+        "neg" => Ok(a
+            .checked_neg()
+            .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?
+            .to_string()),
         "is_zero" => Ok(if a.mantissa() == 0 { "1" } else { "0" }.to_owned()),
         "round" => {
             let sc = u8::try_from(scale_i32)
                 .ok()
                 .filter(|&s| s <= MAX_DECIMAL_SCALE)
                 .ok_or_else(|| Exception::throw_range(ctx, "decimal scale out of range 0..=6"))?;
-            Ok(round_decimal_half_to_even(a, sc)
-                .map_err(|e| Exception::throw_range(ctx, &e))?
+            Ok(a.round_half_to_even(sc)
+                .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?
                 .to_string())
         }
         "add" => {
@@ -312,7 +304,9 @@ pub(crate) fn rust_dec_bridge(
         }
         "mul" => {
             let b = parse_d(b_raw)?;
-            let res = mul_decimal_exact(a, b).map_err(|e| Exception::throw_range(ctx, &e))?;
+            let res = a
+                .checked_mul(b)
+                .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?;
             Ok(res.to_string())
         }
         "div" => {
@@ -321,8 +315,9 @@ pub(crate) fn rust_dec_bridge(
                 .ok()
                 .filter(|&s| s <= MAX_DECIMAL_SCALE)
                 .ok_or_else(|| Exception::throw_range(ctx, "decimal scale out of range 0..=6"))?;
-            let res =
-                div_decimal_half_to_even(a, b, sc).map_err(|e| Exception::throw_range(ctx, &e))?;
+            let res = a
+                .checked_div(b, sc)
+                .map_err(|e| Exception::throw_range(ctx, &e.to_string()))?;
             Ok(res.to_string())
         }
         "cmp" => {
@@ -383,99 +378,8 @@ pub(crate) fn round_decimal_half_to_even(
     val: Decimal,
     target_scale: u8,
 ) -> Result<Decimal, String> {
-    if target_scale > MAX_DECIMAL_SCALE {
-        return Err(format!("scale {target_scale} exceeds {MAX_DECIMAL_SCALE}"));
-    }
-    if val.scale() <= target_scale {
-        let diff = u32::from(target_scale - val.scale());
-        let factor = 10_i128.pow(diff);
-        let mantissa = val
-            .mantissa()
-            .checked_mul(factor)
-            .ok_or_else(|| "decimal overflow".to_owned())?;
-        return Decimal::new(mantissa, target_scale).map_err(|e| e.to_string());
-    }
-    let diff = u32::from(val.scale() - target_scale);
-    let divisor = 10_i128.pow(diff);
-    let rounded = div_i128_half_to_even(val.mantissa(), divisor);
-    Decimal::new(rounded, target_scale).map_err(|e| e.to_string())
-}
-
-fn mul_decimal_exact(a: Decimal, b: Decimal) -> Result<Decimal, String> {
-    let raw_scale = a.scale().saturating_add(b.scale());
-    let prod = a
-        .mantissa()
-        .checked_mul(b.mantissa())
-        .ok_or_else(|| "decimal multiplication overflow".to_owned())?;
-    if raw_scale <= MAX_DECIMAL_SCALE {
-        Decimal::new(prod, raw_scale).map_err(|e| e.to_string())
-    } else {
-        let trim = u32::from(raw_scale - MAX_DECIMAL_SCALE);
-        let divisor = 10_i128.pow(trim);
-        let rounded = div_i128_half_to_even(prod, divisor);
-        Decimal::new(rounded, MAX_DECIMAL_SCALE).map_err(|e| e.to_string())
-    }
-}
-
-fn div_decimal_half_to_even(a: Decimal, b: Decimal, target_scale: u8) -> Result<Decimal, String> {
-    if b.mantissa() == 0 {
-        return Err("division by zero".to_owned());
-    }
-    let shift = i32::from(b.scale()) + i32::from(target_scale) - i32::from(a.scale());
-    let (num, den) = if shift >= 0 {
-        let factor = 10_i128
-            .checked_pow(u32::try_from(shift).unwrap_or(0))
-            .ok_or_else(|| "decimal division overflow".to_owned())?;
-        let n = a
-            .mantissa()
-            .checked_mul(factor)
-            .ok_or_else(|| "decimal division overflow".to_owned())?;
-        (n, b.mantissa())
-    } else {
-        let factor = 10_i128
-            .checked_pow(u32::try_from(-shift).unwrap_or(0))
-            .ok_or_else(|| "decimal division overflow".to_owned())?;
-        let d = b
-            .mantissa()
-            .checked_mul(factor)
-            .ok_or_else(|| "decimal division overflow".to_owned())?;
-        (a.mantissa(), d)
-    };
-    let (norm_num, norm_den) = if den < 0 {
-        (
-            num.checked_neg()
-                .ok_or_else(|| "decimal division overflow".to_owned())?,
-            den.checked_neg()
-                .ok_or_else(|| "decimal division overflow".to_owned())?,
-        )
-    } else {
-        (num, den)
-    };
-    let q = div_i128_half_to_even(norm_num, norm_den);
-    Decimal::new(q, target_scale).map_err(|e| e.to_string())
-}
-
-fn div_i128_half_to_even(num: i128, den: i128) -> i128 {
-    let q = num / den;
-    let r = num % den;
-    if r == 0 {
-        return q;
-    }
-    let abs_r = r.unsigned_abs();
-    let abs_d = den.unsigned_abs();
-    let doubled = abs_r.saturating_mul(2);
-    let step: i128 = if num >= 0 { 1 } else { -1 };
-    match doubled.cmp(&abs_d) {
-        core::cmp::Ordering::Greater => q + step,
-        core::cmp::Ordering::Less => q,
-        core::cmp::Ordering::Equal => {
-            if q % 2 != 0 {
-                q + step
-            } else {
-                q
-            }
-        }
-    }
+    val.round_half_to_even(target_scale)
+        .map_err(|e| e.to_string())
 }
 
 /// Converts a Skra [`CellValue`] into a QuickJS [`Value`] inside `ctx` using captured intrinsics.

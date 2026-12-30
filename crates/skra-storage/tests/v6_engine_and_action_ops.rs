@@ -256,3 +256,74 @@ fn engine_v6_bootstraps_verifies_and_supports_v6_api_names_occ_upsert_dry_run_an
     assert!(reopened.db.verify()?.ok);
     Ok(())
 }
+
+#[test]
+fn open_readonly_reads_actual_bundle_manifest_json() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let db_dir = dir.path().join("readonly_manifest.skra");
+    let db = Database::create(&db_dir, &CreateConfig::new("Original Meta Name"))?;
+    let expected_id = db.manifest().db_id;
+    let mut custom_manifest = db.manifest().clone();
+    custom_manifest.name = "Custom Manifest Display Name".to_owned();
+    custom_manifest.default_locale = "de".to_owned();
+    drop(db);
+
+    // Overwrite `<bundle>/manifest.json` with custom metadata that differs from `_skra_meta`.
+    let manifest_bytes = serde_json::to_vec_pretty(&custom_manifest)?;
+    skra_storage::safe_io::write_atomic_file(&db_dir.join("manifest.json"), &manifest_bytes)?;
+
+    // `Database::open_readonly` must read `<bundle>/manifest.json` rather than falling back to `_skra_meta`.
+    let ro = Database::open_readonly(&db_dir)?;
+    assert_eq!(ro.manifest().db_id, expected_id);
+    assert_eq!(ro.manifest().name, "Custom Manifest Display Name");
+    assert_eq!(ro.manifest().default_locale, "de");
+    Ok(())
+}
+
+#[test]
+fn data_version_watcher_detects_external_commits() -> Result<(), Box<dyn std::error::Error>> {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<skra_storage::DataVersionWatcher>();
+
+    let dir = TempDir::new()?;
+    let db_dir = dir.path().join("watcher_test.skra");
+    let db = Database::create(&db_dir, &CreateConfig::new("Watcher DB"))?;
+    let watcher = db.open_data_version_watcher()?;
+
+    // (a) Initial poll returns false; version stays stable.
+    let v0 = watcher.current_version()?;
+    assert!(!watcher.poll_changed()?);
+    assert_eq!(watcher.current_version()?, v0);
+
+    // (b) External SQLite connection writing to the same bundle triggers poll_changed() == true.
+    let ext = Database::open(&db_dir, StoragePolicy::default())?.db;
+    ext.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: None,
+        api_name: ApiName::new("notes")?,
+        display_name: DisplayName::new("Notes")?,
+        description: String::new(),
+        columns: Vec::new(),
+    })))?;
+    let v1 = watcher.current_version()?;
+    assert_ne!(
+        v1, v0,
+        "PRAGMA data_version must advance after external commit"
+    );
+    assert!(watcher.poll_changed()?);
+
+    // (c) Subsequent poll without new writes returns false.
+    assert!(!watcher.poll_changed()?);
+    assert_eq!(watcher.current_version()?, v1);
+
+    // (d) Another external write advances version and triggers poll_changed() == true again.
+    ext.execute(Command::Schema(Box::new(SchemaOp::CreateTable {
+        table_id: None,
+        api_name: ApiName::new("tags")?,
+        display_name: DisplayName::new("Tags")?,
+        description: String::new(),
+        columns: Vec::new(),
+    })))?;
+    assert!(watcher.poll_changed()?);
+    assert!(!watcher.poll_changed()?);
+    Ok(())
+}

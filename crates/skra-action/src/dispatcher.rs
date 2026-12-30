@@ -3,18 +3,24 @@
 //! idempotency, dry-run, optimistic-concurrency, and audit pipeline.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use skra_model::{AuditOutcome, Command, PaginationSpec, QueryContext, SchemaOp, TableId, TxId};
-use skra_query::{QueryEngine, QueryOptions};
+use skra_query::{QueryCancelToken, QueryEngine, QueryOptions};
 use skra_render::RenderEngine;
-use skra_script::generate_typescript_defs;
+use skra_script::{ScriptCancelToken, generate_typescript_defs};
 use skra_storage::Database;
 use skra_storage::schema_v6::DEFAULT_IDEMPOTENCY_TTL_MS;
 use uuid::Uuid;
+
+use crate::dispatcher_helpers::{
+    audit_error_summary, elapsed_ms, parse_empty_or_payload, resolve_request_id,
+    sanitize_audit_text, validate_optional_idempotency_key, wall_clock_now_ms,
+};
+pub(crate) use crate::dispatcher_helpers::{parse_payload, to_json_value};
 
 use crate::envelope::{
     ApiWarning, CallerIdentity, IdempotencyMeta, IdempotencyStatus, PROTOCOL_VERSION,
@@ -22,7 +28,7 @@ use crate::envelope::{
 };
 use crate::error::{ApiError, ApiErrorCode};
 use crate::manifest::{generate_actions_manifest, generate_table_json_schema};
-use crate::palette::{PaletteQuery, search_palette};
+use crate::palette::{PaletteQuery, search_palette_with_engine};
 use crate::payloads::{
     BlobGcPayload, BlobMetaPayload, ChangesSincePayload, DashboardGetPayload,
     DashboardRenderPayload, EmptyPayload, LimitPayload, OptionalTablePayload,
@@ -43,9 +49,41 @@ use crate::resolver::CatalogResolver;
 /// Maximum composable steps allowed in a single `batch.execute` request.
 pub const MAX_BATCH_STEPS: usize = 1_000;
 
+/// Per-request cooperative cancellation options for [`ActionDispatcher::dispatch_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct DispatchOptions {
+    /// Optional cooperative cancellation token forwarded to `skra-query` executions.
+    pub query_cancel: Option<QueryCancelToken>,
+    /// Optional cooperative cancellation token forwarded to `skra-script` action executions.
+    pub script_cancel: Option<ScriptCancelToken>,
+}
+
+pub(crate) enum DbHandle<'a> {
+    Borrowed(&'a Database),
+    Shared(Arc<Database>),
+}
+
+impl DbHandle<'_> {
+    pub(crate) fn as_ref(&self) -> &Database {
+        match self {
+            Self::Borrowed(db) => db,
+            Self::Shared(db) => db.as_ref(),
+        }
+    }
+}
+
+impl Deref for DbHandle<'_> {
+    type Target = Database;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
 /// Single-source-of-truth dispatcher for every Skra Action Bus surface.
 pub struct ActionDispatcher<'a> {
-    pub(crate) db: &'a Database,
+    pub(crate) db: DbHandle<'a>,
+    query_engine: QueryEngine<'a>,
     pub(crate) tracker: BlastRadiusTracker,
     idempotency_lock: Mutex<()>,
 }
@@ -77,7 +115,8 @@ impl<'a> ActionDispatcher<'a> {
     #[must_use]
     pub fn new(db: &'a Database) -> Self {
         Self {
-            db,
+            db: DbHandle::Borrowed(db),
+            query_engine: QueryEngine::new(db),
             tracker: BlastRadiusTracker::default(),
             idempotency_lock: Mutex::new(()),
         }
@@ -87,7 +126,37 @@ impl<'a> ActionDispatcher<'a> {
     #[must_use]
     pub fn with_blast_radius(db: &'a Database, config: BlastRadiusConfig) -> Self {
         Self {
-            db,
+            db: DbHandle::Borrowed(db),
+            query_engine: QueryEngine::new(db),
+            tracker: BlastRadiusTracker::new(config),
+            idempotency_lock: Mutex::new(()),
+        }
+    }
+
+    /// Creates a `'static` [`ActionDispatcher`] sharing an [`Arc<Database>`] handle with
+    /// default blast-radius budgets and a persistent pooled [`QueryEngine`].
+    #[must_use]
+    pub fn from_arc(db: Arc<Database>) -> ActionDispatcher<'static> {
+        let query_engine = QueryEngine::from_arc(Arc::clone(&db));
+        ActionDispatcher {
+            db: DbHandle::Shared(db),
+            query_engine,
+            tracker: BlastRadiusTracker::default(),
+            idempotency_lock: Mutex::new(()),
+        }
+    }
+
+    /// Creates a `'static` [`ActionDispatcher`] sharing an [`Arc<Database>`] handle with
+    /// custom [`BlastRadiusConfig`] and a persistent pooled [`QueryEngine`].
+    #[must_use]
+    pub fn from_arc_with_blast_radius(
+        db: Arc<Database>,
+        config: BlastRadiusConfig,
+    ) -> ActionDispatcher<'static> {
+        let query_engine = QueryEngine::from_arc(Arc::clone(&db));
+        ActionDispatcher {
+            db: DbHandle::Shared(db),
+            query_engine,
             tracker: BlastRadiusTracker::new(config),
             idempotency_lock: Mutex::new(()),
         }
@@ -100,11 +169,22 @@ impl<'a> ActionDispatcher<'a> {
 
     /// Dispatches a [`RequestEnvelope`] under trusted transport `identity` and returns a
     /// canonical [`ResponseEnvelope`].
-    #[allow(clippy::too_many_lines)]
     pub fn dispatch(
         &self,
         identity: &CallerIdentity,
         request: RequestEnvelope,
+    ) -> ResponseEnvelope {
+        self.dispatch_with_options(identity, request, &DispatchOptions::default())
+    }
+
+    /// Dispatches a [`RequestEnvelope`] under trusted transport `identity` with explicit
+    /// cooperative cancellation [`DispatchOptions`].
+    #[allow(clippy::too_many_lines)]
+    pub fn dispatch_with_options(
+        &self,
+        identity: &CallerIdentity,
+        request: RequestEnvelope,
+        options: &DispatchOptions,
     ) -> ResponseEnvelope {
         let start = Instant::now();
         let request_id = match resolve_request_id(request.request_id.as_deref()) {
@@ -231,7 +311,7 @@ impl<'a> ActionDispatcher<'a> {
             .caller_context
             .to_query_context(&self.db.manifest().default_locale, query_now_ms);
 
-        let result = self.execute_action(identity, action, &request, &qctx, server_now_ms);
+        let result = self.execute_action(identity, action, &request, &qctx, server_now_ms, options);
 
         match result {
             Ok(exec) => {
@@ -350,6 +430,7 @@ impl<'a> ActionDispatcher<'a> {
         request: &RequestEnvelope,
         qctx: &QueryContext,
         now_ms: i64,
+        options: &DispatchOptions,
     ) -> Result<ExecOutcome, ApiError> {
         match action {
             ActionId::SystemCapabilities => {
@@ -480,9 +561,9 @@ impl<'a> ActionDispatcher<'a> {
                 check_query_spec_scope(identity, &catalog, &p.spec)?;
                 let opts = QueryOptions {
                     timeout_ms: p.timeout_ms.unwrap_or(2_000),
-                    cancel_token: None,
+                    cancel_token: options.query_cancel.clone(),
                 };
-                let page = QueryEngine::new(self.db).query_page(&p.spec, qctx, &opts)?;
+                let page = self.query_engine.query_page(&p.spec, qctx, &opts)?;
                 Ok(ExecOutcome::read(to_json_value(&page)?))
             }
             ActionId::RecordAggregate => {
@@ -491,19 +572,19 @@ impl<'a> ActionDispatcher<'a> {
                 check_aggregate_spec_scope(identity, &catalog, &p.spec)?;
                 let opts = QueryOptions {
                     timeout_ms: p.timeout_ms.unwrap_or(2_000),
-                    cancel_token: None,
+                    cancel_token: options.query_cancel.clone(),
                 };
-                let agg = QueryEngine::new(self.db).query_aggregate(&p.spec, qctx, &opts)?;
+                let agg = self.query_engine.query_aggregate(&p.spec, qctx, &opts)?;
                 Ok(ExecOutcome::read(to_json_value(&agg)?))
             }
             ActionId::RecordSearch => {
                 let p: RecordSearchPayload = parse_payload(&request.payload)?;
                 let lim = u16::try_from(p.limit.clamp(1, 200)).unwrap_or(25);
-                let hits = QueryEngine::new(self.db).search_global(
-                    &p.query,
-                    lim,
-                    &QueryOptions::default(),
-                )?;
+                let opts = QueryOptions {
+                    cancel_token: options.query_cancel.clone(),
+                    ..QueryOptions::default()
+                };
+                let hits = self.query_engine.search_global(&p.query, lim, &opts)?;
                 let filtered: Vec<_> = hits
                     .into_iter()
                     .filter(|h| identity.scope.can_read_table(h.table_id))
@@ -514,12 +595,16 @@ impl<'a> ActionDispatcher<'a> {
                 let p: RecordFindFormPayload = parse_payload(&request.payload)?;
                 let catalog = self.db.catalog()?;
                 check_find_form_scope(identity, &catalog, &p.request)?;
-                let page = QueryEngine::new(self.db).execute_find_form(
+                let opts = QueryOptions {
+                    cancel_token: options.query_cancel.clone(),
+                    ..QueryOptions::default()
+                };
+                let page = self.query_engine.execute_find_form(
                     &p.request,
                     Vec::new(),
                     PaginationSpec::default(),
                     qctx,
-                    &QueryOptions::default(),
+                    &opts,
                 )?;
                 Ok(ExecOutcome::read(to_json_value(&page)?))
             }
@@ -738,16 +823,24 @@ impl<'a> ActionDispatcher<'a> {
                 let catalog = self.db.catalog()?;
                 let dash = CatalogResolver::new(&catalog).resolve_dashboard(&p.dashboard)?;
                 check_dashboard_scope(identity, &catalog, dash)?;
-                let qe = QueryEngine::new(self.db);
-                let re = RenderEngine::new(&qe);
+                let opts = QueryOptions {
+                    cancel_token: options.query_cancel.clone(),
+                    ..QueryOptions::default()
+                };
+                let re = RenderEngine::new(&self.query_engine);
                 let ir = re
-                    .render_dashboard(dash, &p.state, p.viewport, qctx)
+                    .render_dashboard_with_options(dash, &p.state, p.viewport, qctx, &opts)
                     .map_err(ApiError::from)?;
                 Ok(ExecOutcome::read(to_json_value(&ir)?))
             }
-            ActionId::ScriptRun => {
-                self.dispatch_script_run(identity, action, request, qctx, now_ms)
-            }
+            ActionId::ScriptRun => self.dispatch_script_run(
+                identity,
+                action,
+                request,
+                qctx,
+                now_ms,
+                options.script_cancel.as_ref(),
+            ),
             ActionId::BlobMeta => {
                 if !matches!(
                     identity.scope,
@@ -901,7 +994,12 @@ impl<'a> ActionDispatcher<'a> {
             ActionId::PaletteSearch => {
                 let p: PaletteQuery = parse_payload(&request.payload)?;
                 let catalog = self.db.catalog()?;
-                let res = search_palette(self.db, &catalog, identity, &p)?;
+                let opts = QueryOptions {
+                    cancel_token: options.query_cancel.clone(),
+                    ..QueryOptions::default()
+                };
+                let res =
+                    search_palette_with_engine(&self.query_engine, &catalog, identity, &p, &opts)?;
                 Ok(ExecOutcome::read(to_json_value(&res)?))
             }
             ActionId::ReportList => {
@@ -986,84 +1084,4 @@ impl<'a> ActionDispatcher<'a> {
             meta: Some(self.build_meta(dry_run, idempotency, start)),
         }
     }
-}
-
-pub(crate) fn parse_payload<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
-    serde_json::from_value(value.clone()).map_err(|e| map_serde_err(&e))
-}
-
-pub(crate) fn parse_empty_or_payload<T: DeserializeOwned + Default>(
-    value: &Value,
-) -> Result<T, ApiError> {
-    if value.is_null() {
-        return Ok(T::default());
-    }
-    serde_json::from_value(value.clone()).map_err(|e| map_serde_err(&e))
-}
-
-fn map_serde_err(err: &serde_json::Error) -> ApiError {
-    let msg = err.to_string();
-    if msg.contains("unknown field") {
-        ApiError::new(ApiErrorCode::UnknownField, msg)
-    } else {
-        ApiError::new(ApiErrorCode::InvalidInput, msg)
-    }
-}
-
-pub(crate) fn to_json_value<T: serde::Serialize>(val: &T) -> Result<Value, ApiError> {
-    serde_json::to_value(val)
-        .map_err(|e| ApiError::new(ApiErrorCode::Internal, format!("serialization failed: {e}")))
-}
-
-fn resolve_request_id(raw: Option<&str>) -> Result<String, ApiError> {
-    let Some(s) = raw else {
-        return Ok(Uuid::now_v7().to_string());
-    };
-    if s.is_empty() || s.len() > 128 || !s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
-        return Err(ApiError::new(
-            ApiErrorCode::Usage,
-            "request_id must be 1..=128 printable ASCII characters",
-        ));
-    }
-    Ok(s.to_owned())
-}
-
-fn validate_optional_idempotency_key(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
-    let Some(s) = raw else {
-        return Ok(None);
-    };
-    if s.is_empty() || s.len() > 128 || !s.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(ApiError::new(
-            ApiErrorCode::InvalidInput,
-            "idempotency_key must be 1..=128 printable ASCII non-whitespace characters",
-        ));
-    }
-    Ok(Some(s))
-}
-
-fn wall_clock_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-fn elapsed_ms(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn sanitize_audit_text(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
-        .take(512)
-        .collect();
-    skra_storage::schema_v6::truncate_utf8_bytes(&cleaned, 512)
-}
-
-fn audit_error_summary(err: &ApiError) -> String {
-    json!({
-        "code": err.code.as_str(),
-        "message": sanitize_audit_text(&err.message),
-    })
-    .to_string()
 }

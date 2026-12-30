@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod calc;
 pub mod charts;
 mod charts_draw;
 mod charts_query;
@@ -19,6 +20,10 @@ mod format_eval;
 pub mod layout;
 pub mod svg;
 
+pub use calc::{
+    InlineCalcError, InlineCalcResult, MAX_INLINE_CALC_DEPTH, MAX_INLINE_CALC_INPUT_BYTES,
+    MAX_INLINE_CALC_TOKENS, evaluate_inline_calc,
+};
 pub use charts::{
     ChartColorRole, ChartData, ChartDataPoint, ChartLegendItem, ChartPrimitive, ChartScene,
     ChartSeriesData, ChartTextRole, HitRegion, NiceScale, TextAnchor, build_chart_scene,

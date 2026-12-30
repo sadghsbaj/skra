@@ -33,6 +33,30 @@ pub(crate) fn run_action_script_tx(
     qctx: &QueryContext,
     cancel_token: Option<&ScriptCancelToken>,
 ) -> Result<JsonValue, StorageError> {
+    execute_action_script_tx(conn, script_id, input, qctx, cancel_token, false)
+}
+
+/// Simulates a persisted Stage-2 `ScriptKind::Action` script inside a `BEGIN IMMEDIATE`
+/// transaction and rolls back all database mutations unconditionally, returning the script's
+/// JSON output without persisting any writes.
+pub(crate) fn dry_run_action_script_tx(
+    conn: &mut Connection,
+    script_id: ScriptId,
+    input: &JsonValue,
+    qctx: &QueryContext,
+    cancel_token: Option<&ScriptCancelToken>,
+) -> Result<JsonValue, StorageError> {
+    execute_action_script_tx(conn, script_id, input, qctx, cancel_token, true)
+}
+
+fn execute_action_script_tx(
+    conn: &mut Connection,
+    script_id: ScriptId,
+    input: &JsonValue,
+    qctx: &QueryContext,
+    cancel_token: Option<&ScriptCancelToken>,
+    dry_run: bool,
+) -> Result<JsonValue, StorageError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let script = catalog::load_script(&tx, script_id)?;
     if script.archived_at.is_some() || !script.enabled {
@@ -81,12 +105,15 @@ pub(crate) fn run_action_script_tx(
 
     let ret = run_action_script_with_budget(&script, input, qctx, limits, &budget, &mut host)?;
 
-    if !forward_actions.is_empty() || !inverse_actions.is_empty() {
-        inverse_actions.reverse();
-        let _ = record_undo_tx(&tx, "script.action", &forward_actions, &inverse_actions)?;
+    if dry_run {
+        tx.rollback()?;
+    } else {
+        if !forward_actions.is_empty() || !inverse_actions.is_empty() {
+            inverse_actions.reverse();
+            let _ = record_undo_tx(&tx, "script.action", &forward_actions, &inverse_actions)?;
+        }
+        tx.commit()?;
     }
-
-    tx.commit()?;
     Ok(ret)
 }
 

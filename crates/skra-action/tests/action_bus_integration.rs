@@ -926,3 +926,251 @@ fn palette_search_changes_since_and_table_json_schema_work()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn from_arc_dispatcher_pooled_queries_and_cancel_options() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::Arc;
+
+    use skra_action::{BlastRadiusConfig, DispatchOptions};
+    use skra_query::QueryCancelToken;
+    use skra_script::ScriptCancelToken;
+
+    let OrdersFixture {
+        _dir,
+        db,
+        customers_id,
+        ..
+    } = setup_orders_db()?;
+    let shared_db = Arc::new(db);
+    let disp: ActionDispatcher<'static> = ActionDispatcher::from_arc_with_blast_radius(
+        Arc::clone(&shared_db),
+        BlastRadiusConfig::default(),
+    );
+    let disp_default: ActionDispatcher<'static> =
+        ActionDispatcher::from_arc(Arc::clone(&shared_db));
+    let ui = CallerIdentity::manual_ui("desktop-arc");
+
+    // Seed a customer through the `'static` Arc-backed dispatcher.
+    let ins = disp.dispatch(
+        &ui,
+        req(
+            "record.insert",
+            json!({
+                "table": "customers",
+                "values": {
+                    "code": { "type": "text", "value": "ARC-1" },
+                    "name": { "type": "text", "value": "Pooled Customer" }
+                }
+            }),
+        ),
+    );
+    assert!(ins.ok, "insert failed: {:?}", ins.error);
+
+    // Normal query succeeds via the persistent pooled QueryEngine.
+    let query_payload = json!({
+        "spec": QuerySpec {
+            table_id: customers_id,
+            columns: None,
+            filter: None,
+            sort: Vec::new(),
+            pagination: PaginationSpec::default(),
+            count_mode: CountMode::None,
+            include_deleted: false,
+            include_cell_issues: false,
+        }
+    });
+    let ok_page = disp_default.dispatch(&ui, req("record.query", query_payload.clone()));
+    assert!(ok_page.ok, "record.query failed: {:?}", ok_page.error);
+    assert_eq!(
+        ok_page
+            .data
+            .as_ref()
+            .and_then(|d| d["rows"].as_array())
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // Pre-cancelled QueryCancelToken aborts record.query, record.aggregate, record.search,
+    // record.find_form, and palette.search cleanly with SKRA_QUERY_CANCELLED.
+    let q_cancel = QueryCancelToken::new();
+    q_cancel.cancel();
+    let cancelled_opts = DispatchOptions {
+        query_cancel: Some(q_cancel),
+        script_cancel: None,
+    };
+
+    let q_res =
+        disp.dispatch_with_options(&ui, req("record.query", query_payload), &cancelled_opts);
+    assert_eq!(
+        q_res.error.as_ref().map(|e| e.code),
+        Some(ApiErrorCode::QueryCancelled)
+    );
+
+    let agg_res = disp.dispatch_with_options(
+        &ui,
+        req(
+            "record.aggregate",
+            json!({
+                "spec": skra_model::AggregateSpec {
+                    table_id: customers_id,
+                    filter: None,
+                    group_by: Vec::new(),
+                    aggregates: vec![skra_model::AggregateClause {
+                        alias: "n".to_owned(),
+                        func: skra_model::AggregateFunc::CountRows,
+                    }],
+                    sort: Vec::new(),
+                    limit: None,
+                    include_deleted: false,
+                }
+            }),
+        ),
+        &cancelled_opts,
+    );
+    assert_eq!(
+        agg_res.error.as_ref().map(|e| e.code),
+        Some(ApiErrorCode::QueryCancelled)
+    );
+
+    let search_res = disp.dispatch_with_options(
+        &ui,
+        req("record.search", json!({ "query": "Pooled", "limit": 10 })),
+        &cancelled_opts,
+    );
+    assert_eq!(
+        search_res.error.as_ref().map(|e| e.code),
+        Some(ApiErrorCode::QueryCancelled)
+    );
+
+    let find_res = disp.dispatch_with_options(
+        &ui,
+        req(
+            "record.find_form",
+            json!({
+                "request": skra_model::FindFormRequest {
+                    table_id: customers_id,
+                    rows: Vec::new(),
+                }
+            }),
+        ),
+        &cancelled_opts,
+    );
+    assert_eq!(
+        find_res.error.as_ref().map(|e| e.code),
+        Some(ApiErrorCode::QueryCancelled)
+    );
+
+    let pal_res = disp.dispatch_with_options(
+        &ui,
+        req("palette.search", json!({ "query": "Pooled" })),
+        &cancelled_opts,
+    );
+    assert_eq!(
+        pal_res.error.as_ref().map(|e| e.code),
+        Some(ApiErrorCode::QueryCancelled)
+    );
+
+    // Pre-cancelled ScriptCancelToken aborts script.run cleanly.
+    let script_id = skra_model::ScriptId::new_v7();
+    shared_db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(script_id),
+        table_id: Some(customers_id),
+        api_name: ApiName::new("cancel_test")?,
+        display_name: DisplayName::new("Cancel Test")?,
+        kind: skra_model::ScriptKind::Action,
+        trigger_event: None,
+        source: "return { ok: true };".to_owned(),
+        trust_state: skra_model::ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+    let s_cancel = ScriptCancelToken::new();
+    s_cancel.cancel();
+    let script_opts = DispatchOptions {
+        query_cancel: None,
+        script_cancel: Some(s_cancel),
+    };
+    let s_res = disp.dispatch_with_options(
+        &ui,
+        req(
+            "script.run",
+            json!({ "script": "cancel_test", "input": {} }),
+        ),
+        &script_opts,
+    );
+    assert!(!s_res.ok);
+    assert_eq!(
+        s_res.error.as_ref().map(|e| e.code),
+        Some(ApiErrorCode::QueryCancelled)
+    );
+    Ok(())
+}
+
+#[test]
+fn script_run_dry_run_executes_returns_output_and_rolls_back_mutations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let OrdersFixture {
+        _dir,
+        db,
+        customers_id,
+        ..
+    } = setup_orders_db()?;
+    let disp = ActionDispatcher::new(&db);
+    let ui = CallerIdentity::manual_ui("desktop-1");
+
+    let script_id = skra_model::ScriptId::new_v7();
+    db.execute(Command::Schema(Box::new(SchemaOp::CreateScript {
+        script_id: Some(script_id),
+        table_id: Some(customers_id),
+        api_name: ApiName::new("seed_customer")?,
+        display_name: DisplayName::new("Seed Customer")?,
+        kind: skra_model::ScriptKind::Action,
+        trigger_event: None,
+        source: r#"
+            const id = db.insert("customers", { code: input.code, name: input.name });
+            const row = db.get("customers", id);
+            return { inserted_id: id, observed_name: row.name };
+        "#
+        .to_owned(),
+        trust_state: skra_model::ScriptTrust::Trusted,
+        enabled: true,
+    })))?;
+
+    // 1. Dry-run executes the script, observes its own in-tx write, returns output, and rolls back!
+    let mut dry_envelope = req(
+        "script.run",
+        json!({
+            "script": "seed_customer",
+            "input": { "code": "DRY-1", "name": "Phantom Corp" }
+        }),
+    );
+    dry_envelope.dry_run = true;
+    let dry_res = disp.dispatch(&ui, dry_envelope);
+    assert!(dry_res.ok, "script.run dry_run failed: {:?}", dry_res.error);
+    assert_eq!(dry_res.meta.as_ref().map(|m| m.dry_run), Some(true));
+    let dry_data = dry_res.data.as_ref().ok_or("missing data")?;
+    assert_eq!(dry_data["script_id"], script_id.to_string());
+    assert_eq!(dry_data["result"]["observed_name"], "Phantom Corp");
+    assert!(
+        dry_data["result"]["inserted_id"].as_str().is_some(),
+        "dry_run should return generated record id from inside tx"
+    );
+    // Database must contain ZERO rows because dry_run rolled back!
+    assert_eq!(db.list_active_records(customers_id)?.len(), 0);
+
+    // 2. Non-dry-run executes and persists the row.
+    let live_res = disp.dispatch(
+        &ui,
+        req(
+            "script.run",
+            json!({
+                "script": "seed_customer",
+                "input": { "code": "LIVE-1", "name": "Real Corp" }
+            }),
+        ),
+    );
+    assert!(live_res.ok, "script.run live failed: {:?}", live_res.error);
+    assert_eq!(db.list_active_records(customers_id)?.len(), 1);
+    Ok(())
+}

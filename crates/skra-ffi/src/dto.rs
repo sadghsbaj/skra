@@ -1,7 +1,7 @@
 //! Coarse-grained UniFFI DTO records and enums shared across the native FFI boundary.
 
 use skra_model::{ExportFormat, ImportFormat, Locale, ViewportClass};
-use skra_render::ChartThemePalette;
+use skra_render::{ChartThemePalette, InlineCalcResult};
 use skra_storage::ConflictResolution;
 use skra_sync::BlobSyncMode;
 
@@ -227,4 +227,66 @@ pub struct FfiPairingInfo {
     pub sync_key_hex_or_b64: String,
     /// Checksummed `skra-pair-v1:...` pairing payload string.
     pub encoded_payload: String,
+}
+
+/// Classification status returned by [`crate::evaluate_inline_calc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiInlineCalcStatus {
+    /// Input was empty or whitespace-only.
+    Empty,
+    /// Input was a plain numeric literal (no arithmetic preview pill needed).
+    PlainNumber,
+    /// Input was an arithmetic expression evaluated to a rounded decimal value.
+    Evaluated,
+    /// Input failed validation or arithmetic evaluation (see `error_code`).
+    Error,
+}
+
+/// Result envelope returned by [`crate::evaluate_inline_calc`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInlineCalcResult {
+    /// High-level evaluation outcome.
+    pub status: FfiInlineCalcStatus,
+    /// Canonical base-10 decimal string (e.g. `"142.80"`) when `status` is
+    /// [`FfiInlineCalcStatus::PlainNumber`] or [`FfiInlineCalcStatus::Evaluated`].
+    pub canonical_value: Option<String>,
+    /// Locale-formatted preview string (e.g. `"142,80"` in `De`) when `status` is
+    /// [`FfiInlineCalcStatus::Evaluated`].
+    pub formatted_preview: Option<String>,
+    /// Stable `snake_case` error code (e.g. `"division_by_zero"`) when `status` is
+    /// [`FfiInlineCalcStatus::Error`].
+    pub error_code: Option<String>,
+}
+
+impl FfiInlineCalcResult {
+    /// Converts a core [`InlineCalcResult`] into a UniFFI-safe [`FfiInlineCalcResult`].
+    #[must_use]
+    pub fn from_render(result: InlineCalcResult) -> Self {
+        match result {
+            InlineCalcResult::Empty => Self {
+                status: FfiInlineCalcStatus::Empty,
+                canonical_value: None,
+                formatted_preview: None,
+                error_code: None,
+            },
+            InlineCalcResult::PlainNumber(value) => Self {
+                status: FfiInlineCalcStatus::PlainNumber,
+                canonical_value: Some(value.to_string()),
+                formatted_preview: None,
+                error_code: None,
+            },
+            InlineCalcResult::Evaluated { value, formatted } => Self {
+                status: FfiInlineCalcStatus::Evaluated,
+                canonical_value: Some(value.to_string()),
+                formatted_preview: Some(formatted),
+                error_code: None,
+            },
+            InlineCalcResult::Error(err) => Self {
+                status: FfiInlineCalcStatus::Error,
+                canonical_value: None,
+                formatted_preview: None,
+                error_code: Some(err.as_code().to_owned()),
+            },
+        }
+    }
 }

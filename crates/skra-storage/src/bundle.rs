@@ -1,7 +1,7 @@
 //! On-disk database bundle management, crash-atomic file writes, SQLite PRAGMA bootstrap,
 //! engine format migrations, Online Backup API, and active cloud-sync folder detection.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -15,6 +15,11 @@ use uuid::Uuid;
 use crate::catalog::{self, now_ms};
 use crate::error::StorageError;
 use crate::fts;
+use crate::safe_io::{
+    create_new_staged_file, ensure_dest_not_symlink_or_non_file,
+    ensure_no_symlink_ancestors_collapsed, open_regular_file_nofollow, strip_trailing_separators,
+    sync_dir,
+};
 
 /// SQLite `PRAGMA application_id` identifying Skra databases (ASCII `"SKRA"`).
 pub const SKRA_APPLICATION_ID: i32 = 0x534B_5241;
@@ -257,7 +262,7 @@ pub(crate) fn atomic_write(
 
     let staged = tmp_dir.join(format!("{}.tmp", Uuid::now_v7()));
     let write_res = (|| -> Result<(), StorageError> {
-        let mut file = crate::exchange::create_new_staged_file(&staged)?;
+        let mut file = create_new_staged_file(&staged)?;
         file.write_all(bytes)
             .map_err(|e| StorageError::io(&staged, e))?;
         file.sync_all().map_err(|e| StorageError::io(&staged, e))?;
@@ -282,18 +287,8 @@ pub(crate) fn atomic_write(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "best-effort directory fsync after crash-atomic rename"
-)]
-fn sync_dir(dir: &Path) {
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
-    }
-}
-
 fn fsync_regular_file(path: &Path) -> Result<(), StorageError> {
-    let f = crate::exchange::open_regular_file_nofollow(path)?;
+    let f = open_regular_file_nofollow(path)?;
     f.sync_all().map_err(|e| StorageError::io(path, e))
 }
 
@@ -316,7 +311,7 @@ pub(crate) fn write_manifest(
 /// or cannot be deserialized.
 pub fn read_manifest(bundle_dir: &Path) -> Result<BundleManifest, StorageError> {
     let path = bundle_dir.join("manifest.json");
-    let file = crate::exchange::open_regular_file_nofollow(&path)?;
+    let file = open_regular_file_nofollow(&path)?;
     let mut raw = Vec::new();
     file.take(MAX_MANIFEST_BYTES.saturating_add(1))
         .read_to_end(&mut raw)
@@ -608,9 +603,8 @@ fn verify_backup_target_safe(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let collapsed_parent = crate::exchange::ensure_no_symlink_ancestors_collapsed(parent_dir)?;
-    let collapsed_dest =
-        crate::exchange::ensure_dest_not_symlink_or_non_file(dest_clean, &collapsed_parent)?;
+    let collapsed_parent = ensure_no_symlink_ancestors_collapsed(parent_dir)?;
+    let collapsed_dest = ensure_dest_not_symlink_or_non_file(dest_clean, &collapsed_parent)?;
     Ok((collapsed_parent, collapsed_dest))
 }
 
@@ -624,7 +618,7 @@ pub(crate) fn create_online_backup(
     live_sqlite_path: &Path,
     dest_path: &Path,
 ) -> Result<(), StorageError> {
-    let dest_clean = crate::exchange::strip_trailing_separators(dest_path);
+    let dest_clean = strip_trailing_separators(dest_path);
     let (parent_dir, target_dest) = verify_backup_target_safe(live_sqlite_path, &dest_clean)?;
     fs::create_dir_all(&parent_dir).map_err(|e| StorageError::io(&parent_dir, e))?;
 

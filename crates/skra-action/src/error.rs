@@ -591,7 +591,9 @@ impl From<StorageError> for ApiError {
             }
             StorageError::Script(s) => {
                 let msg = s.to_string();
-                if msg.contains("untrusted") {
+                if matches!(s, skra_script::ScriptError::Cancelled) {
+                    Self::new(ApiErrorCode::QueryCancelled, msg)
+                } else if msg.contains("untrusted") {
                     Self::new(ApiErrorCode::UntrustedScript, msg)
                 } else if msg.contains("timed out") || msg.contains("timeout") {
                     Self::new(ApiErrorCode::ScriptTimeout, msg)

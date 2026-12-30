@@ -7,6 +7,7 @@ use skra_model::{
     CallerKind, CatalogSnapshot, Command, CommandOutcome, DryRunReport, Preconditions,
     QueryContext, SchemaOp, TableId,
 };
+use skra_script::ScriptCancelToken;
 
 use crate::batch::resolve_batch_steps;
 use crate::dispatcher::{
@@ -365,6 +366,7 @@ impl ActionDispatcher<'_> {
         request: &RequestEnvelope,
         qctx: &QueryContext,
         server_now_ms: i64,
+        script_cancel: Option<&ScriptCancelToken>,
     ) -> Result<ExecOutcome, ApiError> {
         let p: ScriptRunPayload = parse_payload(&request.payload)?;
         let catalog = self.db.catalog()?;
@@ -372,12 +374,6 @@ impl ActionDispatcher<'_> {
         check_script_exec(identity, script.id)?;
         if let Some(tid) = script.table_id {
             check_table_write(identity, tid)?;
-        }
-        if request.dry_run {
-            return Err(ApiError::new(
-                ApiErrorCode::InvalidInput,
-                "script.run dry_run preview is not supported in v0.1",
-            ));
         }
         if let Some(exp_sv) = request.preconditions.expected_schema_version
             && catalog.schema_version != exp_sv
@@ -399,6 +395,19 @@ impl ActionDispatcher<'_> {
                 ));
             }
         }
+        if request.dry_run {
+            let out = self
+                .db
+                .dry_run_action_script(script.id, &p.input, qctx, script_cancel)?;
+            return Ok(ExecOutcome {
+                data: json!({ "script_id": script.id, "result": out }),
+                warnings: Vec::new(),
+                target_table: script.table_id,
+                affected_rows: 0,
+                tx_id: None,
+                dry_run_executed: true,
+            });
+        }
         self.tracker.check_budget(identity, 1, server_now_ms)?;
         let is_non_interactive = !(identity.interactive_human
             && matches!(identity.kind, CallerKind::ManualUi | CallerKind::Cli));
@@ -419,7 +428,9 @@ impl ActionDispatcher<'_> {
                 0,
             )?;
         }
-        let out = self.db.run_action_script(script.id, &p.input, qctx, None)?;
+        let out = self
+            .db
+            .run_action_script(script.id, &p.input, qctx, script_cancel)?;
         Ok(ExecOutcome {
             data: json!({ "script_id": script.id, "result": out }),
             warnings: Vec::new(),

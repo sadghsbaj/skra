@@ -169,16 +169,33 @@ pub fn fuzzy_score(needle: &str, haystack: &str) -> Option<i64> {
 }
 
 /// Executes a unified, scope-filtered Command Palette search across tables, views, dashboards,
-/// scripts, registered actions, and (when enabled) FTS5 records.
+/// scripts, registered actions, and (when enabled) FTS5 records using a temporary [`QueryEngine`].
 ///
 /// # Errors
 /// Returns [`ApiError`] if FTS5 querying fails.
-#[allow(clippy::too_many_lines)]
 pub fn search_palette(
     db: &Database,
     catalog: &CatalogSnapshot,
     identity: &CallerIdentity,
     req: &PaletteQuery,
+) -> Result<PaletteResult, ApiError> {
+    let qe = QueryEngine::new(db);
+    search_palette_with_engine(&qe, catalog, identity, req, &QueryOptions::default())
+}
+
+/// Executes a unified, scope-filtered Command Palette search across tables, views, dashboards,
+/// scripts, registered actions, and (when enabled) FTS5 records reusing a persistent
+/// [`QueryEngine`] and caller-provided [`QueryOptions`].
+///
+/// # Errors
+/// Returns [`ApiError`] if FTS5 querying fails or is cancelled.
+#[allow(clippy::too_many_lines)]
+pub fn search_palette_with_engine(
+    query_engine: &QueryEngine<'_>,
+    catalog: &CatalogSnapshot,
+    identity: &CallerIdentity,
+    req: &PaletteQuery,
+    query_options: &QueryOptions,
 ) -> Result<PaletteResult, ApiError> {
     let limit = req.limit.clamp(1, 50);
     let (prefix_filter, needle) = parse_palette_prefix(&req.query);
@@ -312,11 +329,10 @@ pub fn search_palette(
     }
 
     if req.include_records && wants(PaletteCategory::Record) && needle.chars().count() >= 2 {
-        let qe = QueryEngine::new(db);
-        let hits = qe.search_global(
+        let hits = query_engine.search_global(
             needle,
             u16::try_from(limit.saturating_mul(4).min(200)).unwrap_or(200),
-            &QueryOptions::default(),
+            query_options,
         )?;
         let mut allowed_idx: usize = 0;
         for hit in hits {

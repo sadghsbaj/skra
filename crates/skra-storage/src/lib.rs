@@ -12,6 +12,7 @@ pub mod exchange;
 pub mod formulas;
 pub mod fts;
 pub mod records;
+pub mod safe_io;
 mod schema_ops;
 mod schema_v5;
 pub mod schema_v6;
@@ -19,6 +20,7 @@ mod script_host;
 pub mod sync_bridge;
 mod undo;
 pub mod verify;
+mod watcher;
 
 /// Low-level SQLite codec and catalog helpers shared with `skra-query`.
 pub mod codec {
@@ -101,6 +103,7 @@ pub use sync_bridge::{
     RemoteApplyOutcome, SchemaHlcWatermark, StaleCheckpointPeer, SyncBlobEntry,
 };
 pub use verify::{DatabaseStats, VerificationReport, VerifyIssue};
+pub use watcher::DataVersionWatcher;
 
 use bundle::BundlePaths;
 
@@ -177,8 +180,8 @@ impl Database {
     pub fn open_readonly(bundle_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
         let paths = BundlePaths::new(bundle_dir.as_ref());
         let (conn, ver) = bundle::validate_header_readonly(&paths.sqlite)?;
-        let manifest = read_manifest(&paths.manifest)
-            .or_else(|_| catalog::read_manifest_from_meta(&conn, ver))?;
+        let manifest =
+            read_manifest(&paths.root).or_else(|_| catalog::read_manifest_from_meta(&conn, ver))?;
         Ok(Self {
             paths,
             manifest,
@@ -206,6 +209,16 @@ impl Database {
     /// Returns [`StorageError::Sqlite`] if the read-only connection cannot be opened.
     pub fn open_reader(&self) -> Result<Connection, StorageError> {
         bundle::open_readonly_connection_strict(&self.paths.sqlite)
+    }
+
+    /// Opens a dedicated pinned read-only [`DataVersionWatcher`] observing `PRAGMA data_version`
+    /// to detect commits made by other connections (in-process or external processes).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Sqlite`] if opening the reader or querying `PRAGMA data_version` fails.
+    pub fn open_data_version_watcher(&self) -> Result<DataVersionWatcher, StorageError> {
+        let conn = self.open_reader()?;
+        DataVersionWatcher::new(conn)
     }
 
     /// Executes `f` using a pooled read-only SQLite connection (reusing page & statement caches).
@@ -328,6 +341,24 @@ impl Database {
     ) -> Result<serde_json::Value, StorageError> {
         let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
         script_host::run_action_script_tx(&mut conn, script_id, input, qctx, cancel_token)
+    }
+
+    /// Simulates a persisted trusted Stage-2 action script inside an atomic SQLite transaction
+    /// and unconditionally rolls back all database mutations, returning the script output without
+    /// persisting any writes.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the script is missing, archived, untrusted, fails validation,
+    /// hits resource limits, or throws a JS error.
+    pub fn dry_run_action_script(
+        &self,
+        script_id: skra_model::ScriptId,
+        input: &serde_json::Value,
+        qctx: &skra_model::QueryContext,
+        cancel_token: Option<&skra_script::ScriptCancelToken>,
+    ) -> Result<serde_json::Value, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        script_host::dry_run_action_script_tx(&mut conn, script_id, input, qctx, cancel_token)
     }
 
     /// Loads the current logical catalog snapshot.
