@@ -1,7 +1,7 @@
 # Skra Roadmap
 
 - **Stand:** 2026-12-30
-- **Basis:** [ADR-0001](../adrs/0001-stack-monorepo-and-rendering.md) bis [ADR-0006](../adrs/0006-desktop-client-gpui-and-spike.md), Architektur-Specs `01`–`09` & [Marktstudie](../research/00-synthesis.md)
+- **Basis:** [ADR-0001](../adrs/0001-stack-monorepo-and-rendering.md) bis [ADR-0006](../adrs/0006-desktop-client-gpui-and-spike.md), Architektur-Specs `01`–`10` & [Marktstudie](../research/00-synthesis.md)
 
 Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufbauende Milestones. Jeder Milestone schließt mit grünen Quality-Gates (`cargo tier2`, ab M1 zusätzlich Benchmarks/Property-Tests und schrittweise `cargo-mutants`/`cargo-fuzz`) ab.
 
@@ -56,7 +56,7 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 
 ---
 
-## M4b — Unified Action Bus, Engine Format v6 & API-Parität *(Vorbereitung direkt vor M5)*
+## M4b — Unified Action Bus, Engine Format v6 & API-Parität *(Abgeschlossen)*
 **Crates:** `skra-model`, `skra-storage`, `skra-action`, `skra-cli`, `xtask`
 - Engine Format v6: `api_name` für Views/Dashboards/Import-Profile, gerätelokales `_skra_idempotency` & `_skra_audit_log`, `caller_kind`/`caller_id` auf `_skra_undo_log`, strikt monotones `_updated_at`, einheitliche `change_seq`/`revision` + `#[serde(deny_unknown_fields)]` auf Input-DTOs.
 - `crates/skra-action`: Erschöpfende `ActionId`/`ActionMeta`-Registry (Compile-Time-Parität über UI, KI/BYOK, CLI, IPC, MCP, HTTP, Android), `CatalogResolver` (`api_name` + UUIDv7), `CallerContext` + 4-Stufen-Risiko/Scope-Durchsetzung, universelles `dry_run: true` (`SAVEPOINT`), `record.upsert`, Blast-Radius-Circuit-Breaker, Shared-Rust Command-Palette-Ranking.
@@ -68,7 +68,7 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 *(Gemäß [ADR-0006](../adrs/0006-desktop-client-gpui-and-spike.md) — Tauri v2 nach lokalen Benchmarks ersetzt durch 100 % nativen GPU-Desktop-Client direkt gegen die Rust-Crates.)*
 **App & Crates:** `apps/desktop/`, `crates/skra-ipc`
 - GPUI `0.3.x` + `gpui-kit` `1.2.x` + `mold`-Linker + Headless-Lavapipe-PNG-Visual-Tests (`skra-desktop-preview`).
-- Shell gemäß [09-shell-and-macro-layout.md](../architecture/09-shell-and-macro-layout.md) & [07-client-design-system-and-preferences.md](../architecture/07-client-design-system-and-preferences.md): Neutral-Inverted-OKLCH-Tokens (Standard + High Contrast), Squircle-Geometrie, 1 DB pro Fenster (Multi-Window), konfigurierbare Titlebar (`Integrated` | `Native` | `Borderless` mit Tiling-WM-Auto-Erkennung), komplett einfahrbare & anpassbare Sidebar, optionale OS-Vibrancy/Mica, anpassbare Statusleiste, App-Skalierung, Custom Fonts, Cubic-Bezier + gezielte Springs.
+- Shell & Record Editing gemäß [09-shell-and-macro-layout.md](../architecture/09-shell-and-macro-layout.md), [10-record-editing.md](../architecture/10-record-editing.md) & [07-client-design-system-and-preferences.md](../architecture/07-client-design-system-and-preferences.md): Neutral-Inverted-OKLCH-Tokens (Standard + High Contrast), Squircle-Geometrie, 1 DB pro Fenster (Multi-Window), konfigurierbare Titlebar (`Integrated` | `Native` | `Borderless` mit Tiling-WM-Auto-Erkennung), komplett einfahrbare & anpassbare Sidebar, optionale OS-Vibrancy/Mica, anpassbare Statusleiste, App-Skalierung, Custom Fonts, Cubic-Bezier + gezielte Springs.
 - Shared-Rust `Ctrl+K` Command Palette, 100k-Zeilen virtualisierte Tabellen, `Daten ↔ Struktur`-Wechsel, direkte GPU-`canvas()`-Charts aus `skra-render`, Drag-&-Drop Dashboard-Grid, 3-stufiges Lösch-Muster (Soft-Delete/Undo-Toast, Inline-Morph, Hold-to-Delete).
 - `crates/skra-ipc` (UDS `0600` / Windows Named Pipe + `File::try_lock()` + `BundleIdentity`), `skra` CLI (JSON/NDJSON/`watch`/POSIX-Exit-Codes), Read-Only-Default MCP `stdio`, natives Desktop-Approval-Sheet & Activity-Timeline, opt-in Local HTTP (`127.0.0.1`).
 
@@ -102,4 +102,4 @@ Diese Roadmap gliedert den Aufbau von Skra in sauber testbare, aufeinander aufba
 - **Freiwillige AI-Schnittstellen (Zero-AI-by-Default):** Read-Only-Default-MCP-Server (Desktop) mit typisierten Schreib-Tools (Dry-Run-Diff + Human-in-the-Loop) und optionales BYOK (inkl. lokaler OpenAI-kompatibler Endpunkte) für Schema/Formel/Template-Generierung & Batch-Extraktion.
 - **Optionale Erweiterungen (Post-1.0 / Future):**
   - **Wear OS Companion-App (fokussiert, ohne eigenen Rust-Core auf der Uhr):** Angepinnte KPI-Tiles, Zifferblatt-Complications und 1-Tap Quick-Capture (Zähler, Checkbox, kurze Sprachnotiz) über Googles Wearable Data Layer API (`WearableListenerService` weckt die Android-App im Hintergrund auf und ruft gezielt `skra-action` auf).
-  - Offline Barcode-/QR-Scan auf Android (CameraX + ZXing), optionale lokale Verschlüsselung at-rest (SQLCipher-Evaluierung), Community-Template-Export/-Import, weitere Cloud-Adapter (Google Drive, Dropbox) und perspektivisch visueller Banded-Report-Designer.
+  - Reaktive Datenbank-/Tabellen-Konstanten (zentrale Parameter im Formel-DAG, z. B. MwSt.-Sätze), Offline Barcode-/QR-Scan auf Android (CameraX + ZXing), optionale lokale Verschlüsselung at-rest (SQLCipher-Evaluierung), Community-Template-Export/-Import, weitere Cloud-Adapter (Google Drive, Dropbox) und perspektivisch visueller Banded-Report-Designer.
