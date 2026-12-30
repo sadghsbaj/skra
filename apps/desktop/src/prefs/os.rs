@@ -277,7 +277,7 @@ pub async fn query_linux_portal_signals() -> Option<PortalSignals> {
 /// No-op on non-Linux platforms (Windows uses synchronous `WinRT` in [`OsSignals::detect_sync`]).
 #[cfg(not(target_os = "linux"))]
 pub async fn query_linux_portal_signals() -> Option<PortalSignals> {
-    None
+    std::future::ready(None).await
 }
 
 #[cfg(test)]
