@@ -288,8 +288,7 @@ pub(crate) fn atomic_write(
 }
 
 fn fsync_regular_file(path: &Path) -> Result<(), StorageError> {
-    let f = open_regular_file_nofollow(path)?;
-    f.sync_all().map_err(|e| StorageError::io(path, e))
+    crate::safe_io::fsync_regular_file_nofollow(path)
 }
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;

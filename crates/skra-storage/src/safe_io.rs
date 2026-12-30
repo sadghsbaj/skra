@@ -163,6 +163,63 @@ pub fn open_regular_file_nofollow(path: &Path) -> Result<File, StorageError> {
     Ok(file)
 }
 
+/// Flushes a regular file to stable storage without following symlinks or blocking on FIFOs.
+///
+/// On Windows, `FlushFileBuffers` (`File::sync_all`) requires `GENERIC_WRITE` on the opened
+/// handle (read-only handles fail with `ERROR_ACCESS_DENIED`), so this helper opens with
+/// `read(true).write(true)` + `FILE_FLAG_OPEN_REPARSE_POINT` on Windows and `O_RDONLY |
+/// O_NOFOLLOW | O_NONBLOCK` on Unix.
+///
+/// # Errors
+/// Returns [`StorageError`] if the file is missing, a symlink/non-regular file, or sync fails.
+pub fn fsync_regular_file_nofollow(path: &Path) -> Result<(), StorageError> {
+    #[cfg(not(windows))]
+    {
+        let file = open_regular_file_nofollow(path)?;
+        file.sync_all().map_err(|e| StorageError::io(path, e))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let clean = strip_trailing_separators(path);
+        let meta = fs::symlink_metadata(&clean).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::NotFound(clean.clone())
+            } else {
+                StorageError::io(&clean, e)
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::InvalidState {
+                code: "symlink_not_allowed",
+            });
+        }
+        if !meta.file_type().is_file() {
+            return Err(StorageError::InvalidState {
+                code: "expected_regular_file",
+            });
+        }
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Windows FlushFileBuffers requires write handle with FILE_FLAG_OPEN_REPARSE_POINT + fstat check"
+        )]
+        let file = opts.open(&clean).map_err(|e| StorageError::io(&clean, e))?;
+        let fmeta = file.metadata().map_err(|e| StorageError::io(&clean, e))?;
+        if !fmeta.file_type().is_file() {
+            return Err(StorageError::InvalidState {
+                code: "expected_regular_file",
+            });
+        }
+        file.sync_all().map_err(|e| StorageError::io(&clean, e))
+    }
+}
+
 /// Opens a regular file strictly without following symlinks or blocking on FIFOs, verifies its
 /// size does not exceed `max_bytes`, and reads its contents with a hard `max_bytes` upper bound.
 ///
