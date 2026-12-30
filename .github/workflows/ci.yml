@@ -180,6 +180,9 @@ jobs:
             libfreetype-dev \
             libvulkan1 \
             mesa-vulkan-drivers \
+            libegl1 \
+            libgbm1 \
+            vulkan-tools \
             libwayland-client0 \
             fonts-dejavu-core
 
@@ -221,14 +224,24 @@ jobs:
 
       - name: Run headless Lavapipe PNG preview smoke test
         env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          WGPU_BACKEND: vulkan
+          XDG_RUNTIME_DIR: ${{ runner.temp }}
+          RUST_LOG: gpui_renderer_wgpu=warn
         run: |
           set -euo pipefail
+          vulkaninfo --summary || true
           OUT="apps/desktop/target/preview-ci"
           cargo run --manifest-path apps/desktop/Cargo.toml --locked --features headless-preview --bin skra-desktop-preview -- "$OUT" 500
           test -s "$OUT/spike-dark.png"
           test -s "$OUT/spike-light.png"
           test -s "$OUT/spike-filter-muenchen-dark.png"
+          test -s "$OUT/gallery-dark.png"
+          test -s "$OUT/gallery-light.png"
+          test -s "$OUT/gallery-dark-hc.png"
+          test -s "$OUT/gallery-scale-125.png"
+          test -s "$OUT/gallery-narrow-600.png"
 
   desktop-windows:
     name: Desktop GPUI (Windows MSVC + UI Tests)

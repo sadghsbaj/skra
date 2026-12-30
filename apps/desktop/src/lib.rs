@@ -4,6 +4,9 @@ pub mod app_view;
 pub mod assets;
 pub mod chart_canvas;
 pub mod data;
+pub mod gallery;
+pub mod prefs;
+pub mod theme;
 pub mod tokens;
 
 /// Canonical Action Bus protocol version linked in-process by `skra-desktop`.

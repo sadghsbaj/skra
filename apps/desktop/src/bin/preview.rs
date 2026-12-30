@@ -19,6 +19,9 @@ use gpui_kit::{
 use skra_desktop::app_view::SpikeAppView;
 use skra_desktop::assets::{SkraAssets, register_bundled_fonts};
 use skra_desktop::data::{DEFAULT_SPIKE_ROWS, SpikeStore};
+use skra_desktop::gallery::GalleryFoundationView;
+use skra_desktop::prefs::os::OsSignals;
+use skra_desktop::prefs::{AppPreferences, AppearancePref, ContrastPref, UiScale};
 
 fn poll_ready<T: 'static>(task: gpui_kit::Task<T>) -> Result<T, String> {
     use std::future::Future as _;
@@ -123,6 +126,83 @@ fn render_scene_png(
     Ok(())
 }
 
+fn render_gallery_png(
+    appearance: AppearancePref,
+    contrast: ContrastPref,
+    scale: UiScale,
+    width: f32,
+    height: f32,
+    out_path: &PathBuf,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(SkraAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(|cx| {
+        if let Err(err) = register_bundled_fonts(cx) {
+            eprintln!("Warning: failed to register bundled fonts: {err}");
+        }
+        gpui_kit::init(cx);
+    });
+
+    let prefs = AppPreferences {
+        appearance,
+        contrast,
+        ui_scale: scale,
+        ..AppPreferences::default()
+    };
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(width), px(height)),
+                })),
+                focus: false,
+                show: false,
+                ..WindowOptions::default()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    GalleryFoundationView::new(prefs, OsSignals::default(), None, window, cx)
+                })
+            },
+        )
+    });
+    cx.run_until_parked();
+    let (handle, _view_entity) =
+        poll_ready(opening)?.map_err(|e| format!("failed opening gallery window: {e}"))?;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .map_err(|e| format!("gallery render_frame failed: {e}"))?;
+
+    let image = cx
+        .capture_screenshot(handle)
+        .map_err(|e| format!("gallery capture_screenshot failed: {e}"))?;
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+    }
+    image
+        .save(out_path)
+        .map_err(|e| format!("failed saving PNG {}: {e}", out_path.display()))?;
+
+    println!(
+        "Rendered {} ({}x{}) in {} ms",
+        out_path.display(),
+        image.width(),
+        image.height(),
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let out_dir = args
@@ -156,6 +236,57 @@ fn main() -> ExitCode {
         let out_path = out_dir.join(filename);
         if let Err(err) = render_scene_png(&store, dark, filter, &out_path) {
             eprintln!("Preview failed for {filename}: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let gallery_scenes = [
+        (
+            "gallery-dark.png",
+            AppearancePref::Dark,
+            ContrastPref::Standard,
+            UiScale::Pct100,
+            1120.0,
+            720.0,
+        ),
+        (
+            "gallery-light.png",
+            AppearancePref::Light,
+            ContrastPref::Standard,
+            UiScale::Pct100,
+            1120.0,
+            720.0,
+        ),
+        (
+            "gallery-dark-hc.png",
+            AppearancePref::Dark,
+            ContrastPref::High,
+            UiScale::Pct100,
+            1120.0,
+            720.0,
+        ),
+        (
+            "gallery-scale-125.png",
+            AppearancePref::Dark,
+            ContrastPref::Standard,
+            UiScale::Pct125,
+            1120.0,
+            720.0,
+        ),
+        (
+            "gallery-narrow-600.png",
+            AppearancePref::Dark,
+            ContrastPref::Standard,
+            UiScale::Pct100,
+            600.0,
+            480.0,
+        ),
+    ];
+    for (filename, appearance, contrast, scale, width, height) in gallery_scenes {
+        let out_path = out_dir.join(filename);
+        if let Err(err) = render_gallery_png(appearance, contrast, scale, width, height, &out_path)
+        {
+            eprintln!("Gallery preview failed for {filename}: {err}");
             return ExitCode::FAILURE;
         }
     }
