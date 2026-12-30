@@ -48,7 +48,8 @@ specs/
     ├── 0003-m2-query-engine.md
     ├── 0004-m2b-scripting-and-formulas.md
     ├── 0005-m3-sync-and-encryption.md
-    └── 0006-pre-m5-core-contracts-and-ffi.md
+    ├── 0006-pre-m5-core-contracts-and-ffi.md
+    └── 0007-m5-desktop-gpui-client.md
 ```
 
 ## Rollenverteilung & Arbeitsweise
