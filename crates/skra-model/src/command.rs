@@ -19,6 +19,7 @@ use crate::views::{DashboardDef, ViewDef};
 
 /// Specification for a column created alongside a table or via `AddColumn`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColumnSpec {
     /// Optional caller-assigned ID (generated as UUIDv7 when omitted).
     #[serde(default)]
@@ -42,7 +43,7 @@ pub struct ColumnSpec {
 
 /// Typed schema evolution command executed atomically by `skra-storage`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SchemaOp {
     /// Creates a new logical + physical table with optional initial columns.
     CreateTable {
@@ -444,7 +445,7 @@ pub struct CellIssue {
 
 /// Unified mutation command executed through `skra-storage`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     /// Applies a schema evolution operation.
     Schema(Box<SchemaOp>),

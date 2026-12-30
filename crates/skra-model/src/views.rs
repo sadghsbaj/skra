@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ColumnId, DashboardId, RelationId, ScriptId, TableId, ViewId};
-use crate::names::DisplayName;
+use crate::names::{ApiName, DisplayName};
 use crate::query::{
     AggregateClause, AggregateFunc, FilterExpr, FilterValue, GroupByClause, SortClause,
 };
@@ -266,11 +266,15 @@ pub struct ViewConfig {
 
 /// Persisted table view definition stored in `_skra_views`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewDef {
     /// Stable UUIDv7 view identifier.
     pub id: ViewId,
     /// Owning logical table identifier.
     pub table_id: TableId,
+    /// Optional stable automation / CLI identifier unique per table (Engine v6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_name: Option<ApiName>,
     /// User-facing view label.
     pub name: DisplayName,
     /// Presentation kind (`list`, `grid`, `form`, `kanban`, `calendar`, `timeline`, `gallery`, `summary`).
@@ -544,9 +548,13 @@ pub struct DashboardConfig {
 
 /// Persisted dashboard definition stored in `_skra_dashboards`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DashboardDef {
     /// Stable UUIDv7 dashboard identifier.
     pub id: DashboardId,
+    /// Optional stable automation / CLI identifier unique per database (Engine v6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_name: Option<ApiName>,
     /// User-facing dashboard label.
     pub name: DisplayName,
     /// Optional dashboard description.
@@ -608,6 +616,7 @@ mod tests {
         let view = ViewDef {
             id: ViewId::new_v7(),
             table_id: tid,
+            api_name: Some(ApiName::new("invoice_form")?),
             name: DisplayName::new("Invoice Form")?,
             kind: ViewKind::Form,
             config: ViewConfig {
@@ -713,6 +722,7 @@ mod tests {
 
         let dash = DashboardDef {
             id: DashboardId::new_v7(),
+            api_name: Some(ApiName::new("executive_overview")?),
             name: DisplayName::new("Executive Overview")?,
             description: "Revenue and pipeline".to_owned(),
             config: DashboardConfig {

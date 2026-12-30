@@ -129,6 +129,7 @@ fn build_sales_fixture() -> Result<SalesFixture, Box<dyn std::error::Error>> {
         view: Box::new(ViewDef {
             id: view_id,
             table_id,
+            api_name: None,
             name: DisplayName::new("Deals Projected")?,
             kind: ViewKind::Grid,
             config: ViewConfig {
@@ -192,6 +193,7 @@ fn f021_filter_control_single_and_multi_select_and_empty_extraction_fail_closed(
 
     let dashboard = DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("FilterControl & SelectBy")?,
         description: String::new(),
         config: DashboardConfig {
@@ -381,6 +383,7 @@ fn f029_scc_cycle_preserves_downstream_boolean_select_by_chart_categories_and_ty
     // Plus w-chart -> w-from-chart via `selected_categories`, and duplicate widget ID check.
     let dashboard = DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("SCC + Boolean + Chart")?,
         description: String::new(),
         config: DashboardConfig {
@@ -993,6 +996,7 @@ fn f018_f021_duplicate_filter_control_ignored_and_filter_control_state_parity()
     //    Widget 1 MUST be ignored and MUST NOT inject filters into downstream views!
     let dup_dashboard = DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("Duplicate FilterControl Guard")?,
         description: String::new(),
         config: DashboardConfig {
@@ -1074,6 +1078,7 @@ fn f018_f021_duplicate_filter_control_ignored_and_filter_control_state_parity()
     //    must truncate rendered `active_values` to `[A]` matching the injected filter (1 row).
     let single_fc_dashboard = DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("Single Select Parity")?,
         description: String::new(),
         config: DashboardConfig {

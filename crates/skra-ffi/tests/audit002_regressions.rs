@@ -553,6 +553,7 @@ fn preview_dashboard_layout_error_and_mode_matrix() -> TestResult {
         view: Box::new(ViewDef {
             id: vid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Main View")?,
             kind: ViewKind::Grid,
             config: ViewConfig::default(),
@@ -565,6 +566,7 @@ fn preview_dashboard_layout_error_and_mode_matrix() -> TestResult {
     let did = DashboardId::new_v7();
     let dash = DashboardDef {
         id: did,
+        api_name: None,
         name: DisplayName::new("Ops")?,
         description: String::new(),
         config: DashboardConfig {
@@ -778,6 +780,7 @@ fn concurrent_mid_query_cancel_and_dashboard_cancellation() -> TestResult {
     session.apply_schema_op_json(serde_json::to_string(&SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: did,
+            api_name: None,
             name: DisplayName::new("CancelDash")?,
             description: String::new(),
             config: DashboardConfig {

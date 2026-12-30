@@ -182,6 +182,24 @@ pub(super) fn try_apply_remote_v5_op(
                 conflict_logged: false,
             }))
         }
+        Err(StorageError::DuplicateName { .. }) => {
+            // Deterministically disambiguate colliding concurrent v6 `api_name` values so
+            // multi-peer CRDT sync and checkpoint rebootstrap always converge symmetrically!
+            let disambiguated = disambiguate_v5_api_name(schema_op);
+            let cmd_out = schema_ops::apply_schema_op_with_sync_flag(
+                conn,
+                paths,
+                &disambiguated,
+                false,
+                None,
+                false,
+            )?;
+            upsert_schema_hlc_monotonic(conn, ekind, &eid, attr, &sync_op.hlc, sync_op.op_id)?;
+            Ok(Some(SchemaApplyResult::Applied {
+                table_id: cmd_out.table_id,
+                conflict_logged: true,
+            }))
+        }
         Err(
             StorageError::TableNotFound(_)
             | StorageError::ColumnNotFound { .. }
@@ -192,6 +210,46 @@ pub(super) fn try_apply_remote_v5_op(
         ))),
         Err(other) => Err(other),
     }
+}
+
+fn disambiguate_api_name_with_id(
+    api: &skra_model::ApiName,
+    id_hex: &str,
+) -> Option<skra_model::ApiName> {
+    let suffix = &id_hex[..id_hex.len().min(6)];
+    let base = api.as_str();
+    let max_base = 63usize.saturating_sub(suffix.len() + 1);
+    let trimmed = &base[..base.len().min(max_base)];
+    skra_model::ApiName::new(format!("{trimmed}_{suffix}")).ok()
+}
+
+fn disambiguate_v5_api_name(op: &SchemaOp) -> SchemaOp {
+    let mut cloned = op.clone();
+    match &mut cloned {
+        SchemaOp::UpsertView { view } => {
+            let id_hex = view.id.to_hex32();
+            view.api_name = view
+                .api_name
+                .as_ref()
+                .and_then(|a| disambiguate_api_name_with_id(a, &id_hex));
+        }
+        SchemaOp::UpsertDashboard { dashboard } => {
+            let id_hex = dashboard.id.to_hex32();
+            dashboard.api_name = dashboard
+                .api_name
+                .as_ref()
+                .and_then(|a| disambiguate_api_name_with_id(a, &id_hex));
+        }
+        SchemaOp::UpsertImportProfile { profile } => {
+            let id_hex = profile.id.to_hex32();
+            profile.api_name = profile
+                .api_name
+                .as_ref()
+                .and_then(|a| disambiguate_api_name_with_id(a, &id_hex));
+        }
+        _ => {}
+    }
+    cloned
 }
 
 /// Emits ALL live Engine Format v5 definitions (`UpsertView` -> `UpsertImportProfile` ->

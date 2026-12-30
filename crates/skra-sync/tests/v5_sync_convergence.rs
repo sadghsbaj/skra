@@ -65,6 +65,7 @@ fn v5_two_peer_sync_concurrent_lww_upsert_vs_delete_and_checkpoint_rebootstrap()
     let view_keep = ViewDef {
         id: vid_keep,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("All Tasks")?,
         kind: ViewKind::Grid,
         config: ViewConfig {
@@ -78,6 +79,7 @@ fn v5_two_peer_sync_concurrent_lww_upsert_vs_delete_and_checkpoint_rebootstrap()
     let view_race = ViewDef {
         id: vid_race,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("Race View")?,
         kind: ViewKind::List,
         config: ViewConfig::default(),
@@ -95,6 +97,7 @@ fn v5_two_peer_sync_concurrent_lww_upsert_vs_delete_and_checkpoint_rebootstrap()
     let did = DashboardId::new_v7();
     let dash = DashboardDef {
         id: did,
+        api_name: None,
         name: DisplayName::new("Tasks Home")?,
         description: "Synced dashboard".to_owned(),
         config: DashboardConfig {
@@ -128,6 +131,7 @@ fn v5_two_peer_sync_concurrent_lww_upsert_vs_delete_and_checkpoint_rebootstrap()
     let profile = ImportProfileDef {
         id: pid,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("Tasks CSV")?,
         config: ImportProfileConfig {
             format: ImportFormat::Csv,
@@ -218,6 +222,7 @@ fn v5_two_peer_sync_concurrent_lww_upsert_vs_delete_and_checkpoint_rebootstrap()
     let did_local = DashboardId::new_v7();
     let local_dash = DashboardDef {
         id: did_local,
+        api_name: None,
         name: DisplayName::new("Peer B Local Board")?,
         description: "Created offline before rebootstrap".to_owned(),
         config: DashboardConfig::default(),
@@ -258,6 +263,7 @@ fn v5_out_of_order_deferral_delete_resurrection_lww_and_purged_table_discard() -
     let view = ViewDef {
         id: vid,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("OOO View")?,
         kind: ViewKind::Grid,
         config: ViewConfig::default(),
@@ -267,6 +273,7 @@ fn v5_out_of_order_deferral_delete_resurrection_lww_and_purged_table_discard() -
     };
     let dash = DashboardDef {
         id: did,
+        api_name: None,
         name: DisplayName::new("OOO Dashboard")?,
         description: String::new(),
         config: DashboardConfig {
@@ -392,6 +399,7 @@ fn v5_out_of_order_deferral_delete_resurrection_lww_and_purged_table_discard() -
         payload_json: serde_json::to_string(&SchemaOp::UpsertView {
             view: Box::new(ViewDef {
                 id: vid2,
+                api_name: None,
                 name: DisplayName::new("Stale")?,
                 ..view.clone()
             }),
@@ -415,6 +423,7 @@ fn v5_out_of_order_deferral_delete_resurrection_lww_and_purged_table_discard() -
         payload_json: serde_json::to_string(&SchemaOp::UpsertView {
             view: Box::new(ViewDef {
                 id: vid2,
+                api_name: None,
                 name: DisplayName::new("Resurrected Newer")?,
                 ..view.clone()
             }),
@@ -445,6 +454,7 @@ fn v5_out_of_order_deferral_delete_resurrection_lww_and_purged_table_discard() -
         payload_json: serde_json::to_string(&SchemaOp::UpsertView {
             view: Box::new(ViewDef {
                 id: ViewId::new_v7(),
+                api_name: None,
                 name: DisplayName::new("After Purge")?,
                 ..view
             }),
@@ -495,6 +505,7 @@ fn audit002_f003_deleted_v5_entities_emit_checkpoint_tombstones_no_zombie_resurr
         view: Box::new(ViewDef {
             id: vid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Deleted View")?,
             kind: ViewKind::Grid,
             config: ViewConfig::default(),
@@ -506,6 +517,7 @@ fn audit002_f003_deleted_v5_entities_emit_checkpoint_tombstones_no_zombie_resurr
     peer_a.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: did,
+            api_name: None,
             name: DisplayName::new("Deleted Dash")?,
             description: String::new(),
             config: DashboardConfig::default(),
@@ -518,6 +530,7 @@ fn audit002_f003_deleted_v5_entities_emit_checkpoint_tombstones_no_zombie_resurr
         profile: Box::new(ImportProfileDef {
             id: pid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Deleted Profile")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,
@@ -551,6 +564,7 @@ fn audit002_f003_deleted_v5_entities_emit_checkpoint_tombstones_no_zombie_resurr
         view: Box::new(ViewDef {
             id: vid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Stale Zombie View")?,
             kind: ViewKind::List,
             config: ViewConfig::default(),
@@ -562,6 +576,7 @@ fn audit002_f003_deleted_v5_entities_emit_checkpoint_tombstones_no_zombie_resurr
     peer_b.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: did,
+            api_name: None,
             name: DisplayName::new("Stale Zombie Dash")?,
             description: String::new(),
             config: DashboardConfig::default(),
@@ -574,6 +589,7 @@ fn audit002_f003_deleted_v5_entities_emit_checkpoint_tombstones_no_zombie_resurr
         profile: Box::new(ImportProfileDef {
             id: pid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Stale Zombie Profile")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,
@@ -712,6 +728,7 @@ fn audit002_f004_checkpoint_preserves_dashboard_with_active_view_archived_table_
         view: Box::new(ViewDef {
             id: vid_active,
             table_id: tid_active,
+            api_name: None,
             name: DisplayName::new("Active Grid")?,
             kind: ViewKind::Grid,
             config: ViewConfig::default(),
@@ -725,6 +742,7 @@ fn audit002_f004_checkpoint_preserves_dashboard_with_active_view_archived_table_
     peer_a.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: did,
+            api_name: None,
             name: DisplayName::new("Mixed Board")?,
             description: "Active view + archived KPI + scripts".to_owned(),
             config: DashboardConfig {
@@ -900,6 +918,7 @@ fn audit002_f005_concurrent_archive_delete_view_purge_vs_v5_upserts_converge_ide
         view: Box::new(ViewDef {
             id: vid1,
             table_id: tid1,
+            api_name: None,
             name: DisplayName::new("Orders Grid")?,
             kind: ViewKind::Grid,
             config: ViewConfig::default(),
@@ -941,6 +960,7 @@ fn audit002_f005_concurrent_archive_delete_view_purge_vs_v5_upserts_converge_ide
     peer_b.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: did,
+            api_name: None,
             name: DisplayName::new("Concurrent Board")?,
             description: String::new(),
             config: DashboardConfig {
@@ -997,6 +1017,7 @@ fn audit002_f005_concurrent_archive_delete_view_purge_vs_v5_upserts_converge_ide
         profile: Box::new(ImportProfileDef {
             id: pid,
             table_id: tid1,
+            api_name: None,
             name: DisplayName::new("Orders Import")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,
@@ -1158,6 +1179,7 @@ fn audit002_round2_new_reg_1_concurrent_change_column_type_to_rollup_vs_import_p
         profile: Box::new(ImportProfileDef {
             id: pid,
             table_id: t_parent,
+            api_name: None,
             name: DisplayName::new("Accounts CSV")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,
@@ -1274,6 +1296,7 @@ fn audit002_round3_f024_concurrent_purge_table_vs_dashboard_action_button_conver
     peer_b.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: d1,
+            api_name: None,
             name: DisplayName::new("Tasks Ops")?,
             description: String::new(),
             config: DashboardConfig {
@@ -1412,6 +1435,7 @@ fn audit002_round4_f024_concurrent_purge_table_vs_new_script_and_dashboard_conve
     peer_b.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: d1,
+            api_name: None,
             name: DisplayName::new("Concurrent Actions")?,
             description: String::new(),
             config: DashboardConfig {
@@ -1546,6 +1570,7 @@ fn audit002_round5_f024_three_peer_ooo_pending_create_script_then_purge_table_co
     peer_b.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: d1,
+            api_name: None,
             name: DisplayName::new("Jobs Ops")?,
             description: String::new(),
             config: DashboardConfig {

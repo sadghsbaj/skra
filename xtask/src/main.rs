@@ -12,6 +12,7 @@
 
 mod guardrails;
 mod lint_scan;
+mod schemas;
 mod tokens;
 
 use std::env;
@@ -46,6 +47,14 @@ fn main() -> ExitCode {
         }
         (Some("codegen-tokens"), [flag, dir]) if flag == "--out-dir" => {
             tokens::run_codegen_tokens(&workspace_root(), false, Some(Path::new(dir)))
+        }
+        (Some("codegen-schemas"), []) => schemas::run_codegen_schemas(&workspace_root(), false),
+        (Some("codegen-schemas"), [flag]) if flag == "--check" => {
+            schemas::run_codegen_schemas(&workspace_root(), true)
+        }
+        (Some("check-api-compat"), []) => schemas::run_check_api_compat(&workspace_root(), false),
+        (Some("check-api-compat"), [flag]) if flag == "--update-baseline" => {
+            schemas::run_check_api_compat(&workspace_root(), true)
         }
         (Some(other), []) => Err(format!(
             "unknown xtask command `{other}` (run `cargo xtask --help`)"
@@ -90,6 +99,12 @@ fn print_help() {
     println!(
         "  cargo xtask codegen-tokens [--check]  Generate or verify CSS/Kotlin tokens from OKLCH JSON"
     );
+    println!(
+        "  cargo xtask codegen-schemas [--check] Generate or verify Action Bus JSON Schemas & manifest"
+    );
+    println!(
+        "  cargo xtask check-api-compat          Verify zero breaking changes vs frozen v0.1 baseline"
+    );
 }
 
 fn run_tier1() -> Result<(), String> {
@@ -100,6 +115,9 @@ fn run_tier1() -> Result<(), String> {
 
     println!("==> [Tier 1] Checking design token codegen parity");
     tokens::check_tokens_codegen(&workspace_root())?;
+
+    println!("==> [Tier 1] Checking Action Bus protocol schema parity");
+    schemas::check_schemas_codegen(&workspace_root())?;
 
     println!(
         "==> [Tier 1] Checking offline guardrails (licenses, FFI feature hygiene, lint suppressions)"
@@ -199,6 +217,9 @@ fn run_tier2() -> Result<(), String> {
 
     println!("==> [Tier 2] Checking Kotlin UniFFI bindings");
     check_ffi_bindings()?;
+
+    println!("==> [Tier 2] Checking Action Bus API backward compatibility");
+    schemas::run_check_api_compat(&workspace_root(), false)?;
 
     if has_cargo_subcommand("deny") {
         println!("==> [Tier 2] Running cargo-deny (licenses, advisories, bans)");

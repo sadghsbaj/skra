@@ -614,6 +614,7 @@ pub enum CountMode {
 
 /// Complete typed query specification for paginated table views.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuerySpec {
     /// Target logical table.
     pub table_id: TableId,
@@ -743,6 +744,7 @@ pub struct AggregateSortClause {
 
 /// Specification for grouped aggregations and table footer summaries.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AggregateSpec {
     /// Target logical table.
     pub table_id: TableId,
@@ -843,6 +845,7 @@ pub struct FindFormRow {
 
 /// Structured Find Mode request compiled into a typed [`FilterExpr`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FindFormRequest {
     /// Target logical table.
     pub table_id: TableId,

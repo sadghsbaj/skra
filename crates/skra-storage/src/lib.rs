@@ -1,6 +1,7 @@
 //! Local-first SQLite storage engine, transactional migrations, tiered content-addressed
 //! blobs, undo/redo, operation logging, and integrity verification for Skra.
 
+mod action_ops;
 pub mod blobs;
 pub mod bundle;
 mod catalog;
@@ -13,6 +14,7 @@ pub mod fts;
 pub mod records;
 mod schema_ops;
 mod schema_v5;
+pub mod schema_v6;
 mod script_host;
 pub mod sync_bridge;
 mod undo;
@@ -79,9 +81,11 @@ use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::Connection;
 use skra_model::{
-    BlobHash, CatalogSnapshot, CellIssue, Command, CommandOutcome, CsvExportOptions, ImportFormat,
-    ImportPreview, ImportProfileConfig, ImportReport, RecordId, RelationId, SchemaDump,
-    SchemaImpactReport, SchemaOp, TableId, TabularExportOptions,
+    AuditEntry, AuditOutcome, BlobHash, CallerKind, CatalogSnapshot, CellIssue, ChangeEvent,
+    ColumnId, Command, CommandOutcome, CsvExportOptions, DryRunReport, HlcTimestamp, ImportFormat,
+    ImportPreview, ImportProfileConfig, ImportReport, MigrationRecord, Preconditions, RecordId,
+    RelationId, SchemaDump, SchemaImpactReport, SchemaOp, TableId, TabularExportOptions, TxId,
+    UndoEntrySummary, UndoStatus,
 };
 
 pub use blobs::{BlobMeta, BlobTier, GcReport, INLINE_BLOB_THRESHOLD_BYTES};
@@ -161,6 +165,25 @@ impl Database {
                 readers: Mutex::new(Vec::new()),
             },
             warnings,
+        })
+    }
+
+    /// Opens an existing Skra database bundle strictly read-only without mutating any files,
+    /// `manifest.json`, `tmp/`, or triggering in-place migrations.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::NotFound`], [`StorageError::NotASkraDatabase`], or
+    /// [`StorageError::UnsupportedNewerFormat`].
+    pub fn open_readonly(bundle_dir: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let paths = BundlePaths::new(bundle_dir.as_ref());
+        let (conn, ver) = bundle::validate_header_readonly(&paths.sqlite)?;
+        let manifest = read_manifest(&paths.manifest)
+            .or_else(|_| catalog::read_manifest_from_meta(&conn, ver))?;
+        Ok(Self {
+            paths,
+            manifest,
+            writer: Mutex::new(conn),
+            readers: Mutex::new(Vec::new()),
         })
     }
 
@@ -691,6 +714,325 @@ impl Database {
     ) -> Result<ImportReport, StorageError> {
         exchange::run_tabular_import(self, table_id, path.as_ref(), profile)
     }
+
+    // --- Engine Format v6 & Unified Action Bus Support ---
+
+    /// Executes a [`Command`] with optimistic concurrency [`Preconditions`] and tags
+    /// `_skra_undo_log` with `(caller_kind, caller_id)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on precondition mismatch, validation failure, or SQLite error.
+    pub fn execute_with_preconditions(
+        &self,
+        command: Command,
+        preconditions: Preconditions,
+        caller_kind: CallerKind,
+        caller_id: &str,
+    ) -> Result<CommandOutcome, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::execute_with_preconditions(
+            &mut conn,
+            &self.paths,
+            command,
+            preconditions,
+            caller_kind,
+            caller_id,
+        )
+    }
+
+    /// Simulates a [`Command`] inside a rolled-back `SAVEPOINT` without mutating the database.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on precondition mismatch, validation failure, or SQLite error.
+    pub fn execute_dry_run(
+        &self,
+        command: &Command,
+        preconditions: Preconditions,
+    ) -> Result<DryRunReport, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::execute_dry_run(&mut conn, command, preconditions)
+    }
+
+    /// Executes a composable record/link batch with preconditions and tags `_skra_undo_log`
+    /// with `(caller_kind, caller_id)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on precondition mismatch, non-batchable command, or validation error.
+    pub fn execute_batch_with_preconditions(
+        &self,
+        commands: &[Command],
+        preconditions: Preconditions,
+        caller_kind: CallerKind,
+        caller_id: &str,
+    ) -> Result<Vec<CommandOutcome>, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::execute_batch_with_preconditions(
+            &mut conn,
+            commands,
+            preconditions,
+            caller_kind,
+            caller_id,
+        )
+    }
+
+    /// Simulates a composable record/link batch inside a single rolled-back transaction.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on precondition mismatch, non-batchable command, or validation error.
+    pub fn execute_batch_dry_run(
+        &self,
+        commands: &[Command],
+        preconditions: Preconditions,
+    ) -> Result<DryRunReport, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::execute_batch_dry_run(&mut conn, commands, preconditions)
+    }
+
+    /// Deterministically upserts a single record matched by `match_columns` atomically inside
+    /// a single `BEGIN IMMEDIATE` transaction.
+    /// Returns `(outcome, inserted)` where `inserted == true` means a new row was created.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::AmbiguousKeyMatch`] if `>= 2` active rows match, precondition errors,
+    /// or validation/SQLite errors.
+    pub fn upsert_record(
+        &self,
+        table_id: TableId,
+        match_columns: &[ColumnId],
+        values: &std::collections::BTreeMap<ColumnId, skra_model::CellValue>,
+        caller_kind: CallerKind,
+        caller_id: &str,
+    ) -> Result<(CommandOutcome, bool), StorageError> {
+        self.upsert_record_with_preconditions(
+            table_id,
+            match_columns,
+            values,
+            Preconditions::default(),
+            caller_kind,
+            caller_id,
+        )
+    }
+
+    /// Atomically upserts a single record with optimistic concurrency [`Preconditions`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on precondition conflict, ambiguity, validation, or SQLite error.
+    pub fn upsert_record_with_preconditions(
+        &self,
+        table_id: TableId,
+        match_columns: &[ColumnId],
+        values: &std::collections::BTreeMap<ColumnId, skra_model::CellValue>,
+        preconditions: Preconditions,
+        caller_kind: CallerKind,
+        caller_id: &str,
+    ) -> Result<(CommandOutcome, bool), StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::upsert_record(
+            &mut conn,
+            table_id,
+            match_columns,
+            values,
+            preconditions,
+            caller_kind,
+            caller_id,
+        )
+    }
+
+    /// Simulates an atomic upsert inside a rolled-back `BEGIN IMMEDIATE` transaction.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on precondition conflict, ambiguity, validation, or SQLite error.
+    pub fn upsert_record_dry_run(
+        &self,
+        table_id: TableId,
+        match_columns: &[ColumnId],
+        values: &std::collections::BTreeMap<ColumnId, skra_model::CellValue>,
+        preconditions: Preconditions,
+    ) -> Result<(DryRunReport, bool), StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::upsert_record_dry_run(&mut conn, table_id, match_columns, values, preconditions)
+    }
+
+    /// Returns metadata for a persisted blob in `_skra_blobs`, or `None` if absent.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite decode failures.
+    pub fn get_blob_meta(&self, hash: BlobHash) -> Result<Option<BlobMeta>, StorageError> {
+        self.with_reader(|conn| blobs::get_blob_meta(conn, hash))
+    }
+
+    /// Returns current Undo/Redo stack status.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn undo_status(&self) -> Result<UndoStatus, StorageError> {
+        self.with_reader(undo::undo_status)
+    }
+
+    /// Lists up to `limit` newest entries from `_skra_undo_log`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn list_undo_entries(&self, limit: usize) -> Result<Vec<UndoEntrySummary>, StorageError> {
+        self.with_reader(|conn| undo::list_undo_entries(conn, limit))
+    }
+
+    /// Reverts a specific transaction ONLY if owned by `(caller_kind, caller_id)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::UndoTxNotOwned`] if the transaction is missing, already undone,
+    /// belongs to another caller, or contains a schema operation.
+    pub fn undo_own_tx(
+        &self,
+        tx_id: TxId,
+        caller_kind: CallerKind,
+        caller_id: &str,
+    ) -> Result<CommandOutcome, StorageError> {
+        let mut conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        undo::undo_own_tx(&mut conn, &self.paths, tx_id, caller_kind, caller_id)
+    }
+
+    /// Looks up a non-expired idempotency cache entry in `_skra_idempotency`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::IdempotencyConflict`] if the key exists with a different payload hash.
+    pub fn lookup_idempotency(
+        &self,
+        scope_key: &str,
+        idempotency_key: &str,
+        incoming_hash: &[u8; 32],
+    ) -> Result<Option<String>, StorageError> {
+        self.with_reader(|conn| {
+            schema_v6::lookup_idempotency(
+                conn,
+                scope_key,
+                idempotency_key,
+                incoming_hash,
+                catalog::now_ms(),
+            )
+        })
+    }
+
+    /// Stores a committed response JSON in `_skra_idempotency`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_idempotency(
+        &self,
+        scope_key: &str,
+        idempotency_key: &str,
+        action_id: &str,
+        request_hash: &[u8; 32],
+        response_json: &str,
+        ttl_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        schema_v6::store_idempotency(
+            &conn,
+            scope_key,
+            idempotency_key,
+            action_id,
+            request_hash,
+            response_json,
+            catalog::now_ms(),
+            ttl_ms,
+        )
+    }
+
+    /// Appends one entry to the device-local `_skra_audit_log`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_audit_entry(
+        &self,
+        caller_kind: CallerKind,
+        caller_id: &str,
+        action_kind: &str,
+        target_table: Option<TableId>,
+        affected_rows: u64,
+        tx_id: Option<TxId>,
+        outcome: AuditOutcome,
+        summary_json: &str,
+    ) -> Result<i64, StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        schema_v6::append_audit_entry(
+            &conn,
+            caller_kind,
+            caller_id,
+            action_kind,
+            target_table,
+            affected_rows,
+            tx_id,
+            outcome,
+            summary_json,
+        )
+    }
+
+    /// Lists up to `limit` newest entries from `_skra_audit_log`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn list_audit_log(&self, limit: usize) -> Result<Vec<AuditEntry>, StorageError> {
+        self.with_reader(|conn| schema_v6::list_audit_log(conn, limit))
+    }
+
+    /// Returns the current monotonic change revision (`MAX(change_seq)`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn current_change_revision(&self) -> Result<u64, StorageError> {
+        self.with_reader(schema_v6::current_change_revision)
+    }
+
+    /// Lists up to `limit` [`ChangeEvent`]s strictly after `after_seq`.
+    /// Returns `(events, next_seq, resync_required)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn list_changes_since(
+        &self,
+        after_seq: u64,
+        table_filter: Option<&[TableId]>,
+        include_global_events: bool,
+        limit: usize,
+    ) -> Result<(Vec<ChangeEvent>, u64, bool), StorageError> {
+        self.with_reader(|conn| {
+            schema_v6::list_changes_since(
+                conn,
+                after_seq,
+                table_filter,
+                include_global_events,
+                limit,
+            )
+        })
+    }
+
+    /// Lists all persisted migration records from `_skra_migrations`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn list_migrations(&self) -> Result<Vec<MigrationRecord>, StorageError> {
+        self.with_reader(schema_v6::list_migrations)
+    }
+
+    /// Reads the current replica [`HlcTimestamp`] watermark from `_skra_meta`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn read_hlc_watermark(&self) -> Result<HlcTimestamp, StorageError> {
+        self.with_reader(action_ops::read_hlc_watermark)
+    }
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns `(busy, log_frames, checkpointed_frames)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failures.
+    pub fn wal_checkpoint_truncate(&self) -> Result<(i64, i64, i64), StorageError> {
+        let conn = self.writer.lock().map_err(|_| StorageError::LockPoisoned)?;
+        action_ops::wal_checkpoint_truncate(&conn)
+    }
 }
 
 #[cfg(test)]
@@ -703,6 +1045,6 @@ mod tests {
         assert!(policy.wal_mode);
         assert!(policy.enforce_foreign_keys);
         assert!(policy.verify_on_open);
-        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(5));
+        assert_eq!(CATALOG_SCHEMA_VERSION, skra_model::SchemaVersion(6));
     }
 }

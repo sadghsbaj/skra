@@ -1,5 +1,6 @@
 //! Command-line interface for Skra (strict read-only diagnostics, queries, integrity checks, and backups).
 
+mod action_cmd;
 mod exchange_cmd;
 mod sync_cmd;
 
@@ -53,6 +54,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
         Some("import") => exchange_cmd::cmd_import(&args[1..]),
         Some("dump-schema") => exchange_cmd::cmd_dump_schema(&args[1..]),
         Some("sync") => sync_cmd::cmd_sync(&args[1..]),
+        Some("capabilities") => action_cmd::cmd_capabilities(&args[1..]),
+        Some("exec") => action_cmd::cmd_exec(&args[1..]),
+        Some("watch") => action_cmd::cmd_watch(&args[1..]),
+        Some("audit") => Ok(action_cmd::cmd_audit(&args[1..])),
+        Some("history") => Ok(action_cmd::cmd_history(&args[1..])),
+        Some("palette") => Ok(action_cmd::cmd_palette(&args[1..])),
         Some("--version" | "-V") => {
             println!("skra {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -972,5 +979,13 @@ fn print_usage() {
         "  skra dump-schema <dir> [--out <path>]           Emit deterministic JSON schema dump"
     );
     println!("  skra sync <keygen|status|conflicts|folder>      Manage multi-device E2EE sync");
+    println!(
+        "  skra capabilities [--json]                      List Action Bus protocol & actions"
+    );
+    println!("  skra exec <dir> (--stdin | --action <id>)       Dispatch Action Bus envelope");
+    println!("  skra watch <dir> [--since N] [--once] [--json]  Poll monotonic change feed");
+    println!("  skra audit <dir> [--limit N] [--json]           Inspect device-local audit trail");
+    println!("  skra history <dir> [status|list|undo|redo]      Inspect or revert undo history");
+    println!("  skra palette <dir> <query> [--json]             Run shared Command Palette search");
     println!("  skra --version                                  Print version");
 }

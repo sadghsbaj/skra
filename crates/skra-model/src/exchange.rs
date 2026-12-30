@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ColumnId, ImportProfileId, TableId};
-use crate::names::DisplayName;
+use crate::names::{ApiName, DisplayName};
 use crate::query::{FilterExpr, Locale, SortClause};
 use crate::schema::{ColumnDef, FieldType, RelationDef, ScriptDef, TableDef};
 use crate::views::{DashboardDef, ViewDef};
@@ -210,11 +210,15 @@ pub struct ImportProfileConfig {
 
 /// Persisted import profile stored in `_skra_import_profiles`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportProfileDef {
     /// Stable UUIDv7 import profile identifier.
     pub id: ImportProfileId,
     /// Owning logical target table identifier.
     pub table_id: TableId,
+    /// Optional stable automation / CLI identifier unique per table (Engine v6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_name: Option<ApiName>,
     /// User-facing profile name.
     pub name: DisplayName,
     /// Saved format, delimiter, mapping, upsert, and error-handling settings.
@@ -454,6 +458,7 @@ mod tests {
         let profile = ImportProfileDef {
             id: ImportProfileId::new_v7(),
             table_id: tid,
+            api_name: Some(ApiName::new("monthly_bank_statement")?),
             name: DisplayName::new("Monthly Bank Statement")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,

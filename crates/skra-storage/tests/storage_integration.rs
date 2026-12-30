@@ -2949,7 +2949,10 @@ fn m2b_formulas_dag_cross_table_actions_triggers_and_v2_to_v3_migration() -> Tes
         )?;
     }
     let reopened = Database::open(&db_dir, StoragePolicy::default())?;
-    assert_eq!(reopened.db.manifest().format_version, 5);
+    assert_eq!(
+        reopened.db.manifest().format_version,
+        skra_storage::CATALOG_SCHEMA_VERSION.0
+    );
     assert!(reopened.db.verify()?.ok);
 
     Ok(())

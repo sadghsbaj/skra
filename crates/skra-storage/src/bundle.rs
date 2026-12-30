@@ -20,7 +20,7 @@ use crate::fts;
 pub const SKRA_APPLICATION_ID: i32 = 0x534B_5241;
 
 /// Current on-disk Skra catalog / engine format version stored in `PRAGMA user_version`.
-pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(5);
+pub const CATALOG_SCHEMA_VERSION: SchemaVersion = SchemaVersion(6);
 
 /// Safety-first SQLite runtime policy for opening a Skra database bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +697,7 @@ pub(crate) fn bootstrap_new_database(
             catalog::create_scripts_v3(&tx)?;
             crate::sync_bridge::schema_v4::create_sync_v4(&tx)?;
             crate::schema_v5::create_v5_tables(&tx)?;
+            crate::schema_v6::create_v6_tables(&tx)?;
             catalog::ensure_hot_indexes(&tx)?;
             catalog::write_initial_meta(
                 &tx,
@@ -814,6 +815,7 @@ pub(crate) fn open_existing_database(
     catalog::ensure_hot_indexes(&conn)?;
     crate::sync_bridge::schema_v4::ensure_sync_v4_extensions(&conn)?;
     crate::schema_v5::ensure_v5_tables(&conn)?;
+    crate::schema_v6::ensure_v6_tables(&conn)?;
 
     let authoritative_manifest = catalog::read_manifest_from_meta(&conn, CATALOG_SCHEMA_VERSION.0)?;
     let disk_manifest = read_manifest(&paths.root).ok();
@@ -978,6 +980,25 @@ fn run_engine_migrations(
                     mid.as_bytes().as_slice(),
                     5i64,
                     "{\"engine_migration\":\"v4_to_v5_views_dashboards_import_profiles\"}",
+                    "{}",
+                    backup_path.to_string_lossy().into_owned(),
+                    ts,
+                ],
+            )?;
+        }
+        if locked_ver < 6 {
+            let ts = now_ms();
+            crate::schema_v6::migrate_v5_to_v6(&tx)?;
+            tx.pragma_update(None, "user_version", 6u32)?;
+            let mid = skra_model::MigrationId::new_v7();
+            tx.execute(
+                "INSERT INTO _skra_migrations(
+                    migration_id, kind, schema_version, op_json, impact_json, backup_path, applied_at
+                 ) VALUES (?1, 'engine', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    mid.as_bytes().as_slice(),
+                    6i64,
+                    "{\"engine_migration\":\"v5_to_v6_action_bus_idempotency_audit_change_feed\"}",
                     "{}",
                     backup_path.to_string_lossy().into_owned(),
                     ts,

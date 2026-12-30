@@ -173,6 +173,7 @@ fn build_crm_fixture() -> Result<CrmFixture, Box<dyn std::error::Error>> {
         view: Box::new(ViewDef {
             id: customers_view,
             table_id: customers_table,
+            api_name: None,
             name: DisplayName::new("All Customers")?,
             kind: ViewKind::List,
             config: ViewConfig {
@@ -190,6 +191,7 @@ fn build_crm_fixture() -> Result<CrmFixture, Box<dyn std::error::Error>> {
         view: Box::new(ViewDef {
             id: invoices_view,
             table_id: invoices_table,
+            api_name: None,
             name: DisplayName::new("Customer Invoices")?,
             kind: ViewKind::Grid,
             config: ViewConfig {
@@ -234,6 +236,7 @@ fn make_crm_dashboard(
 ) -> Result<DashboardDef, Box<dyn std::error::Error>> {
     Ok(DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("CRM Revenue Dashboard")?,
         description: "Customers linked to invoices, KPIs, and charts".to_owned(),
         config: DashboardConfig {
@@ -603,6 +606,7 @@ fn json_schema_contracts_match_serialized_model_types_and_tokens()
     let view = ViewDef {
         id: ViewId::new_v7(),
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("Main Grid")?,
         kind: ViewKind::Grid,
         config: ViewConfig {
@@ -632,6 +636,7 @@ fn json_schema_contracts_match_serialized_model_types_and_tokens()
     // Verify DashboardDef recursively against dashboard.schema.json
     let dash = DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("Overview")?,
         description: "Desc".to_owned(),
         config: DashboardConfig {
@@ -700,6 +705,7 @@ fn json_schema_contracts_match_serialized_model_types_and_tokens()
     let profile = ImportProfileDef {
         id: ImportProfileId::new_v7(),
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("CSV Import")?,
         config: ImportProfileConfig {
             format: ImportFormat::Csv,
@@ -941,6 +947,7 @@ fn json_schema_contracts_match_serialized_model_types_and_tokens()
     // and rejects malformed args / extra properties.
     let mut valid_dash_with_filter = serde_json::to_value(&DashboardDef {
         id: DashboardId::new_v7(),
+        api_name: None,
         name: DisplayName::new("Filtered Dashboard")?,
         description: String::new(),
         config: DashboardConfig {

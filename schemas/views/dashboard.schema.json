@@ -8,6 +8,7 @@
   "required": ["id", "name", "created_at", "updated_at"],
   "properties": {
     "id": { "$ref": "#/$defs/Uuid" },
+    "api_name": { "oneOf": [{ "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" }, { "type": "null" }] },
     "name": { "type": "string", "minLength": 1, "maxLength": 128 },
     "description": { "type": "string" },
     "config": { "$ref": "#/$defs/DashboardConfig" },

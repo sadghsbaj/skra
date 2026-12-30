@@ -537,6 +537,7 @@ fn commands_queries_search_cancel_and_render_ir() -> TestResult {
     let view_def = ViewDef {
         id: vid,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("All Tasks")?,
         kind: ViewKind::Grid,
         config: ViewConfig::default(),
@@ -551,6 +552,7 @@ fn commands_queries_search_cancel_and_render_ir() -> TestResult {
     let did = DashboardId::new_v7();
     let dash_def = DashboardDef {
         id: did,
+        api_name: None,
         name: DisplayName::new("Executive")?,
         description: "Summary".to_owned(),
         config: DashboardConfig {
@@ -608,6 +610,7 @@ fn commands_queries_search_cancel_and_render_ir() -> TestResult {
     let prof_def = ImportProfileDef {
         id: pid,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("CSV Default")?,
         config: ImportProfileConfig {
             format: ImportFormat::Csv,

@@ -296,7 +296,9 @@ pub(crate) fn apply_soft_delete_raw(
     let tbl_q = quote_ident(&table.physical_name);
     let ts = now_ms();
     let changed = tx.execute(
-        &format!("UPDATE {tbl_q} SET _deleted_at = ?1, _updated_at = ?1 WHERE _id = ?2"),
+        &format!(
+            "UPDATE {tbl_q} SET _deleted_at = ?1, _updated_at = MAX(?1, _updated_at + 1) WHERE _id = ?2"
+        ),
         params![ts, record_id.as_bytes().as_slice()],
     )?;
     if changed == 0 {
@@ -326,7 +328,9 @@ pub(crate) fn apply_restore_raw(
     let tbl_q = quote_ident(&table.physical_name);
     let ts = now_ms();
     let changed = tx.execute(
-        &format!("UPDATE {tbl_q} SET _deleted_at = NULL, _updated_at = ?1 WHERE _id = ?2"),
+        &format!(
+            "UPDATE {tbl_q} SET _deleted_at = NULL, _updated_at = MAX(?1, _updated_at + 1) WHERE _id = ?2"
+        ),
         params![ts, record_id.as_bytes().as_slice()],
     )?;
     if changed == 0 {
@@ -360,7 +364,7 @@ pub(crate) fn apply_patch_raw(
     let cols = catalog::load_table_columns(tx, table_id)?;
     let ts = now_ms();
 
-    let mut set_clauses = vec!["_updated_at = ?1".to_owned()];
+    let mut set_clauses = vec!["_updated_at = MAX(?1, _updated_at + 1)".to_owned()];
     let mut sql_params: Vec<SqlValue> = vec![SqlValue::Integer(ts)];
     for (col_id, val) in values {
         let col = cols

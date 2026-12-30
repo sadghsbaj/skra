@@ -68,6 +68,13 @@ pub struct IsoDate {
 }
 
 impl IsoDate {
+    /// Canonical Unix epoch calendar date (`1970-01-01`).
+    pub const UNIX_EPOCH: Self = Self {
+        year: 1970,
+        month: 1,
+        day: 1,
+    };
+
     /// Constructs a validated calendar [`IsoDate`].
     ///
     /// # Errors

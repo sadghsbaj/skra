@@ -1,0 +1,515 @@
+{
+  "$defs": {
+    "ApiError": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/ErrorCategory"
+        },
+        "code": {
+          "$ref": "#/$defs/ApiErrorCode"
+        },
+        "details": {
+          "items": {
+            "$ref": "#/$defs/FieldErrorDetail"
+          },
+          "type": "array"
+        },
+        "exit_code": {
+          "maximum": 7,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "http_status": {
+          "maximum": 599,
+          "minimum": 400,
+          "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "retry_after_ms": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "category",
+        "http_status",
+        "exit_code",
+        "retryable",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ApiErrorCode": {
+      "enum": [
+        "SKRA_USAGE",
+        "SKRA_INVALID_JSON",
+        "SKRA_UNKNOWN_FIELD",
+        "SKRA_UNSUPPORTED_PROTOCOL",
+        "SKRA_UNKNOWN_ACTION",
+        "SKRA_INVALID_CURSOR",
+        "SKRA_LIMIT_EXCEEDED",
+        "SKRA_VALIDATION",
+        "SKRA_INVALID_INPUT",
+        "SKRA_AMBIGUOUS_REFERENCE",
+        "SKRA_FORMULA_ERROR",
+        "SKRA_FORMULA_CYCLE",
+        "SKRA_CONFIRMATION_REQUIRED",
+        "SKRA_NOT_BATCHABLE",
+        "SKRA_EMPTY_HISTORY",
+        "SKRA_NOT_FOUND",
+        "SKRA_TABLE_NOT_FOUND",
+        "SKRA_COLUMN_NOT_FOUND",
+        "SKRA_RECORD_NOT_FOUND",
+        "SKRA_RELATION_NOT_FOUND",
+        "SKRA_VIEW_NOT_FOUND",
+        "SKRA_DASHBOARD_NOT_FOUND",
+        "SKRA_SCRIPT_NOT_FOUND",
+        "SKRA_IMPORT_PROFILE_NOT_FOUND",
+        "SKRA_BLOB_NOT_FOUND",
+        "SKRA_CONFLICT",
+        "SKRA_OPTIMISTIC_LOCK_CONFLICT",
+        "SKRA_SCHEMA_VERSION_CONFLICT",
+        "SKRA_IDEMPOTENCY_CONFLICT",
+        "SKRA_DUPLICATE_NAME",
+        "SKRA_CONSTRAINT_VIOLATION",
+        "SKRA_DELETE_RESTRICTED",
+        "SKRA_UNAUTHENTICATED",
+        "SKRA_PERMISSION_DENIED",
+        "SKRA_READ_ONLY_MODE",
+        "SKRA_UNTRUSTED_SCRIPT",
+        "SKRA_APPROVAL_REQUIRED",
+        "SKRA_BLAST_RADIUS_EXCEEDED",
+        "SKRA_LOCKED_RETRYABLE",
+        "SKRA_QUERY_CANCELLED",
+        "SKRA_QUERY_TIMEOUT",
+        "SKRA_SCRIPT_TIMEOUT",
+        "SKRA_SCRIPT_MEMORY_LIMIT",
+        "SKRA_RATE_LIMITED",
+        "SKRA_INTERNAL",
+        "SKRA_IO_ERROR",
+        "SKRA_CORRUPTED_DATABASE",
+        "SKRA_UNSUPPORTED_FORMAT",
+        "SKRA_VERIFICATION_FAILED"
+      ],
+      "type": "string"
+    },
+    "ErrorCategory": {
+      "enum": [
+        "usage",
+        "validation",
+        "not_found",
+        "conflict",
+        "permission",
+        "transient",
+        "internal"
+      ],
+      "type": "string"
+    },
+    "FieldErrorDetail": {
+      "additionalProperties": false,
+      "properties": {
+        "column_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "params": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "path": {
+          "type": "string"
+        },
+        "record_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule": {
+          "type": "string"
+        },
+        "table_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "rule"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://skra.dev/schemas/protocol/errors.schema.json",
+  "$ref": "#/$defs/ApiError",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Permanent machine-readable SKRA_* error codes with deterministic HTTP status codes and POSIX CLI exit codes (0..7).",
+  "title": "Skra Action Bus Error Catalog",
+  "x-skra-error-catalog": [
+    {
+      "category": "usage",
+      "code": "SKRA_USAGE",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_INVALID_JSON",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_UNKNOWN_FIELD",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_UNSUPPORTED_PROTOCOL",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_UNKNOWN_ACTION",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_INVALID_CURSOR",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_LIMIT_EXCEEDED",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_VALIDATION",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_INVALID_INPUT",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_AMBIGUOUS_REFERENCE",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_FORMULA_ERROR",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_FORMULA_CYCLE",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_CONFIRMATION_REQUIRED",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_NOT_BATCHABLE",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_EMPTY_HISTORY",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_TABLE_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_COLUMN_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_RECORD_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_RELATION_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_VIEW_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_DASHBOARD_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_SCRIPT_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_IMPORT_PROFILE_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_BLOB_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_OPTIMISTIC_LOCK_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": true
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_SCHEMA_VERSION_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": true
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_IDEMPOTENCY_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_DUPLICATE_NAME",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_CONSTRAINT_VIOLATION",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_DELETE_RESTRICTED",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_UNAUTHENTICATED",
+      "exit_code": 6,
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_PERMISSION_DENIED",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_READ_ONLY_MODE",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_UNTRUSTED_SCRIPT",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_APPROVAL_REQUIRED",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_BLAST_RADIUS_EXCEEDED",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_LOCKED_RETRYABLE",
+      "exit_code": 7,
+      "http_status": 503,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_QUERY_CANCELLED",
+      "exit_code": 7,
+      "http_status": 503,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_QUERY_TIMEOUT",
+      "exit_code": 7,
+      "http_status": 408,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_SCRIPT_TIMEOUT",
+      "exit_code": 7,
+      "http_status": 408,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_SCRIPT_MEMORY_LIMIT",
+      "exit_code": 7,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_RATE_LIMITED",
+      "exit_code": 7,
+      "http_status": 429,
+      "retryable": true
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_INTERNAL",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_IO_ERROR",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_CORRUPTED_DATABASE",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_UNSUPPORTED_FORMAT",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_VERIFICATION_FAILED",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    }
+  ]
+}

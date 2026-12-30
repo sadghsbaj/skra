@@ -4,6 +4,7 @@
 //! This crate is the innermost ring of the Skra workspace: it has zero UI, FFI,
 //! or database-driver dependencies.
 
+pub mod action;
 pub mod command;
 pub mod decimal;
 pub mod error;
@@ -15,6 +16,10 @@ pub mod schema;
 pub mod value;
 pub mod views;
 
+pub use action::{
+    AuditEntry, AuditOutcome, CallerKind, ChangeEvent, DryRunReport, MigrationRecord,
+    Preconditions, UndoEntrySummary, UndoStatus,
+};
 pub use command::{
     CellIssue, ColumnSpec, Command, CommandOutcome, ConflictKind, IssueKind, IssueSeverity,
     PreviewIssue, SchemaImpactReport, SchemaOp, SyncConflict, SyncOp, SyncOpKind, SyncShieldAlert,

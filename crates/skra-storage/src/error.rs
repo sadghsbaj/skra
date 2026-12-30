@@ -160,6 +160,45 @@ pub enum StorageError {
         /// `"undo"` or `"redo"`.
         direction: &'static str,
     },
+    /// Optimistic lock failed because the record was modified concurrently.
+    #[error(
+        "optimistic lock conflict on record {record_id}: expected updated_at {expected_updated_at}, found {actual_updated_at}"
+    )]
+    OptimisticLockConflict {
+        /// Owning table ID.
+        table_id: TableId,
+        /// Target record ID.
+        record_id: RecordId,
+        /// Caller's expected `_updated_at`.
+        expected_updated_at: i64,
+        /// Current persisted `_updated_at`.
+        actual_updated_at: i64,
+    },
+    /// Logical schema version precondition failed.
+    #[error("schema version conflict: expected v{expected}, found v{actual}")]
+    SchemaVersionConflict {
+        /// Caller's expected schema version.
+        expected: u32,
+        /// Current persisted schema version.
+        actual: u32,
+    },
+    /// Idempotency key was reused with a different request payload.
+    #[error("idempotency conflict: key `{key}` was already used with a different payload")]
+    IdempotencyConflict {
+        /// Conflicting idempotency key.
+        key: String,
+    },
+    /// Upsert match key matched multiple active rows (fail closed).
+    #[error("ambiguous upsert key matched {matches} active records in table {table_id}")]
+    AmbiguousKeyMatch {
+        /// Target table ID.
+        table_id: TableId,
+        /// Number of matching rows (`>= 2`).
+        matches: usize,
+    },
+    /// Requested transaction ID was not found or belongs to a different caller in `_skra_undo_log`.
+    #[error("undo transaction not eligible for caller-scoped revert")]
+    UndoTxNotOwned,
     /// Corrupted internal catalog entry.
     #[error("corrupted catalog metadata: {0}")]
     CorruptedCatalog(String),

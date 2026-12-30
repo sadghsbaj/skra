@@ -8,6 +8,7 @@ members = [
     "crates/skra-script",
     "crates/skra-sync",
     "crates/skra-render",
+    "crates/skra-action",
     "crates/skra-ffi",
     "crates/skra-cli",
     "xtask",
@@ -19,6 +20,7 @@ default-members = [
     "crates/skra-script",
     "crates/skra-sync",
     "crates/skra-render",
+    "crates/skra-action",
     "crates/skra-ffi",
     "crates/skra-cli",
 ]
@@ -37,6 +39,7 @@ skra-query = { version = "0.1.0", path = "crates/skra-query" }
 skra-script = { version = "0.1.0", path = "crates/skra-script" }
 skra-sync = { version = "0.1.0", path = "crates/skra-sync" }
 skra-render = { version = "0.1.0", path = "crates/skra-render" }
+skra-action = { version = "0.1.0", path = "crates/skra-action" }
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
 blake3 = { version = "1", features = ["zeroize"] }

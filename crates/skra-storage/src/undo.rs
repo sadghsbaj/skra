@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use skra_model::{
-    CellValue, ColumnId, CommandOutcome, IssueKind, IssueSeverity, RecordId, RelationId, SchemaOp,
-    TableId, TxId,
+    CallerKind, CellValue, ColumnId, CommandOutcome, IssueKind, IssueSeverity, RecordId,
+    RelationId, SchemaOp, TableId, TxId, UndoEntrySummary, UndoStatus,
 };
 
 use crate::bundle::BundlePaths;
@@ -397,4 +397,161 @@ fn apply_undo_actions(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+/// Tags an existing `_skra_undo_log` row with the sanitized caller identity (Engine v6).
+pub(crate) fn tag_undo_caller(
+    conn: &Connection,
+    tx_id: TxId,
+    caller_kind: CallerKind,
+    caller_id: &str,
+) -> Result<(), StorageError> {
+    if !crate::schema_v6::column_exists(conn, "_skra_undo_log", "caller_kind")? {
+        return Ok(());
+    }
+    let safe_id = crate::schema_v6::truncate_utf8_bytes(caller_id, 128);
+    conn.execute(
+        "UPDATE _skra_undo_log SET caller_kind = ?1, caller_id = ?2 WHERE tx_id = ?3",
+        params![caller_kind.as_tag(), safe_id, tx_id.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Lists up to `limit` newest entries from `_skra_undo_log` (`tx_seq DESC`).
+pub(crate) fn list_undo_entries(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<UndoEntrySummary>, StorageError> {
+    let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+    let has_caller = crate::schema_v6::column_exists(conn, "_skra_undo_log", "caller_kind")?;
+    let sql = if has_caller {
+        "SELECT tx_seq, tx_id, label_code, caller_kind, caller_id, created_at, undone
+         FROM _skra_undo_log
+         ORDER BY tx_seq DESC
+         LIMIT ?1"
+    } else {
+        "SELECT tx_seq, tx_id, label_code, 'manual_ui', 'local', created_at, undone
+         FROM _skra_undo_log
+         ORDER BY tx_seq DESC
+         LIMIT ?1"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params![lim])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(decode_undo_summary(r)?);
+    }
+    Ok(out)
+}
+
+fn decode_undo_summary(r: &rusqlite::Row<'_>) -> Result<UndoEntrySummary, StorageError> {
+    let tx_seq: i64 = r.get(0)?;
+    let tx_b: Vec<u8> = r.get(1)?;
+    let label_code: String = r.get(2)?;
+    let ck_s: String = r.get(3)?;
+    let caller_id: String = r.get(4)?;
+    let created_at: i64 = r.get(5)?;
+    let undone_i: i64 = r.get(6)?;
+    Ok(UndoEntrySummary {
+        tx_seq,
+        tx_id: TxId::from_slice(&tx_b)?,
+        label_code,
+        caller_kind: CallerKind::from_tag(&ck_s).unwrap_or(CallerKind::ManualUi),
+        caller_id,
+        created_at,
+        undone: undone_i != 0,
+    })
+}
+
+/// Computes high-level Undo/Redo stack status for toolbars, CLI, and automation.
+pub(crate) fn undo_status(conn: &Connection) -> Result<UndoStatus, StorageError> {
+    let undo_depth_i: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM _skra_undo_log WHERE undone = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    let redo_depth_i: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM _skra_undo_log WHERE undone = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_caller = crate::schema_v6::column_exists(conn, "_skra_undo_log", "caller_kind")?;
+    let latest_sql = if has_caller {
+        "SELECT tx_seq, tx_id, label_code, caller_kind, caller_id, created_at, undone
+         FROM _skra_undo_log WHERE undone = 0 ORDER BY tx_seq DESC LIMIT 1"
+    } else {
+        "SELECT tx_seq, tx_id, label_code, 'manual_ui', 'local', created_at, undone
+         FROM _skra_undo_log WHERE undone = 0 ORDER BY tx_seq DESC LIMIT 1"
+    };
+    let next_sql = if has_caller {
+        "SELECT tx_seq, tx_id, label_code, caller_kind, caller_id, created_at, undone
+         FROM _skra_undo_log WHERE undone = 1 ORDER BY tx_seq ASC LIMIT 1"
+    } else {
+        "SELECT tx_seq, tx_id, label_code, 'manual_ui', 'local', created_at, undone
+         FROM _skra_undo_log WHERE undone = 1 ORDER BY tx_seq ASC LIMIT 1"
+    };
+    let latest_undo = {
+        let mut stmt = conn.prepare(latest_sql)?;
+        let mut rows = stmt.query([])?;
+        rows.next()?.map(decode_undo_summary).transpose()?
+    };
+    let next_redo = {
+        let mut stmt = conn.prepare(next_sql)?;
+        let mut rows = stmt.query([])?;
+        rows.next()?.map(decode_undo_summary).transpose()?
+    };
+    let undo_depth = u64::try_from(undo_depth_i).unwrap_or(0);
+    let redo_depth = u64::try_from(redo_depth_i).unwrap_or(0);
+    Ok(UndoStatus {
+        can_undo: undo_depth > 0,
+        can_redo: redo_depth > 0,
+        undo_depth,
+        redo_depth,
+        latest_undo,
+        next_redo,
+    })
+}
+
+/// Reverts a specific non-undone transaction ONLY when it was created by the exact matching
+/// `(caller_kind, caller_id)` (prevents external/AI callers from hijacking human undo history).
+pub(crate) fn undo_own_tx(
+    conn: &mut Connection,
+    paths: &BundlePaths,
+    tx_id: TxId,
+    caller_kind: CallerKind,
+    caller_id: &str,
+) -> Result<CommandOutcome, StorageError> {
+    if !crate::schema_v6::column_exists(conn, "_skra_undo_log", "caller_kind")? {
+        return Err(StorageError::UndoTxNotOwned);
+    }
+    let row: Option<(i64, String, String, String, i64)> = conn
+        .query_row(
+            "SELECT tx_seq, inverse_ops_json, caller_kind, caller_id, undone
+             FROM _skra_undo_log
+             WHERE tx_id = ?1",
+            params![tx_id.as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((tx_seq, inv_json, stored_kind, stored_id, undone)) = row else {
+        return Err(StorageError::UndoTxNotOwned);
+    };
+    if undone != 0 || stored_kind != caller_kind.as_tag() || stored_id != caller_id {
+        return Err(StorageError::UndoTxNotOwned);
+    }
+    let actions: Vec<UndoAction> = serde_json::from_str(&inv_json)?;
+    // External/AI scoped undo never reverts schema operations via undo_own_tx.
+    if actions.iter().any(|a| matches!(a, UndoAction::Schema(_))) {
+        return Err(StorageError::UndoTxNotOwned);
+    }
+    apply_undo_actions(conn, paths, &actions, tx_seq, 1)?;
+    Ok(CommandOutcome {
+        tx_id: Some(tx_id),
+        table_id: None,
+        column_id: None,
+        relation_id: None,
+        record_id: None,
+        soft_warnings: 0,
+        schema_impact: None,
+    })
 }

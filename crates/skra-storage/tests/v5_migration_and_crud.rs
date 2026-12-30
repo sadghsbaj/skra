@@ -101,7 +101,10 @@ fn engine_v4_to_v5_atomic_migration_preserves_data_and_upgrades_catalog() -> Tes
         opened.db.manifest().format_version,
         CATALOG_SCHEMA_VERSION.0
     );
-    assert_eq!(opened.db.manifest().format_version, 5);
+    assert_eq!(
+        opened.db.manifest().format_version,
+        CATALOG_SCHEMA_VERSION.0
+    );
     assert_eq!(opened.warnings.len(), 0);
     assert!(opened.db.verify()?.ok);
     assert_eq!(opened.db.list_active_records(tid)?.len(), 1);
@@ -144,6 +147,7 @@ fn v5_views_dashboards_and_import_profiles_crud_validation_and_verify() -> TestR
     let mut view = ViewDef {
         id: vid,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("Pipeline Grid")?,
         kind: ViewKind::Grid,
         config: ViewConfig {
@@ -178,6 +182,7 @@ fn v5_views_dashboards_and_import_profiles_crud_validation_and_verify() -> TestR
     let bad_view = ViewDef {
         id: ViewId::new_v7(),
         table_id: TableId::new_v7(),
+        api_name: None,
         name: DisplayName::new("Orphan View")?,
         kind: ViewKind::List,
         config: ViewConfig::default(),
@@ -196,6 +201,7 @@ fn v5_views_dashboards_and_import_profiles_crud_validation_and_verify() -> TestR
     let did = DashboardId::new_v7();
     let dash = DashboardDef {
         id: did,
+        api_name: None,
         name: DisplayName::new("Sales Dashboard")?,
         description: "Key sales metrics".to_owned(),
         config: DashboardConfig {
@@ -356,6 +362,7 @@ fn v5_views_dashboards_and_import_profiles_crud_validation_and_verify() -> TestR
     let profile = ImportProfileDef {
         id: pid,
         table_id: tid,
+        api_name: None,
         name: DisplayName::new("CRM CSV Import")?,
         config: ImportProfileConfig {
             format: ImportFormat::Csv,
@@ -432,6 +439,7 @@ fn v5_views_dashboards_and_import_profiles_crud_validation_and_verify() -> TestR
         view: Box::new(ViewDef {
             id: vid2,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Temp View")?,
             kind: ViewKind::List,
             config: ViewConfig::default(),
@@ -464,6 +472,7 @@ fn verify_detects_corrupted_v5_json_and_invalid_dashboard_geometry() -> TestResu
         view: Box::new(ViewDef {
             id: vid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("Good View")?,
             kind: ViewKind::List,
             config: ViewConfig::default(),
@@ -651,6 +660,7 @@ fn audit002_round2_f024_verify_catches_fabricated_dashboard_refs_and_rejects_bad
             profile: Box::new(ImportProfileDef {
                 id: ImportProfileId::new_v7(),
                 table_id: tid,
+                api_name: None,
                 name: DisplayName::new("Bad Lookup")?,
                 config: ImportProfileConfig {
                     format: ImportFormat::Csv,
@@ -889,6 +899,7 @@ fn audit002_round3_f024_purge_table_marks_table_scripts_purged_and_rejects_forge
         profile: Box::new(ImportProfileDef {
             id: forged_pid,
             table_id: t1,
+            api_name: None,
             name: DisplayName::new("Forged Formula Map")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,
@@ -954,6 +965,7 @@ fn audit002_round3_f024_purge_table_marks_table_scripts_purged_and_rejects_forge
     db.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: d1,
+            api_name: None,
             name: DisplayName::new("Ops Dash")?,
             description: String::new(),
             config: DashboardConfig {

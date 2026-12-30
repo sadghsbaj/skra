@@ -424,6 +424,7 @@ pub(crate) fn append_oplog(conn: &Connection, op: &SyncOp) -> Result<(), Storage
         ],
     )?;
     crate::sync_bridge::schema_v4::record_local_watermark_from_op(conn, op_ref)?;
+    crate::schema_v6::append_change_event(conn, op_ref)?;
     Ok(())
 }
 

@@ -119,6 +119,7 @@ fn skra_archive_roundtrip_preserves_inline_and_external_blobs_views_dashboards_a
         view: Box::new(ViewDef {
             id: vid,
             table_id: tid,
+            api_name: None,
             name: DisplayName::new("All Docs")?,
             kind: ViewKind::Grid,
             config: ViewConfig::default(),
@@ -132,6 +133,7 @@ fn skra_archive_roundtrip_preserves_inline_and_external_blobs_views_dashboards_a
     db.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
         dashboard: Box::new(DashboardDef {
             id: did,
+            api_name: None,
             name: DisplayName::new("Overview")?,
             description: "Executive summary".to_owned(),
             config: DashboardConfig::default(),
@@ -882,6 +884,7 @@ fn importer_upsert_fk_policies_cell_quarantine_oplog_and_undo() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn schema_dump_is_strictly_deterministic_across_distinct_creation_timestamps() -> TestResult {
     let tmp = TempDir::new()?;
     let tid = TableId::new_v7();
@@ -921,6 +924,7 @@ fn schema_dump_is_strictly_deterministic_across_distinct_creation_timestamps() -
             view: Box::new(ViewDef {
                 id: vid,
                 table_id: tid,
+                api_name: None,
                 name: DisplayName::new("Grid")?,
                 kind: ViewKind::Grid,
                 config: ViewConfig::default(),
@@ -932,6 +936,7 @@ fn schema_dump_is_strictly_deterministic_across_distinct_creation_timestamps() -
         db.execute(Command::Schema(Box::new(SchemaOp::UpsertDashboard {
             dashboard: Box::new(DashboardDef {
                 id: did,
+                api_name: None,
                 name: DisplayName::new("Home")?,
                 description: String::new(),
                 config: DashboardConfig::default(),
@@ -944,6 +949,7 @@ fn schema_dump_is_strictly_deterministic_across_distinct_creation_timestamps() -
             profile: Box::new(ImportProfileDef {
                 id: pid,
                 table_id: tid,
+                api_name: None,
                 name: DisplayName::new("CSV Contacts")?,
                 config: ImportProfileConfig {
                     format: ImportFormat::Csv,
@@ -1773,6 +1779,7 @@ fn audit002_f015_f016_f024_f025_fk_caches_upsert_error_policies_streaming_blobs_
         profile: Box::new(ImportProfileDef {
             id: ImportProfileId::new_v7(),
             table_id: t_tickets,
+            api_name: None,
             name: DisplayName::new("Bad Formula Profile")?,
             config: ImportProfileConfig {
                 format: ImportFormat::Csv,

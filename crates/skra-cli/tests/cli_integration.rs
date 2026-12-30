@@ -1245,3 +1245,191 @@ fn audit002_round2_f009_cli_rejects_dotdot_nonexistent_symlink_ancestor_bypass()
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_action_bus_capabilities_exec_watch_audit_history_palette_and_exit_codes() -> TestResult {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_skra");
+    let tmp = TempDir::new()?;
+    let db_dir = tmp.path().join("action_cli_db");
+
+    let init = Command::new(bin)
+        .args(["init", &db_dir.to_string_lossy(), "--name", "ActionCLI"])
+        .output()?;
+    assert!(init.status.success());
+
+    // 1. `skra capabilities --json` succeeds with exit 0 and >= 70 actions.
+    let cap = Command::new(bin)
+        .args(["capabilities", "--json"])
+        .output()?;
+    assert!(cap.status.success());
+    let cap_json: serde_json::Value = serde_json::from_slice(&cap.stdout)?;
+    assert_eq!(cap_json["protocol_version"], "v0.1");
+    assert!(cap_json["action_count"].as_u64().unwrap_or(0) >= 70);
+
+    // 2. Non-TTY piped `skra exec --stdin` for Tier-2 schema.create_table returns exit 6
+    //    (`SKRA_APPROVAL_REQUIRED`) with a cryptographic `plan_hash`, then succeeds once approved!
+    let create_req = serde_json::json!({
+        "api_version": "v0.1",
+        "action": "schema.create_table",
+        "idempotency_key": "cli-create-tasks",
+        "payload": {
+            "op": "create_table",
+            "api_name": "tasks",
+            "display_name": "Tasks",
+            "columns": [
+                { "api_name": "title", "display_name": "Title", "field_type": "text" }
+            ]
+        }
+    });
+    let mut unapproved = Command::new(bin)
+        .args(["exec", &db_dir.to_string_lossy(), "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = unapproved.stdin.take() {
+        stdin.write_all(create_req.to_string().as_bytes())?;
+    }
+    let gate_out = unapproved.wait_with_output()?;
+    assert_eq!(gate_out.status.code(), Some(6));
+    let gate_json: serde_json::Value = serde_json::from_slice(&gate_out.stdout)?;
+    assert_eq!(gate_json["error"]["code"], "SKRA_APPROVAL_REQUIRED");
+    let plan_hash = gate_json["error"]["params"]["plan_hash"]
+        .as_str()
+        .ok_or("missing plan_hash")?
+        .to_owned();
+
+    let mut child = Command::new(bin)
+        .args([
+            "exec",
+            &db_dir.to_string_lossy(),
+            "--stdin",
+            "--approve-plan",
+            &plan_hash,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(create_req.to_string().as_bytes())?;
+    }
+    let exec_out = child.wait_with_output()?;
+    assert!(
+        exec_out.status.success(),
+        "exec create_table failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&exec_out.stdout),
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let exec_json: serde_json::Value = serde_json::from_slice(&exec_out.stdout)?;
+    assert_eq!(exec_json["ok"], true);
+    assert_eq!(exec_json["meta"]["idempotency"]["status"], "executed");
+
+    // 3. Replaying same idempotency key with DIFFERENT payload returns POSIX exit code 5 (Conflict)!
+    let conflict_out = Command::new(bin)
+        .args([
+            "exec",
+            &db_dir.to_string_lossy(),
+            "--action",
+            "record.insert",
+            "--idempotency-key",
+            "cli-create-tasks",
+            "--payload",
+            r#"{"table":"tasks","values":{"title":{"type":"text","value":"Mismatch"}}}"#,
+        ])
+        .output()?;
+    assert_eq!(conflict_out.status.code(), Some(5));
+    let conflict_json: serde_json::Value = serde_json::from_slice(&conflict_out.stdout)?;
+    assert_eq!(conflict_json["error"]["code"], "SKRA_IDEMPOTENCY_CONFLICT");
+
+    // 4. Unknown field in RequestEnvelope returns POSIX exit code 2 (Usage)!
+    let mut bad_child = Command::new(bin)
+        .args(["exec", &db_dir.to_string_lossy(), "--stdin", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = bad_child.stdin.take() {
+        stdin.write_all(br#"{"api_version":"v0.1","action":"db.info","extra_bogus":1}"#)?;
+    }
+    let bad_out = bad_child.wait_with_output()?;
+    assert_eq!(bad_out.status.code(), Some(2));
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_out.stdout)?;
+    assert_eq!(bad_json["error"]["code"], "SKRA_UNKNOWN_FIELD");
+
+    // 5. Missing table returns POSIX exit code 4 (NotFound)!
+    let nf_out = Command::new(bin)
+        .args([
+            "exec",
+            &db_dir.to_string_lossy(),
+            "--action",
+            "record.insert",
+            "--payload",
+            r#"{"table":"does_not_exist","values":{}}"#,
+        ])
+        .output()?;
+    assert_eq!(nf_out.status.code(), Some(4));
+
+    // 6. Insert a record via `--action`, then verify `watch`, `audit`, `history`, and `palette`!
+    let ins_out = Command::new(bin)
+        .args([
+            "exec",
+            &db_dir.to_string_lossy(),
+            "--action",
+            "record.insert",
+            "--payload",
+            r#"{"table":"tasks","values":{"title":{"type":"text","value":"Ship M4b"}}}"#,
+        ])
+        .output()?;
+    assert!(ins_out.status.success());
+
+    let watch = Command::new(bin)
+        .args([
+            "watch",
+            &db_dir.to_string_lossy(),
+            "--since",
+            "0",
+            "--once",
+            "--json",
+        ])
+        .output()?;
+    assert!(watch.status.success());
+    let watch_json: serde_json::Value = serde_json::from_slice(&watch.stdout)?;
+    assert!(watch_json["data"]["next_seq"].as_u64().unwrap_or(0) >= 2);
+
+    let audit = Command::new(bin)
+        .args([
+            "audit",
+            &db_dir.to_string_lossy(),
+            "--limit",
+            "10",
+            "--json",
+        ])
+        .output()?;
+    assert!(audit.status.success());
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit.stdout)?;
+    assert!(
+        audit_json["data"]["entries"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    let hist = Command::new(bin)
+        .args(["history", &db_dir.to_string_lossy(), "status", "--json"])
+        .output()?;
+    assert!(hist.status.success());
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist.stdout)?;
+    assert_eq!(hist_json["data"]["can_undo"], true);
+
+    let pal = Command::new(bin)
+        .args(["palette", &db_dir.to_string_lossy(), "t:tas", "--json"])
+        .output()?;
+    assert!(pal.status.success());
+    let pal_json: serde_json::Value = serde_json::from_slice(&pal.stdout)?;
+    assert_eq!(pal_json["data"]["items"][0]["subtitle"], "tasks");
+
+    Ok(())
+}

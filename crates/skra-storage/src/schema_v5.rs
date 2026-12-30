@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use skra_model::{
-    ColumnDef, ColumnId, DashboardConfig, DashboardDef, DashboardId, DisplayName, FieldType,
-    ImportProfileConfig, ImportProfileDef, ImportProfileId, SchemaOp, TableDef, TableId,
+    ApiName, ColumnDef, ColumnId, DashboardConfig, DashboardDef, DashboardId, DisplayName,
+    FieldType, ImportProfileConfig, ImportProfileDef, ImportProfileId, SchemaOp, TableDef, TableId,
     ViewConfig, ViewDef, ViewId, ViewKind, WidgetKind,
 };
 
@@ -119,11 +119,17 @@ pub(crate) fn load_all_views(conn: &Connection) -> Result<Vec<ViewDef>, StorageE
     if !table_exists(conn, "_skra_views")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_views", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at, api_name
          FROM _skra_views
-         ORDER BY sort_order ASC, created_at ASC, id ASC",
-    )?;
+         ORDER BY sort_order ASC, created_at ASC, id ASC"
+    } else {
+        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at, NULL
+         FROM _skra_views
+         ORDER BY sort_order ASC, created_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -140,12 +146,19 @@ pub(crate) fn load_views_for_table(
     if !table_exists(conn, "_skra_views")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_views", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at, api_name
          FROM _skra_views
          WHERE table_id = ?1
-         ORDER BY sort_order ASC, created_at ASC, id ASC",
-    )?;
+         ORDER BY sort_order ASC, created_at ASC, id ASC"
+    } else {
+        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at, NULL
+         FROM _skra_views
+         WHERE table_id = ?1
+         ORDER BY sort_order ASC, created_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params![table_id.as_bytes().as_slice()])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -159,11 +172,17 @@ pub(crate) fn load_view(conn: &Connection, view_id: ViewId) -> Result<ViewDef, S
     if !table_exists(conn, "_skra_views")? {
         return Err(StorageError::ViewNotFound(view_id));
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_views", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at, api_name
          FROM _skra_views
-         WHERE id = ?1",
-    )?;
+         WHERE id = ?1"
+    } else {
+        "SELECT id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at, NULL
+         FROM _skra_views
+         WHERE id = ?1"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params![view_id.as_bytes().as_slice()])?;
     let Some(r) = rows.next()? else {
         return Err(StorageError::ViewNotFound(view_id));
@@ -180,14 +199,17 @@ fn decode_view_row(r: &rusqlite::Row<'_>) -> Result<ViewDef, StorageError> {
     let sort_order: i64 = r.get(5)?;
     let created_at: i64 = r.get(6)?;
     let updated_at: i64 = r.get(7)?;
+    let api_s: Option<String> = r.get(8)?;
 
     let kind = ViewKind::from_tag(&kind_s)
         .ok_or_else(|| StorageError::CorruptedCatalog(format!("unknown view_kind `{kind_s}`")))?;
     let config: ViewConfig = serde_json::from_str(&cfg_json)?;
+    let api_name = api_s.map(ApiName::new).transpose()?;
 
     Ok(ViewDef {
         id: ViewId::from_slice(&id_b)?,
         table_id: TableId::from_slice(&tbl_b)?,
+        api_name,
         name: DisplayName::new(name_s)?,
         kind,
         config,
@@ -202,11 +224,17 @@ pub(crate) fn load_all_dashboards(conn: &Connection) -> Result<Vec<DashboardDef>
     if !table_exists(conn, "_skra_dashboards")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, name, description, config_json, sort_order, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_dashboards", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, name, description, config_json, sort_order, created_at, updated_at, api_name
          FROM _skra_dashboards
-         ORDER BY sort_order ASC, created_at ASC, id ASC",
-    )?;
+         ORDER BY sort_order ASC, created_at ASC, id ASC"
+    } else {
+        "SELECT id, name, description, config_json, sort_order, created_at, updated_at, NULL
+         FROM _skra_dashboards
+         ORDER BY sort_order ASC, created_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -223,11 +251,17 @@ pub(crate) fn load_dashboard(
     if !table_exists(conn, "_skra_dashboards")? {
         return Err(StorageError::DashboardNotFound(dashboard_id));
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, name, description, config_json, sort_order, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_dashboards", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, name, description, config_json, sort_order, created_at, updated_at, api_name
          FROM _skra_dashboards
-         WHERE id = ?1",
-    )?;
+         WHERE id = ?1"
+    } else {
+        "SELECT id, name, description, config_json, sort_order, created_at, updated_at, NULL
+         FROM _skra_dashboards
+         WHERE id = ?1"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params![dashboard_id.as_bytes().as_slice()])?;
     let Some(r) = rows.next()? else {
         return Err(StorageError::DashboardNotFound(dashboard_id));
@@ -243,11 +277,14 @@ fn decode_dashboard_row(r: &rusqlite::Row<'_>) -> Result<DashboardDef, StorageEr
     let sort_order: i64 = r.get(4)?;
     let created_at: i64 = r.get(5)?;
     let updated_at: i64 = r.get(6)?;
+    let api_s: Option<String> = r.get(7)?;
 
     let config: DashboardConfig = serde_json::from_str(&cfg_json)?;
+    let api_name = api_s.map(ApiName::new).transpose()?;
 
     Ok(DashboardDef {
         id: DashboardId::from_slice(&id_b)?,
+        api_name,
         name: DisplayName::new(name_s)?,
         description,
         config,
@@ -264,11 +301,17 @@ pub(crate) fn load_all_import_profiles(
     if !table_exists(conn, "_skra_import_profiles")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, table_id, name, config_json, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_import_profiles", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, table_id, name, config_json, created_at, updated_at, api_name
          FROM _skra_import_profiles
-         ORDER BY created_at ASC, id ASC",
-    )?;
+         ORDER BY created_at ASC, id ASC"
+    } else {
+        "SELECT id, table_id, name, config_json, created_at, updated_at, NULL
+         FROM _skra_import_profiles
+         ORDER BY created_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -285,12 +328,19 @@ pub(crate) fn load_import_profiles_for_table(
     if !table_exists(conn, "_skra_import_profiles")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, table_id, name, config_json, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_import_profiles", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, table_id, name, config_json, created_at, updated_at, api_name
          FROM _skra_import_profiles
          WHERE table_id = ?1
-         ORDER BY created_at ASC, id ASC",
-    )?;
+         ORDER BY created_at ASC, id ASC"
+    } else {
+        "SELECT id, table_id, name, config_json, created_at, updated_at, NULL
+         FROM _skra_import_profiles
+         WHERE table_id = ?1
+         ORDER BY created_at ASC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params![table_id.as_bytes().as_slice()])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -307,11 +357,17 @@ pub(crate) fn load_import_profile(
     if !table_exists(conn, "_skra_import_profiles")? {
         return Err(StorageError::ImportProfileNotFound(profile_id));
     }
-    let mut stmt = conn.prepare(
-        "SELECT id, table_id, name, config_json, created_at, updated_at
+    let has_api = crate::schema_v6::column_exists(conn, "_skra_import_profiles", "api_name")?;
+    let sql = if has_api {
+        "SELECT id, table_id, name, config_json, created_at, updated_at, api_name
          FROM _skra_import_profiles
-         WHERE id = ?1",
-    )?;
+         WHERE id = ?1"
+    } else {
+        "SELECT id, table_id, name, config_json, created_at, updated_at, NULL
+         FROM _skra_import_profiles
+         WHERE id = ?1"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let mut rows = stmt.query(params![profile_id.as_bytes().as_slice()])?;
     let Some(r) = rows.next()? else {
         return Err(StorageError::ImportProfileNotFound(profile_id));
@@ -326,12 +382,15 @@ fn decode_import_profile_row(r: &rusqlite::Row<'_>) -> Result<ImportProfileDef, 
     let cfg_json: String = r.get(3)?;
     let created_at: i64 = r.get(4)?;
     let updated_at: i64 = r.get(5)?;
+    let api_s: Option<String> = r.get(6)?;
 
     let config: ImportProfileConfig = serde_json::from_str(&cfg_json)?;
+    let api_name = api_s.map(ApiName::new).transpose()?;
 
     Ok(ImportProfileDef {
         id: ImportProfileId::from_slice(&id_b)?,
         table_id: TableId::from_slice(&tbl_b)?,
+        api_name,
         name: DisplayName::new(name_s)?,
         config,
         created_at,
@@ -612,6 +671,7 @@ fn validate_dashboard_config(
 /// entities are permitted and already-purged/tombstoned dashboard or profile column references
 /// are accepted gracefully so concurrent `Archive*`/`DeleteView`/`Purge*` + `Upsert*` converge
 /// identically across peers.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn validate_v5_schema_op(
     conn: &Connection,
     op: &SchemaOp,
@@ -624,6 +684,27 @@ pub(crate) fn validate_v5_schema_op(
             let _ = DisplayName::new(view.name.as_str())?;
             let json = serde_json::to_string(&view.config)?;
             let _: ViewConfig = serde_json::from_str(&json)?;
+            if let Some(ref api) = view.api_name
+                && crate::schema_v6::column_exists(conn, "_skra_views", "api_name")?
+            {
+                let clash: bool = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM _skra_views
+                        WHERE table_id = ?1 AND lower(api_name) = lower(?2) AND id != ?3
+                     )",
+                    params![
+                        view.table_id.as_bytes().as_slice(),
+                        api.as_str(),
+                        view.id.as_bytes().as_slice()
+                    ],
+                    |r| r.get(0),
+                )?;
+                if clash {
+                    return Err(StorageError::DuplicateName {
+                        name: api.as_str().to_owned(),
+                    });
+                }
+            }
         }
         SchemaOp::DeleteView { view_id } => {
             let _ = load_view(conn, *view_id)?;
@@ -631,6 +712,23 @@ pub(crate) fn validate_v5_schema_op(
         SchemaOp::UpsertDashboard { dashboard } => {
             let _ = DisplayName::new(dashboard.name.as_str())?;
             validate_dashboard_config(conn, &mut cache, &dashboard.config, is_remote)?;
+            if let Some(ref api) = dashboard.api_name
+                && crate::schema_v6::column_exists(conn, "_skra_dashboards", "api_name")?
+            {
+                let clash: bool = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM _skra_dashboards
+                        WHERE lower(api_name) = lower(?1) AND id != ?2
+                     )",
+                    params![api.as_str(), dashboard.id.as_bytes().as_slice()],
+                    |r| r.get(0),
+                )?;
+                if clash {
+                    return Err(StorageError::DuplicateName {
+                        name: api.as_str().to_owned(),
+                    });
+                }
+            }
         }
         SchemaOp::DeleteDashboard { dashboard_id } => {
             let _ = load_dashboard(conn, *dashboard_id)?;
@@ -640,6 +738,27 @@ pub(crate) fn validate_v5_schema_op(
             let _ = DisplayName::new(profile.name.as_str())?;
             let json = serde_json::to_string(&profile.config)?;
             let _: ImportProfileConfig = serde_json::from_str(&json)?;
+            if let Some(ref api) = profile.api_name
+                && crate::schema_v6::column_exists(conn, "_skra_import_profiles", "api_name")?
+            {
+                let clash: bool = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM _skra_import_profiles
+                        WHERE table_id = ?1 AND lower(api_name) = lower(?2) AND id != ?3
+                     )",
+                    params![
+                        profile.table_id.as_bytes().as_slice(),
+                        api.as_str(),
+                        profile.id.as_bytes().as_slice()
+                    ],
+                    |r| r.get(0),
+                )?;
+                if clash {
+                    return Err(StorageError::DuplicateName {
+                        name: api.as_str().to_owned(),
+                    });
+                }
+            }
             for mapping in &profile.config.mappings {
                 let col_opt = ensure_column_ref(
                     conn,
@@ -728,28 +847,56 @@ pub(crate) fn apply_v5_schema_op(
             } else {
                 ts
             };
-            tx.execute(
-                "INSERT INTO _skra_views(
-                    id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                    table_id    = excluded.table_id,
-                    name        = excluded.name,
-                    view_kind   = excluded.view_kind,
-                    config_json = excluded.config_json,
-                    sort_order  = excluded.sort_order,
-                    updated_at  = excluded.updated_at",
-                params![
-                    view.id.as_bytes().as_slice(),
-                    view.table_id.as_bytes().as_slice(),
-                    view.name.as_str(),
-                    view.kind.as_tag(),
-                    cfg_json,
-                    view.sort_order,
-                    created_at,
-                    updated_at,
-                ],
-            )?;
+            let has_api = crate::schema_v6::column_exists(tx, "_skra_views", "api_name")?;
+            if has_api {
+                tx.execute(
+                    "INSERT INTO _skra_views(
+                        id, table_id, api_name, name, view_kind, config_json, sort_order, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                        table_id    = excluded.table_id,
+                        api_name    = excluded.api_name,
+                        name        = excluded.name,
+                        view_kind   = excluded.view_kind,
+                        config_json = excluded.config_json,
+                        sort_order  = excluded.sort_order,
+                        updated_at  = excluded.updated_at",
+                    params![
+                        view.id.as_bytes().as_slice(),
+                        view.table_id.as_bytes().as_slice(),
+                        view.api_name.as_ref().map(ApiName::as_str),
+                        view.name.as_str(),
+                        view.kind.as_tag(),
+                        cfg_json,
+                        view.sort_order,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO _skra_views(
+                        id, table_id, name, view_kind, config_json, sort_order, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        table_id    = excluded.table_id,
+                        name        = excluded.name,
+                        view_kind   = excluded.view_kind,
+                        config_json = excluded.config_json,
+                        sort_order  = excluded.sort_order,
+                        updated_at  = excluded.updated_at",
+                    params![
+                        view.id.as_bytes().as_slice(),
+                        view.table_id.as_bytes().as_slice(),
+                        view.name.as_str(),
+                        view.kind.as_tag(),
+                        cfg_json,
+                        view.sort_order,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            }
             Ok(Some(view.table_id))
         }
         SchemaOp::DeleteView { view_id } => {
@@ -781,26 +928,52 @@ pub(crate) fn apply_v5_schema_op(
             } else {
                 ts
             };
-            tx.execute(
-                "INSERT INTO _skra_dashboards(
-                    id, name, description, config_json, sort_order, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name        = excluded.name,
-                    description = excluded.description,
-                    config_json = excluded.config_json,
-                    sort_order  = excluded.sort_order,
-                    updated_at  = excluded.updated_at",
-                params![
-                    dashboard.id.as_bytes().as_slice(),
-                    dashboard.name.as_str(),
-                    dashboard.description,
-                    cfg_json,
-                    dashboard.sort_order,
-                    created_at,
-                    updated_at,
-                ],
-            )?;
+            let has_api = crate::schema_v6::column_exists(tx, "_skra_dashboards", "api_name")?;
+            if has_api {
+                tx.execute(
+                    "INSERT INTO _skra_dashboards(
+                        id, api_name, name, description, config_json, sort_order, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(id) DO UPDATE SET
+                        api_name    = excluded.api_name,
+                        name        = excluded.name,
+                        description = excluded.description,
+                        config_json = excluded.config_json,
+                        sort_order  = excluded.sort_order,
+                        updated_at  = excluded.updated_at",
+                    params![
+                        dashboard.id.as_bytes().as_slice(),
+                        dashboard.api_name.as_ref().map(ApiName::as_str),
+                        dashboard.name.as_str(),
+                        dashboard.description,
+                        cfg_json,
+                        dashboard.sort_order,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO _skra_dashboards(
+                        id, name, description, config_json, sort_order, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name        = excluded.name,
+                        description = excluded.description,
+                        config_json = excluded.config_json,
+                        sort_order  = excluded.sort_order,
+                        updated_at  = excluded.updated_at",
+                    params![
+                        dashboard.id.as_bytes().as_slice(),
+                        dashboard.name.as_str(),
+                        dashboard.description,
+                        cfg_json,
+                        dashboard.sort_order,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            }
             Ok(None)
         }
         SchemaOp::DeleteDashboard { dashboard_id } => {
@@ -822,24 +995,48 @@ pub(crate) fn apply_v5_schema_op(
             } else {
                 ts
             };
-            tx.execute(
-                "INSERT INTO _skra_import_profiles(
-                    id, table_id, name, config_json, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                    table_id    = excluded.table_id,
-                    name        = excluded.name,
-                    config_json = excluded.config_json,
-                    updated_at  = excluded.updated_at",
-                params![
-                    profile.id.as_bytes().as_slice(),
-                    profile.table_id.as_bytes().as_slice(),
-                    profile.name.as_str(),
-                    cfg_json,
-                    created_at,
-                    updated_at,
-                ],
-            )?;
+            let has_api = crate::schema_v6::column_exists(tx, "_skra_import_profiles", "api_name")?;
+            if has_api {
+                tx.execute(
+                    "INSERT INTO _skra_import_profiles(
+                        id, table_id, api_name, name, config_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                        table_id    = excluded.table_id,
+                        api_name    = excluded.api_name,
+                        name        = excluded.name,
+                        config_json = excluded.config_json,
+                        updated_at  = excluded.updated_at",
+                    params![
+                        profile.id.as_bytes().as_slice(),
+                        profile.table_id.as_bytes().as_slice(),
+                        profile.api_name.as_ref().map(ApiName::as_str),
+                        profile.name.as_str(),
+                        cfg_json,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO _skra_import_profiles(
+                        id, table_id, name, config_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                        table_id    = excluded.table_id,
+                        name        = excluded.name,
+                        config_json = excluded.config_json,
+                        updated_at  = excluded.updated_at",
+                    params![
+                        profile.id.as_bytes().as_slice(),
+                        profile.table_id.as_bytes().as_slice(),
+                        profile.name.as_str(),
+                        cfg_json,
+                        created_at,
+                        updated_at,
+                    ],
+                )?;
+            }
             Ok(Some(profile.table_id))
         }
         SchemaOp::DeleteImportProfile { profile_id } => {

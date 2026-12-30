@@ -270,6 +270,9 @@ pub(super) fn rebootstrap_database_from_checkpoint(
     let saved_purged = list_purged_entities_on_conn(&live_writer)?;
     let saved_peers = load_saved_peers(&live_writer)?;
     let saved_applied_batches = load_saved_applied_batches(&live_writer)?;
+    let old_max_change_seq = crate::schema_v6::current_change_revision(&live_writer)?;
+    let saved_idempotency = crate::schema_v6::snapshot_active_idempotency(&live_writer)?;
+    let saved_audit = crate::schema_v6::snapshot_audit_log(&live_writer)?;
 
     // 2. Build the clean converged database inside a temporary bundle under `backups/`.
     fs::create_dir_all(&db.paths.backups).map_err(|e| StorageError::io(&db.paths.backups, e))?;
@@ -404,6 +407,17 @@ pub(super) fn rebootstrap_database_from_checkpoint(
         let new_schema_ver = catalog::read_schema_version(&tw)?;
         let bumped_ver = old_schema_ver.0.max(new_schema_ver.0).saturating_add(1);
         catalog::set_meta(&tw, "schema_version", &bumped_ver.to_string())?;
+
+        // Preserve device-local v6 operational state (`_skra_idempotency`, `_skra_audit_log`)
+        // and guarantee `_skra_change_feed.change_seq` advances strictly past `old_max_change_seq`
+        // so watchers never miss events and stale cursors receive `resync_required: true`.
+        crate::schema_v6::restore_idempotency_snapshot(&tw, &saved_idempotency)?;
+        crate::schema_v6::restore_audit_snapshot(&tw, &saved_audit)?;
+        crate::schema_v6::advance_change_feed_after_rebootstrap(
+            &tw,
+            old_max_change_seq,
+            &local_node,
+        )?;
 
         // 6. Atomically copy the converged temp DB pages into the live database connection!
         let backup = Backup::new(&tw, &mut live_writer)?;

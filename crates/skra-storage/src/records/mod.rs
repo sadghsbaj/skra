@@ -38,7 +38,7 @@ use validation::{
 };
 
 /// (e.g., sorting & deduplicating `MultiSelect` option IDs to match SQLite storage).
-pub(super) fn canonicalize_cell_value(val: &CellValue) -> CellValue {
+pub(crate) fn canonicalize_cell_value(val: &CellValue) -> CellValue {
     match val {
         CellValue::MultiSelect(ids) => {
             let mut canonical = ids.clone();
@@ -751,7 +751,7 @@ fn update_record_inner_in_tx(
         );
     }
 
-    let ts = now_ms();
+    let ts = now_ms().max(existing.updated_at.saturating_add(1));
     let mut set_clauses = vec!["_updated_at = ?1".to_owned()];
     let mut sql_params: Vec<SqlValue> = vec![SqlValue::Integer(ts)];
     for (idx, (col, encoded)) in patched_cols.iter().zip(encoded_vals).enumerate() {

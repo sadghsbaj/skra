@@ -527,6 +527,7 @@ pub(crate) fn verify_database(
         &known_table_ids,
         &mut report,
     )?;
+    crate::schema_v6::verify_v6_tables(conn, user_version, &sqlite_tables, &mut report)?;
 
     Ok(report)
 }
@@ -617,6 +618,9 @@ fn is_allowed_engine_table(name: &str) -> bool {
             | "_skra_views"
             | "_skra_dashboards"
             | "_skra_import_profiles"
+            | "_skra_idempotency"
+            | "_skra_audit_log"
+            | "_skra_change_feed"
     )
 }
 

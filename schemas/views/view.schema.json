@@ -9,6 +9,7 @@
   "properties": {
     "id": { "$ref": "#/$defs/Uuid" },
     "table_id": { "$ref": "#/$defs/Uuid" },
+    "api_name": { "oneOf": [{ "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" }, { "type": "null" }] },
     "name": { "type": "string", "minLength": 1, "maxLength": 128 },
     "kind": { "$ref": "#/$defs/ViewKind" },
     "config": { "$ref": "#/$defs/ViewConfig" },

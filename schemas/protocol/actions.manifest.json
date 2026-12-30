@@ -1,0 +1,1584 @@
+{
+  "action_count": 72,
+  "actions": [
+    {
+      "batchable": false,
+      "cli_path": [
+        "capabilities"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/capabilities"
+      },
+      "id": "system.capabilities",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "List protocol versions, limits, and action descriptors.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "inspect"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/db/info"
+      },
+      "id": "db.info",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "Read database manifest and format metadata.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/db/stats"
+      },
+      "id": "db.stats",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "Read high-level database statistics.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/db/migrations"
+      },
+      "id": "db.migrations",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "List applied engine and schema migrations.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/schema/catalog"
+      },
+      "id": "schema.catalog",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "catalog_read",
+      "stability": "alpha",
+      "summary": "Read scope-filtered logical catalog snapshot.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "schema",
+        "types"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/schema/dts"
+      },
+      "id": "schema.dts",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "catalog_read",
+      "stability": "alpha",
+      "summary": "Generate TypeScript .d.ts definitions for the catalog.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "dump-schema"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/schema/dump"
+      },
+      "id": "schema.dump",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "catalog_read",
+      "stability": "alpha",
+      "summary": "Export deterministic canonical schema dump.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/schema/tables/{table}/json-schema"
+      },
+      "id": "schema.json_schema",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "catalog_read",
+      "stability": "alpha",
+      "summary": "Generate Draft-2020-12 JSON Schema for one table.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/schema/preview"
+      },
+      "id": "schema.preview",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "catalog_read",
+      "stability": "alpha",
+      "summary": "Simulate a SchemaOp via SAVEPOINT and return impact report.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.create_table"
+      },
+      "id": "schema.create_table",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Create a new logical and physical table.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.rename_table_display"
+      },
+      "id": "schema.rename_table_display",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Rename a table display label.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.rename_table_api"
+      },
+      "id": "schema.rename_table_api",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Rename a table api_name.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.archive_table"
+      },
+      "id": "schema.archive_table",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Soft-archive a table (reversible).",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.restore_table"
+      },
+      "id": "schema.restore_table",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Restore an archived table.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "schema.purge_table",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "irreversible",
+      "scope": "schema_purge",
+      "stability": "alpha",
+      "summary": "Permanently purge an archived table (irreversible, UI/TTY only).",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.add_column"
+      },
+      "id": "schema.add_column",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Add a column to an existing table.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.rename_column_display"
+      },
+      "id": "schema.rename_column_display",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Rename a column display label.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.rename_column_api"
+      },
+      "id": "schema.rename_column_api",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Rename a column api_name.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.update_column_config"
+      },
+      "id": "schema.update_column_config",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Update column TypeConfig.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.update_column_constraints"
+      },
+      "id": "schema.update_column_constraints",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Update column validation constraints.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.change_column_type"
+      },
+      "id": "schema.change_column_type",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Change column FieldType via atomic rebuild with quarantine.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.reorder_columns"
+      },
+      "id": "schema.reorder_columns",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Reorder active columns on a table.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.archive_column"
+      },
+      "id": "schema.archive_column",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Soft-archive a column.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.restore_column"
+      },
+      "id": "schema.restore_column",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Restore an archived column.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "schema.purge_column",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "irreversible",
+      "scope": "schema_purge",
+      "stability": "alpha",
+      "summary": "Permanently purge a column (irreversible, UI/TTY only).",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.create_relation"
+      },
+      "id": "schema.create_relation",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Create a typed 1:N, composition, or M:N relation.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.update_relation_on_delete"
+      },
+      "id": "schema.update_relation_on_delete",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Update a relation deletion policy.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/schema.archive_relation"
+      },
+      "id": "schema.archive_relation",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "schema_write",
+      "stability": "alpha",
+      "summary": "Soft-archive a relation.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/tables/{table}/records/{id}"
+      },
+      "id": "record.get",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Fetch one record by ID.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "query"
+      ],
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/tables/{table}/query"
+      },
+      "id": "record.query",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Run keyset-paginated query on a table.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/tables/{table}/aggregate"
+      },
+      "id": "record.aggregate",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Run grouped aggregations on a table.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "search"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/search"
+      },
+      "id": "record.search",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Run BM25 FTS5 global search.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/tables/{table}/find-form"
+      },
+      "id": "record.find_form",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Execute Find Mode query.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": true,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/tables/{table}/records"
+      },
+      "id": "record.insert",
+      "idempotency": "recommended",
+      "intent": "allowed",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Insert a new record.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": true,
+      "cli_path": null,
+      "http_route": {
+        "method": "PATCH",
+        "path": "/v1/tables/{table}/records/{id}"
+      },
+      "id": "record.update",
+      "idempotency": "recommended",
+      "intent": "allowed",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Patch cells on an active record.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "PUT",
+        "path": "/v1/tables/{table}/records/upsert"
+      },
+      "id": "record.upsert",
+      "idempotency": "recommended",
+      "intent": "allowed",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Upsert a record matched by unique columns.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": true,
+      "cli_path": null,
+      "http_route": {
+        "method": "DELETE",
+        "path": "/v1/tables/{table}/records/{id}"
+      },
+      "id": "record.soft_delete",
+      "idempotency": "recommended",
+      "intent": "confirmation_required",
+      "mcp": "opt_in_write",
+      "risk": "high_impact",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Soft-delete an active record (cascade-aware).",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": true,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/tables/{table}/records/{id}/restore"
+      },
+      "id": "record.restore",
+      "idempotency": "optional",
+      "intent": "confirmation_required",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Restore a soft-deleted record.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": true,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/relation.link"
+      },
+      "id": "relation.link",
+      "idempotency": "optional",
+      "intent": "allowed",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Link two records in an M:N relation.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": true,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/relation.unlink"
+      },
+      "id": "relation.unlink",
+      "idempotency": "optional",
+      "intent": "confirmation_required",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Unlink two records in an M:N relation.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/relation.list_links"
+      },
+      "id": "relation.list_links",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "List linked target IDs for a relation.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "exec"
+      ],
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/batch"
+      },
+      "id": "batch.execute",
+      "idempotency": "recommended",
+      "intent": "confirmation_required",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "records_write",
+      "stability": "alpha",
+      "summary": "Execute composable record/link commands atomically.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/issues"
+      },
+      "id": "issues.list",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "List open cell validation/quarantine issues.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/views"
+      },
+      "id": "view.list",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "List persisted views.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/views/{view}"
+      },
+      "id": "view.get",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Fetch one persisted view by ID or api_name.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/view.upsert"
+      },
+      "id": "view.upsert",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "views_write",
+      "stability": "alpha",
+      "summary": "Create or update a persisted view.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/view.delete"
+      },
+      "id": "view.delete",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "views_write",
+      "stability": "alpha",
+      "summary": "Delete a persisted view.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/dashboards"
+      },
+      "id": "dashboard.list",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "List persisted dashboards.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/dashboards/{dashboard}"
+      },
+      "id": "dashboard.get",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Fetch one dashboard by ID or api_name.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/dashboards/{dashboard}/render"
+      },
+      "id": "dashboard.render",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Render dashboard to DashboardRenderIr.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/dashboard.upsert"
+      },
+      "id": "dashboard.upsert",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "views_write",
+      "stability": "alpha",
+      "summary": "Create or update a persisted dashboard.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/dashboard.delete"
+      },
+      "id": "dashboard.delete",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "views_write",
+      "stability": "alpha",
+      "summary": "Delete a persisted dashboard.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/script.create"
+      },
+      "id": "script.create",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "scripts_write",
+      "stability": "alpha",
+      "summary": "Create a persisted script (Untrusted for non-UI callers).",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/script.update"
+      },
+      "id": "script.update",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "scripts_write",
+      "stability": "alpha",
+      "summary": "Update a persisted script.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "script.set_trust",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "irreversible",
+      "scope": "scripts_write",
+      "stability": "alpha",
+      "summary": "Change script trust state (UI/TTY only).",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/script.archive"
+      },
+      "id": "script.archive",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "scripts_write",
+      "stability": "alpha",
+      "summary": "Soft-archive a persisted script.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/script.run"
+      },
+      "id": "script.run",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_write",
+      "risk": "high_impact",
+      "scope": "scripts_exec",
+      "stability": "alpha",
+      "summary": "Execute a trusted Stage-2 action script.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/import.profile_upsert"
+      },
+      "id": "import.profile_upsert",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "views_write",
+      "stability": "alpha",
+      "summary": "Create or update an import profile.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/actions/import.profile_delete"
+      },
+      "id": "import.profile_delete",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "opt_in_schema",
+      "risk": "high_impact",
+      "scope": "views_write",
+      "stability": "alpha",
+      "summary": "Delete an import profile.",
+      "supports_dry_run": true
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/blobs/{hash}/meta"
+      },
+      "id": "blob.meta",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "exchange_read",
+      "stability": "alpha",
+      "summary": "Read metadata for a content-addressed blob.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "blob.gc",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "irreversible",
+      "scope": "maintenance",
+      "stability": "alpha",
+      "summary": "Garbage-collect unreferenced blobs (UI/TTY only).",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "history"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/history/status"
+      },
+      "id": "history.status",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "Inspect Undo/Redo stack status.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/history/entries"
+      },
+      "id": "history.list",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "List recent undo history entries.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "history.undo",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "irreversible",
+      "scope": "history_write",
+      "stability": "alpha",
+      "summary": "Revert latest global undo transaction (UI/TTY only).",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "history.redo",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "irreversible",
+      "scope": "history_write",
+      "stability": "alpha",
+      "summary": "Re-apply next global redo transaction (UI/TTY only).",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/history/undo-own"
+      },
+      "id": "history.undo_own_tx",
+      "idempotency": "recommended",
+      "intent": "forbidden",
+      "mcp": "opt_in_write",
+      "risk": "write",
+      "scope": "history_write",
+      "stability": "alpha",
+      "summary": "Revert one transaction owned by the requesting caller.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "audit"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/audit"
+      },
+      "id": "audit.list",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "system_read",
+      "stability": "alpha",
+      "summary": "List device-local audit trail entries.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "verify"
+      ],
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/maintenance/verify"
+      },
+      "id": "maintenance.verify",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "maintenance",
+      "stability": "alpha",
+      "summary": "Run full database integrity verification.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/maintenance/wal-checkpoint"
+      },
+      "id": "maintenance.wal_checkpoint",
+      "idempotency": "optional",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "high_impact",
+      "scope": "maintenance",
+      "stability": "alpha",
+      "summary": "Run PRAGMA wal_checkpoint(TRUNCATE).",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "watch"
+      ],
+      "http_route": {
+        "method": "GET",
+        "path": "/v1/changes"
+      },
+      "id": "changes.since",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Poll monotonic change-feed events after a revision cursor.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": [
+        "palette"
+      ],
+      "http_route": {
+        "method": "POST",
+        "path": "/v1/palette/search"
+      },
+      "id": "palette.search",
+      "idempotency": "not_applicable",
+      "intent": "allowed",
+      "mcp": "read_only_default",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "alpha",
+      "summary": "Run unified Command Palette fuzzy + frecency + FTS5 search.",
+      "supports_dry_run": false
+    },
+    {
+      "batchable": false,
+      "cli_path": null,
+      "http_route": null,
+      "id": "report.list",
+      "idempotency": "not_applicable",
+      "intent": "forbidden",
+      "mcp": "hidden",
+      "risk": "read",
+      "scope": "records_read",
+      "stability": "reserved",
+      "summary": "Reserved M8 namespace: list Typst report templates.",
+      "supports_dry_run": false
+    }
+  ],
+  "engine_format_version": 6,
+  "error_count": 49,
+  "errors": [
+    {
+      "category": "usage",
+      "code": "SKRA_USAGE",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_INVALID_JSON",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_UNKNOWN_FIELD",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_UNSUPPORTED_PROTOCOL",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_UNKNOWN_ACTION",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_INVALID_CURSOR",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "usage",
+      "code": "SKRA_LIMIT_EXCEEDED",
+      "exit_code": 2,
+      "http_status": 400,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_VALIDATION",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_INVALID_INPUT",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_AMBIGUOUS_REFERENCE",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_FORMULA_ERROR",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_FORMULA_CYCLE",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_CONFIRMATION_REQUIRED",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_NOT_BATCHABLE",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "validation",
+      "code": "SKRA_EMPTY_HISTORY",
+      "exit_code": 3,
+      "http_status": 422,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_TABLE_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_COLUMN_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_RECORD_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_RELATION_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_VIEW_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_DASHBOARD_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_SCRIPT_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_IMPORT_PROFILE_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "not_found",
+      "code": "SKRA_BLOB_NOT_FOUND",
+      "exit_code": 4,
+      "http_status": 404,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_OPTIMISTIC_LOCK_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": true
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_SCHEMA_VERSION_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": true
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_IDEMPOTENCY_CONFLICT",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_DUPLICATE_NAME",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_CONSTRAINT_VIOLATION",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "conflict",
+      "code": "SKRA_DELETE_RESTRICTED",
+      "exit_code": 5,
+      "http_status": 409,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_UNAUTHENTICATED",
+      "exit_code": 6,
+      "http_status": 401,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_PERMISSION_DENIED",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_READ_ONLY_MODE",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_UNTRUSTED_SCRIPT",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_APPROVAL_REQUIRED",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "permission",
+      "code": "SKRA_BLAST_RADIUS_EXCEEDED",
+      "exit_code": 6,
+      "http_status": 403,
+      "retryable": false
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_LOCKED_RETRYABLE",
+      "exit_code": 7,
+      "http_status": 503,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_QUERY_CANCELLED",
+      "exit_code": 7,
+      "http_status": 503,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_QUERY_TIMEOUT",
+      "exit_code": 7,
+      "http_status": 408,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_SCRIPT_TIMEOUT",
+      "exit_code": 7,
+      "http_status": 408,
+      "retryable": true
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_SCRIPT_MEMORY_LIMIT",
+      "exit_code": 7,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "transient",
+      "code": "SKRA_RATE_LIMITED",
+      "exit_code": 7,
+      "http_status": 429,
+      "retryable": true
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_INTERNAL",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_IO_ERROR",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_CORRUPTED_DATABASE",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_UNSUPPORTED_FORMAT",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    },
+    {
+      "category": "internal",
+      "code": "SKRA_VERIFICATION_FAILED",
+      "exit_code": 1,
+      "http_status": 500,
+      "retryable": false
+    }
+  ],
+  "protocol_version": "v0.1",
+  "supported_protocol_versions": [
+    "v0.1"
+  ]
+}

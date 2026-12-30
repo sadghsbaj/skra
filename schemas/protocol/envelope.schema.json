@@ -1,0 +1,293 @@
+{
+  "$defs": {
+    "ApiWarning": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "CallerContext": {
+      "additionalProperties": false,
+      "properties": {
+        "client": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "client_version": {
+          "maxLength": 64,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local_today": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locale": {
+          "enum": [
+            "en",
+            "de",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "now_utc_ms": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "principal": {
+          "maxLength": 128,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "maxLength": 512,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "utc_offset_minutes": {
+          "maximum": 840,
+          "minimum": -840,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IdempotencyMeta": {
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "executed",
+            "replayed",
+            "not_applicable"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "status"
+      ],
+      "type": "object"
+    },
+    "Preconditions": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expected_schema_version": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expected_updated_at": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RequestEnvelope": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "maxLength": 128,
+          "minLength": 3,
+          "type": "string"
+        },
+        "api_version": {
+          "enum": [
+            "v0.1"
+          ],
+          "type": "string"
+        },
+        "approval_plan_hash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "caller_context": {
+          "$ref": "#/$defs/CallerContext"
+        },
+        "dry_run": {
+          "default": false,
+          "type": "boolean"
+        },
+        "idempotency_key": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "payload": {},
+        "preconditions": {
+          "$ref": "#/$defs/Preconditions"
+        },
+        "request_id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "api_version",
+        "action"
+      ],
+      "type": "object"
+    },
+    "ResponseEnvelope": {
+      "additionalProperties": false,
+      "properties": {
+        "api_version": {
+          "type": "string"
+        },
+        "data": {},
+        "error": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResponseMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "warnings": {
+          "items": {
+            "$ref": "#/$defs/ApiWarning"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "api_version",
+        "request_id",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "ResponseMeta": {
+      "additionalProperties": false,
+      "properties": {
+        "db_id": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hlc": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "idempotency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdempotencyMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "db_id",
+        "schema_version",
+        "revision",
+        "dry_run",
+        "duration_ms"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://skra.dev/schemas/protocol/envelope.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical adjacent-tagged request and response envelopes shared across CLI, Local IPC, MCP stdio, opt-in HTTP, and Android automation.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RequestEnvelope"
+    },
+    {
+      "$ref": "#/$defs/ResponseEnvelope"
+    }
+  ],
+  "title": "Skra Action Bus Protocol Envelope"
+}

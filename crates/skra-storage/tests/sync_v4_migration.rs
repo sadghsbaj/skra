@@ -73,7 +73,10 @@ fn engine_v3_to_v4_migration_backfills_watermarks_and_supports_readonly_inspecti
 
     // Opening read-write migrates v3 -> v5 automatically and backfills HLC watermarks.
     let opened = Database::open(&mig_dir, StoragePolicy::default())?;
-    assert_eq!(opened.db.manifest().format_version, 5);
+    assert_eq!(
+        opened.db.manifest().format_version,
+        skra_storage::CATALOG_SCHEMA_VERSION.0
+    );
     assert!(opened.db.verify()?.ok);
     let status = opened.db.sync_status()?;
     assert_eq!(status.open_conflicts, 0);

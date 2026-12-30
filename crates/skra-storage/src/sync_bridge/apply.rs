@@ -120,6 +120,7 @@ pub(super) fn apply_remote_ops_inner(
                         outcome.conflicts_recorded += 1;
                     }
                     record_max_hlc(&mut max_applied_hlc, &op.hlc);
+                    crate::schema_v6::append_change_event(conn, &op)?;
                     outcome.applied_ops += 1;
                     progressed = true;
                 }
@@ -127,6 +128,7 @@ pub(super) fn apply_remote_ops_inner(
                     mark_op_applied(conn, op.op_id, now_ms())?;
                     delete_pending_op(conn, op.op_id)?;
                     record_max_hlc(&mut max_applied_hlc, &op.hlc);
+                    crate::schema_v6::append_change_event(conn, &op)?;
                     outcome.applied_ops += 1;
                     progressed = true;
                 }
@@ -180,6 +182,7 @@ pub(super) fn apply_remote_ops_inner(
                         mark_op_applied(&tx, op.op_id, ts)?;
                         delete_pending_op(&tx, op.op_id)?;
                         record_max_hlc(&mut max_applied_hlc, &op.hlc);
+                        crate::schema_v6::append_change_event(&tx, &op)?;
                         outcome.applied_ops += 1;
                         progressed = true;
                     }

@@ -1568,10 +1568,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38b58827f4464d87d377d175e90bf58eb00fd8716ff0a62f80356b5e61555d0d"
 
 [[package]]
+name = "skra-action"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "skra-model",
+ "skra-query",
+ "skra-render",
+ "skra-script",
+ "skra-storage",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "skra-cli"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "skra-action",
  "skra-model",
  "skra-query",
  "skra-script",
@@ -2240,6 +2257,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "skra-action",
 ]
 
 [[package]]

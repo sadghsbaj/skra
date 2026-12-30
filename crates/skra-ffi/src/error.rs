@@ -725,6 +725,53 @@ impl From<StorageError> for FfiError {
                 ],
                 detail,
             ),
+            StorageError::OptimisticLockConflict {
+                table_id,
+                record_id,
+                expected_updated_at,
+                actual_updated_at,
+            } => Self::coded(
+                FfiErrorCode::SyncConflictError,
+                vec![
+                    FfiErrorParam::new("reason", "optimistic_lock_conflict"),
+                    FfiErrorParam::new("table_id", table_id.to_string()),
+                    FfiErrorParam::new("record_id", record_id.to_string()),
+                    FfiErrorParam::new("expected_updated_at", expected_updated_at.to_string()),
+                    FfiErrorParam::new("actual_updated_at", actual_updated_at.to_string()),
+                ],
+                detail,
+            ),
+            StorageError::SchemaVersionConflict { expected, actual } => Self::coded(
+                FfiErrorCode::SyncConflictError,
+                vec![
+                    FfiErrorParam::new("reason", "schema_version_conflict"),
+                    FfiErrorParam::new("expected", expected.to_string()),
+                    FfiErrorParam::new("actual", actual.to_string()),
+                ],
+                detail,
+            ),
+            StorageError::IdempotencyConflict { key } => Self::coded(
+                FfiErrorCode::SyncConflictError,
+                vec![
+                    FfiErrorParam::new("reason", "idempotency_conflict"),
+                    FfiErrorParam::new("key", key),
+                ],
+                detail,
+            ),
+            StorageError::AmbiguousKeyMatch { table_id, matches } => Self::coded(
+                FfiErrorCode::InvalidInput,
+                vec![
+                    FfiErrorParam::new("reason", "ambiguous_key_match"),
+                    FfiErrorParam::new("table_id", table_id.to_string()),
+                    FfiErrorParam::new("matches", matches.to_string()),
+                ],
+                detail,
+            ),
+            StorageError::UndoTxNotOwned => Self::coded(
+                FfiErrorCode::InvalidInput,
+                vec![FfiErrorParam::new("reason", "undo_tx_not_owned")],
+                detail,
+            ),
             StorageError::LockPoisoned => {
                 Self::coded(FfiErrorCode::DatabaseLocked, Vec::new(), detail)
             }
