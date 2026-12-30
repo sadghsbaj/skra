@@ -14,7 +14,7 @@
 
 use gpui_kit::{
     Bounds, BoxShadow, Canvas, Corners, Div, Hsla, ParentElement as _, Path, PathBuilder, Pixels,
-    Styled as _, canvas, div, hsla, linear_color_stop, linear_gradient, point, px,
+    Styled as _, canvas, div, linear_color_stop, linear_gradient, point, px,
 };
 
 /// Default super-ellipse exponent (`n = 4.0` produces smooth Apple/iOS continuous corners
@@ -37,8 +37,11 @@ pub struct SquircleStyle {
     pub border_color: Option<Hsla>,
     /// Perimeter border stroke width in logical pixels.
     pub border_width: Pixels,
-    /// Optional 1-px top-to-side GPU gradient **Lichtkante** (inset highlight) for Dark Mode.
-    pub top_highlight: Option<Hsla>,
+    /// Optional 1-px top-to-side GPU gradient **Lichtkante** (inset highlight) for Dark Mode:
+    /// `(top_color, base_rim_color)`. Starts at `top_color` along the top edge and fades
+    /// seamlessly down into the continuous subtle `base_rim_color` around the sides and bottom
+    /// (never dying to 0% mid-edge, matching Linear/Raycast/Apple dark cards).
+    pub top_highlight: Option<(Hsla, Hsla)>,
     /// Optional analytical GPU Gaussian drop shadow tint (used for Light-Mode floating cards).
     pub shadow_color: Option<Hsla>,
 }
@@ -66,10 +69,12 @@ impl SquircleStyle {
         self
     }
 
-    /// Attaches a smooth per-pixel GPU vertical-gradient 1-px **Lichtkante** for Dark-Mode depth.
+    /// Attaches a smooth per-pixel GPU vertical-gradient 1-px rim for Dark-Mode depth:
+    /// luminous `top` highlight fading seamlessly into a subtle continuous `base_rim` all around
+    /// the super-ellipse (so the edge never abruptly dies to zero mid-side).
     #[must_use]
-    pub const fn with_top_highlight(mut self, color: Hsla) -> Self {
-        self.top_highlight = Some(color);
+    pub const fn with_top_highlight(mut self, top: Hsla, base_rim: Hsla) -> Self {
+        self.top_highlight = Some((top, base_rim));
         self
     }
 
@@ -332,9 +337,10 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
             }
 
             // Single continuous 1-px squircle stroke shaded by a per-pixel GPU vertical linear
-            // gradient (180deg = top -> bottom): ultra-smooth fade around upper corners and
-            // upper side walls with zero steps, zero corner discontinuity, and zero bottom edge.
-            if let Some(highlight) = style.top_highlight {
+            // gradient (180deg = top -> bottom): starts at `top_color` along the top edge and
+            // smoothly settles into the subtle continuous `base_rim` around the lower sides and
+            // bottom so the contour stays cohesive without dying mid-edge.
+            if let Some((top_color, base_rim)) = style.top_highlight {
                 let hi_inset = if has_valid_border { px(bw) } else { px(0.0) };
                 if let Some(path) = build_squircle_path_inset(
                     bounds,
@@ -344,11 +350,10 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
                     Some(px(1.0)),
                 ) {
                     let fade_stop = highlight_fade_stop(bounds);
-                    let transparent_hi = hsla(highlight.h, highlight.s, highlight.l, 0.0);
                     let grad = linear_gradient(
                         180.0,
-                        linear_color_stop(highlight, 0.0),
-                        linear_color_stop(transparent_hi, fade_stop),
+                        linear_color_stop(top_color, 0.0),
+                        linear_color_stop(base_rim, fade_stop),
                     );
                     window.paint_path(path, grad);
                 }
@@ -368,7 +373,7 @@ pub fn squircle_box(style: SquircleStyle) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::size;
+    use gpui_kit::{hsla, size};
 
     use super::*;
 

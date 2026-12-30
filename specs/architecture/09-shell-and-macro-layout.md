@@ -30,7 +30,7 @@ Datenbank (.skra-Bundle)         <-- 1 Datenbank pro Desktop-Fenster (beliebig v
 
 ## 2. Visuelle Sprache der Shell: Flächen, Weißraum & Squircles
 
-- **Verankerte Grund-Shell + schwebende Main-Segmente (ohne Trennlinien):** Die linke Desktop-Sidebar gehört fest zur Fenster-Grundshell (**Edge-to-Edge verankert, `0 px` Radius**, ruhige Ton-Trennung statt grauer Trennstriche — niemals als gerundete Floating-Box). Erst die eigentlichen Arbeits-Elemente im Main-Bereich (Karten, Panels, Dashboard-Widgets, Popovers, Modals) nutzen Super-Ellipsen-Segmente mit Weißraum. Ausnahme: Im **High-Contrast-Modus** schalten sich klare Rahmen für Barrierefreiheit hinzu.
+- **Unified Shell + Inset Workspace Frame (Linear/Arc-Prinzip, ohne Trennlinien):** Fenster-Grundfläche und linke Desktop-Sidebar teilen sich denselben ruhigen Grundton (keine schwebende Sidebar-Box, kein harter Farb-Balken, keine Trennlinie). Der Arbeitsbereich rechts sitzt als sanft abgerundetes Super-Ellipsen-Workspace-Panel darin (`10 px` Inset), und die Arbeits-Elemente im Main-Bereich (Karten, Dashboard-Widgets, Popovers, Modals) ruhen darauf. Ausnahme: Im **High-Contrast-Modus** schalten sich klare Rahmen für Barrierefreiheit hinzu.
 - **Squircles (Super-Ellipsen) auf beiden Plattformen:**
   - **Desktop (GPUI):** Eigener GPU-Bézier-Helper (ohne externe Library) für Inseln, Cards, Buttons, Menüs und Modals.
   - **Android (Compose):** Einheitliche `SquircleShape` für Cards, Container, Sheets, Buttons und (wo stimmig) FAB, harmonisch kombiniert mit Material 3 Expressive.

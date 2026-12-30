@@ -210,18 +210,23 @@ impl GalleryFoundationView {
         cx.notify();
     }
 
-    /// Level-1 primary floating card or island sitting directly on the app canvas.
+    /// Level-1 primary floating card inside the workspace frame.
     ///
-    /// - Light Mode (Standard): pure white fill + soft Tailwind `shadow-sm` drop shadow, **no border**.
-    /// - Dark Mode (Standard): stepped graphite fill + smooth-fading top-to-side Lichtkante, **no border**.
+    /// - Light Mode (Standard): pure white fill + soft GPU Gaussian `shadow-sm`, **no border**.
+    /// - Dark Mode (Standard): stepped graphite fill + continuous gradient rim (`0.11 -> 0.045`).
     /// - High Contrast: explicit `1.5 px` WCAG AAA outline border.
     pub(crate) fn level1_card(&self, radius_px: f32) -> Div {
         let p = self.theme.palette;
+        let base_fill = if self.theme.is_dark {
+            p.surface_container
+        } else {
+            p.surface_container_low
+        };
         let fill = match self.theme.backdrop {
             WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
-                p.surface_container_low.opacity(0.76)
+                base_fill.opacity(0.84)
             }
-            _ => p.surface_container_low,
+            _ => base_fill,
         };
         self.level1_surface_with_fill(radius_px, fill)
     }
@@ -231,9 +236,36 @@ impl GalleryFoundationView {
         if self.theme.is_high_contrast {
             style = style.with_border(self.theme.palette.outline, px(1.5));
         } else if self.theme.is_dark {
-            style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.105));
+            style =
+                style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.105), hsla(0.0, 0.0, 1.0, 0.045));
         } else {
             style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.075));
+        }
+        squircle_box(style)
+    }
+
+    /// Linear/Arc-style inset workspace frame sitting inside the unified shell canvas.
+    fn workspace_frame(&self) -> Div {
+        let p = self.theme.palette;
+        let base_fill = if self.theme.is_dark {
+            p.surface_container_low
+        } else {
+            p.surface
+        };
+        let fill = match self.theme.backdrop {
+            WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
+                base_fill.opacity(0.82)
+            }
+            _ => base_fill,
+        };
+        let mut style = SquircleStyle::filled(self.theme.scaled(20.0), fill);
+        if self.theme.is_high_contrast {
+            style = style.with_border(p.outline, px(1.5));
+        } else if self.theme.is_dark {
+            style =
+                style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.095), hsla(0.0, 0.0, 1.0, 0.040));
+        } else {
+            style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.065));
         }
         squircle_box(style)
     }
@@ -351,30 +383,20 @@ impl GalleryFoundationView {
             )
     }
 
-    fn sidebar_fill(&self) -> Hsla {
+    fn shell_canvas_bg(&self) -> Hsla {
         let p = self.theme.palette;
+        let base = if self.theme.is_dark {
+            p.surface
+        } else {
+            p.surface_container_high
+        };
         match self.theme.backdrop {
-            WindowBackdropPref::Sidebar if !self.theme.is_high_contrast => {
-                if self.theme.is_dark {
-                    p.surface_container_low.opacity(0.62)
-                } else {
-                    p.surface_container_high.opacity(0.70)
-                }
+            WindowBackdropPref::Sidebar | WindowBackdropPref::FullWindow
+                if !self.theme.is_high_contrast =>
+            {
+                base.opacity(if self.theme.is_dark { 0.62 } else { 0.72 })
             }
-            WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
-                if self.theme.is_dark {
-                    p.surface_container_high.opacity(0.56)
-                } else {
-                    p.surface_container_high.opacity(0.68)
-                }
-            }
-            _ => {
-                if self.theme.is_dark {
-                    p.surface_container_low
-                } else {
-                    p.surface_container_high
-                }
-            }
+            _ => base,
         }
     }
 
@@ -386,9 +408,9 @@ impl GalleryFoundationView {
                 if self.theme.is_high_contrast {
                     p.surface_container_highest
                 } else if self.theme.is_dark {
-                    hsla(0.0, 0.0, 1.0, 0.095)
+                    hsla(0.0, 0.0, 1.0, 0.085)
                 } else {
-                    hsla(0.0, 0.0, 0.0, 0.055)
+                    hsla(0.0, 0.0, 0.0, 0.060)
                 }
             } else {
                 hsla(0.0, 0.0, 0.0, 0.0)
@@ -398,7 +420,7 @@ impl GalleryFoundationView {
             } else {
                 p.on_surface_variant
             };
-            let mut style = SquircleStyle::filled(self.theme.scaled(14.0), fill);
+            let mut style = SquircleStyle::filled(self.theme.scaled(12.0), fill);
             if active && self.theme.is_high_contrast {
                 style = style.with_border(p.outline, px(1.0));
             }
@@ -421,48 +443,44 @@ impl GalleryFoundationView {
                 .child(section.label())
         });
 
-        let mut sidebar = div()
-            .w(self.theme.scaled(228.0))
+        // Unified shell sidebar: shares the exact calm window shell ground (zero hard color
+        // slab, zero floating rounded card, zero vertical divider line).
+        div()
+            .w(self.theme.scaled(220.0))
             .flex_shrink_0()
             .h_full()
-            .bg(self.sidebar_fill())
             .px(self.theme.scaled(14.0))
-            .py(self.theme.scaled(20.0));
-
-        if self.theme.is_high_contrast {
-            sidebar = sidebar.border_r_1().border_color(p.outline);
-        }
-
-        sidebar.child(
-            v_flex()
-                .w_full()
-                .h_full()
-                .gap(self.theme.scaled(20.0))
-                .child(
-                    v_flex()
-                        .px(self.theme.scaled(10.0))
-                        .gap(self.theme.scaled(2.0))
-                        .child(
-                            div()
-                                .text_size(self.theme.scaled(18.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.on_surface)
-                                .child("Skra"),
-                        )
-                        .child(
-                            div()
-                                .text_size(self.theme.scaled(13.5))
-                                .text_color(p.on_surface_variant)
-                                .child("Design Lab"),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(self.theme.scaled(4.0))
-                        .children(nav_items),
-                ),
-        )
+            .py(self.theme.scaled(20.0))
+            .child(
+                v_flex()
+                    .w_full()
+                    .h_full()
+                    .gap(self.theme.scaled(20.0))
+                    .child(
+                        v_flex()
+                            .px(self.theme.scaled(10.0))
+                            .gap(self.theme.scaled(2.0))
+                            .child(
+                                div()
+                                    .text_size(self.theme.scaled(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.on_surface)
+                                    .child("Skra"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.theme.scaled(13.5))
+                                    .text_color(p.on_surface_variant)
+                                    .child("Design Lab"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(self.theme.scaled(4.0))
+                            .children(nav_items),
+                    ),
+            )
     }
 
     fn render_narrow_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -631,19 +649,6 @@ impl GalleryFoundationView {
 impl Render for GalleryFoundationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.theme.palette;
-        // Distinct backdrop semantics:
-        // - Solid: opaque canvas everywhere.
-        // - Sidebar: translucent window behind the sidebar pane ONLY; workspace stays 100% opaque.
-        // - Window: translucent canvas across the entire window.
-        let root_bg = match self.theme.backdrop {
-            WindowBackdropPref::Solid => p.surface,
-            WindowBackdropPref::Sidebar => hsla(0.0, 0.0, 0.0, 0.0),
-            WindowBackdropPref::FullWindow => p.surface.opacity(0.78),
-        };
-        let workspace_bg = match self.theme.backdrop {
-            WindowBackdropPref::Sidebar => p.surface,
-            WindowBackdropPref::Solid | WindowBackdropPref::FullWindow => hsla(0.0, 0.0, 0.0, 0.0),
-        };
         let is_narrow = f32::from(window.viewport_size().width) < breakpoints::EXPANDED_MIN;
         let show_csd_bar = self.theme.window_chrome == ResolvedWindowChrome::Integrated;
 
@@ -655,7 +660,7 @@ impl Render for GalleryFoundationView {
             .h_full()
             .overflow_y_scroll()
             .px(self.theme.scaled(28.0))
-            .py(self.theme.scaled(12.0))
+            .py(self.theme.scaled(10.0))
             .child(
                 v_flex()
                     .w_full()
@@ -665,18 +670,17 @@ impl Render for GalleryFoundationView {
                     .child(self.render_active_section(cx)),
             );
 
-        let right_col = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(workspace_bg)
-            .child(self.render_global_controls(cx))
-            .child(main_scroll);
+        let workspace = self.workspace_frame().flex_1().min_w_0().h_full().child(
+            v_flex()
+                .size_full()
+                .child(self.render_global_controls(cx))
+                .child(main_scroll),
+        );
 
         let mut root = v_flex()
             .id("gallery-root")
             .size_full()
-            .bg(root_bg)
+            .bg(self.shell_canvas_bg())
             .font_family(self.theme.ui_font_family.clone())
             .text_color(p.on_surface);
 
@@ -690,14 +694,10 @@ impl Render for GalleryFoundationView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .bg(workspace_bg)
-                    .child(
-                        div()
-                            .px(self.theme.scaled(28.0))
-                            .pt(self.theme.scaled(14.0))
-                            .child(self.render_narrow_tabs(cx)),
-                    )
-                    .child(right_col),
+                    .p(self.theme.scaled(10.0))
+                    .gap(self.theme.scaled(10.0))
+                    .child(self.render_narrow_tabs(cx))
+                    .child(workspace),
             )
         } else {
             root.child(
@@ -706,7 +706,16 @@ impl Render for GalleryFoundationView {
                     .min_h_0()
                     .w_full()
                     .child(self.render_sidebar(cx))
-                    .child(right_col),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .pt(self.theme.scaled(if show_csd_bar { 2.0 } else { 10.0 }))
+                            .pr(self.theme.scaled(10.0))
+                            .pb(self.theme.scaled(10.0))
+                            .child(workspace),
+                    ),
             )
         }
     }
