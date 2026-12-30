@@ -231,9 +231,9 @@ impl GalleryFoundationView {
         if self.theme.is_high_contrast {
             style = style.with_border(self.theme.palette.outline, px(1.5));
         } else if self.theme.is_dark {
-            style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.095));
+            style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.105));
         } else {
-            style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.055));
+            style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.075));
         }
         squircle_box(style)
     }
@@ -351,6 +351,33 @@ impl GalleryFoundationView {
             )
     }
 
+    fn sidebar_fill(&self) -> Hsla {
+        let p = self.theme.palette;
+        match self.theme.backdrop {
+            WindowBackdropPref::Sidebar if !self.theme.is_high_contrast => {
+                if self.theme.is_dark {
+                    p.surface_container_low.opacity(0.62)
+                } else {
+                    p.surface_container_high.opacity(0.70)
+                }
+            }
+            WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
+                if self.theme.is_dark {
+                    p.surface_container_high.opacity(0.56)
+                } else {
+                    p.surface_container_high.opacity(0.68)
+                }
+            }
+            _ => {
+                if self.theme.is_dark {
+                    p.surface_container_low
+                } else {
+                    p.surface_container_high
+                }
+            }
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.theme.palette;
         let nav_items = LabSection::ALL.into_iter().map(|section| {
@@ -394,58 +421,48 @@ impl GalleryFoundationView {
                 .child(section.label())
         });
 
-        let sidebar_fill = match self.theme.backdrop {
-            WindowBackdropPref::Sidebar if !self.theme.is_high_contrast => {
-                p.surface_container_low.opacity(0.62)
-            }
-            WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
-                // Dual-tone glass: slightly lighter / more luminous translucent sidebar paired
-                // with a deeper translucent workspace canvas.
-                if self.theme.is_dark {
-                    p.surface_container_high.opacity(0.56)
-                } else {
-                    p.surface_bright.opacity(0.72)
-                }
-            }
-            _ => p.surface_container_low,
-        };
-
-        self.level1_surface_with_fill(24.0, sidebar_fill)
+        let mut sidebar = div()
             .w(self.theme.scaled(228.0))
             .flex_shrink_0()
             .h_full()
-            .p(self.theme.scaled(16.0))
-            .child(
-                v_flex()
-                    .w_full()
-                    .h_full()
-                    .gap(self.theme.scaled(20.0))
-                    .child(
-                        v_flex()
-                            .px(self.theme.scaled(10.0))
-                            .pt(self.theme.scaled(4.0))
-                            .gap(self.theme.scaled(2.0))
-                            .child(
-                                div()
-                                    .text_size(self.theme.scaled(18.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.on_surface)
-                                    .child("Skra"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(self.theme.scaled(13.5))
-                                    .text_color(p.on_surface_variant)
-                                    .child("Design Lab"),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(self.theme.scaled(4.0))
-                            .children(nav_items),
-                    ),
-            )
+            .bg(self.sidebar_fill())
+            .px(self.theme.scaled(14.0))
+            .py(self.theme.scaled(20.0));
+
+        if self.theme.is_high_contrast {
+            sidebar = sidebar.border_r_1().border_color(p.outline);
+        }
+
+        sidebar.child(
+            v_flex()
+                .w_full()
+                .h_full()
+                .gap(self.theme.scaled(20.0))
+                .child(
+                    v_flex()
+                        .px(self.theme.scaled(10.0))
+                        .gap(self.theme.scaled(2.0))
+                        .child(
+                            div()
+                                .text_size(self.theme.scaled(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.on_surface)
+                                .child("Skra"),
+                        )
+                        .child(
+                            div()
+                                .text_size(self.theme.scaled(13.5))
+                                .text_color(p.on_surface_variant)
+                                .child("Design Lab"),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(self.theme.scaled(4.0))
+                        .children(nav_items),
+                ),
+        )
     }
 
     fn render_narrow_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -588,23 +605,26 @@ impl GalleryFoundationView {
     }
 
     fn render_global_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.level1_card(20.0)
+        let mut bar = div()
             .w_full()
-            .px(self.theme.scaled(18.0))
-            .py(self.theme.scaled(12.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(self.theme.scaled(20.0))
-                    .gap_y(self.theme.scaled(10.0))
-                    .child(self.control_block("Mode", self.render_mode_track(cx)))
-                    .child(self.control_block("Contrast", self.render_contrast_track(cx)))
-                    .child(self.control_block("Scale", self.render_scale_track(cx)))
-                    .child(self.control_block("Motion", self.render_motion_track(cx)))
-                    .child(self.control_block("Backdrop", self.render_backdrop_track(cx))),
-            )
+            .px(self.theme.scaled(28.0))
+            .py(self.theme.scaled(14.0));
+        if self.theme.is_high_contrast {
+            bar = bar.border_b_1().border_color(self.theme.palette.outline);
+        }
+        bar.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_x(self.theme.scaled(20.0))
+                .gap_y(self.theme.scaled(10.0))
+                .child(self.control_block("Mode", self.render_mode_track(cx)))
+                .child(self.control_block("Contrast", self.render_contrast_track(cx)))
+                .child(self.control_block("Scale", self.render_scale_track(cx)))
+                .child(self.control_block("Motion", self.render_motion_track(cx)))
+                .child(self.control_block("Backdrop", self.render_backdrop_track(cx))),
+        )
     }
 }
 
@@ -634,14 +654,14 @@ impl Render for GalleryFoundationView {
             .min_h_0()
             .h_full()
             .overflow_y_scroll()
-            .px(self.theme.scaled(8.0))
-            .py(self.theme.scaled(8.0))
+            .px(self.theme.scaled(28.0))
+            .py(self.theme.scaled(12.0))
             .child(
                 v_flex()
                     .w_full()
                     .max_w(self.theme.scaled(840.0))
                     .gap(self.theme.scaled(28.0))
-                    .pb(self.theme.scaled(24.0))
+                    .pb(self.theme.scaled(28.0))
                     .child(self.render_active_section(cx)),
             );
 
@@ -650,8 +670,6 @@ impl Render for GalleryFoundationView {
             .min_w_0()
             .h_full()
             .bg(workspace_bg)
-            .p(self.theme.scaled(16.0))
-            .gap(self.theme.scaled(18.0))
             .child(self.render_global_controls(cx))
             .child(main_scroll);
 
@@ -675,7 +693,7 @@ impl Render for GalleryFoundationView {
                     .bg(workspace_bg)
                     .child(
                         div()
-                            .px(self.theme.scaled(16.0))
+                            .px(self.theme.scaled(28.0))
                             .pt(self.theme.scaled(14.0))
                             .child(self.render_narrow_tabs(cx)),
                     )
@@ -687,13 +705,7 @@ impl Render for GalleryFoundationView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(
-                        div()
-                            .h_full()
-                            .py(self.theme.scaled(16.0))
-                            .pl(self.theme.scaled(16.0))
-                            .child(self.render_sidebar(cx)),
-                    )
+                    .child(self.render_sidebar(cx))
                     .child(right_col),
             )
         }
