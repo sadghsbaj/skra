@@ -43,6 +43,9 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
     println!("==> [Desktop] Checking lint-suppression hygiene");
     lint_scan::check_lint_suppression_in_dir(root, &desktop_dir.join("src"), "desktop")?;
 
+    println!("==> [Desktop] Checking desktop UI cursor hygiene (no cursor_pointer on controls)");
+    check_desktop_cursor_hygiene(root, &desktop_dir)?;
+
     println!("==> [Desktop] Checking offline SPDX licenses against root deny.toml");
     guardrails::check_offline_licenses_for_dir(root, &desktop_dir, "desktop")?;
 
@@ -178,6 +181,56 @@ fn check_desktop_file_sizes(root: &Path, desktop_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
+fn check_desktop_cursor_hygiene(root: &Path, desktop_dir: &Path) -> Result<(), String> {
+    let mut rs_files = Vec::new();
+    collect_rs_files(&desktop_dir.join("src"), &mut rs_files)?;
+    rs_files.sort();
+
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        for (line_no, snippet) in scan_forbidden_cursor_pointer(&content) {
+            violations.push(format!(
+                "  {}:{line_no}: forbidden `.cursor_pointer()` on desktop UI ({snippet})",
+                rel.display()
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "desktop cursor guardrail failed (use native default arrow cursor; add `// skra-allow-external-link-cursor` only on external web links):\n{}",
+            violations.join("\n")
+        ));
+    }
+    println!(
+        "    verified native arrow cursor hygiene across {} desktop production source files",
+        rs_files.len()
+    );
+    Ok(())
+}
+
+/// Scans Rust source lines for `.cursor_pointer(` calls outside line comments unless the line
+/// explicitly carries `// skra-allow-external-link-cursor` (external web links only).
+fn scan_forbidden_cursor_pointer(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        if line.contains("skra-allow-external-link-cursor") {
+            continue;
+        }
+        let code_part = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        if code_part.contains(".cursor_pointer(") {
+            out.push((idx + 1, line.trim().to_owned()));
+        }
+    }
+    out
+}
+
 fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = Command::new(cargo_bin())
         .current_dir(dir)
@@ -193,5 +246,22 @@ fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
             args.join(" "),
             dir.display()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_forbidden_cursor_pointer;
+
+    #[test]
+    fn cursor_guardrail_flags_controls_and_ignores_comments_and_external_links() {
+        let src = r#"
+// Never call .cursor_pointer() on buttons.
+let bad = div().cursor_pointer().child("Click");
+let link = div().cursor_pointer().child("Docs"); // skra-allow-external-link-cursor
+"#;
+        let hits = scan_forbidden_cursor_pointer(src);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 3);
     }
 }

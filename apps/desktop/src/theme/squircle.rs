@@ -366,6 +366,17 @@ fn offset_bounds(bounds: Bounds<Pixels>, dx: f32, dy: f32, expand: f32) -> Bound
     )
 }
 
+/// Linearly scales `color.a` by `factor` in `0.0..=1.0`.
+///
+/// Use this instead of passing `color.a * factor` into GPUI's `Hsla::opacity`, because GPUI's
+/// `opacity(f)` multiplies `self.a * f` and would otherwise silently square the alpha.
+#[must_use]
+pub fn scale_alpha(color: Hsla, factor: f32) -> Hsla {
+    let mut out = color;
+    out.a = (color.a * factor.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    out
+}
+
 /// Paints a GPU super-ellipse background, optional soft shadow, 1-px top Lichtkante, and
 /// optional perimeter border filling its layout bounds.
 #[must_use]
@@ -377,9 +388,9 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
             // floating white islands (zero border required).
             if let Some(shadow) = style.shadow_color {
                 for (dy, expand, alpha_mul) in [
-                    (1.0_f32, 0.0_f32, 0.65_f32),
-                    (2.5, 1.2, 0.34),
-                    (5.0, 2.8, 0.14),
+                    (1.0_f32, 0.0_f32, 0.85_f32),
+                    (2.5, 1.5, 0.45),
+                    (5.5, 3.5, 0.22),
                 ] {
                     let sb = offset_bounds(bounds, 0.0, dy, expand);
                     if let Some(path) = build_squircle_path(
@@ -388,7 +399,7 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
                         style.exponent,
                         None,
                     ) {
-                        window.paint_path(path, shadow.opacity(shadow.a * alpha_mul));
+                        window.paint_path(path, scale_alpha(shadow, alpha_mul));
                     }
                 }
             }
@@ -430,7 +441,7 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
                 for (path, mul) in
                     build_top_highlight_segments(bounds, style.radius, style.exponent, hi_inset)
                 {
-                    window.paint_path(path, highlight.opacity(highlight.a * mul));
+                    window.paint_path(path, scale_alpha(highlight, mul));
                 }
             }
         },
@@ -466,6 +477,15 @@ mod tests {
         );
         assert!(build_squircle_path(normal, px(999.0), 5.0, None).is_some());
         assert!(build_squircle_path(normal, px(0.0), 4.6, None).is_some());
+    }
+
+    #[test]
+    fn scale_alpha_is_linear_and_never_squares() {
+        let base = gpui_kit::hsla(0.0, 0.0, 1.0, 0.10);
+        let half = scale_alpha(base, 0.5);
+        assert!((half.a - 0.05).abs() < 1e-6);
+        assert!((scale_alpha(base, 1.0).a - 0.10).abs() < 1e-6);
+        assert!(scale_alpha(base, 0.0).a.abs() < 1e-6);
     }
 
     #[test]

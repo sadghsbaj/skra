@@ -219,7 +219,7 @@ impl GalleryFoundationView {
         let p = self.theme.palette;
         let fill = match self.theme.backdrop {
             WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
-                p.surface_container_low.opacity(0.86)
+                p.surface_container_low.opacity(0.76)
             }
             _ => p.surface_container_low,
         };
@@ -231,9 +231,9 @@ impl GalleryFoundationView {
         if self.theme.is_high_contrast {
             style = style.with_border(self.theme.palette.outline, px(1.5));
         } else if self.theme.is_dark {
-            style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.11));
+            style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.095));
         } else {
-            style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.075));
+            style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.055));
         }
         squircle_box(style)
     }
@@ -268,7 +268,7 @@ impl GalleryFoundationView {
         } else if self.theme.is_dark {
             SquircleStyle::filled(radius, hsla(0.0, 0.0, 1.0, 0.12))
         } else {
-            SquircleStyle::filled(radius, p.surface_bright).with_shadow(hsla(0.0, 0.0, 0.0, 0.08))
+            SquircleStyle::filled(radius, p.surface_bright).with_shadow(hsla(0.0, 0.0, 0.0, 0.05))
         }
     }
 
@@ -396,10 +396,16 @@ impl GalleryFoundationView {
 
         let sidebar_fill = match self.theme.backdrop {
             WindowBackdropPref::Sidebar if !self.theme.is_high_contrast => {
-                p.surface_container_low.opacity(0.66)
+                p.surface_container_low.opacity(0.62)
             }
             WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
-                p.surface_container_low.opacity(0.84)
+                // Dual-tone glass: slightly lighter / more luminous translucent sidebar paired
+                // with a deeper translucent workspace canvas.
+                if self.theme.is_dark {
+                    p.surface_container_high.opacity(0.56)
+                } else {
+                    p.surface_bright.opacity(0.72)
+                }
             }
             _ => p.surface_container_low,
         };
@@ -612,7 +618,7 @@ impl Render for GalleryFoundationView {
         let root_bg = match self.theme.backdrop {
             WindowBackdropPref::Solid => p.surface,
             WindowBackdropPref::Sidebar => hsla(0.0, 0.0, 0.0, 0.0),
-            WindowBackdropPref::FullWindow => p.surface.opacity(0.76),
+            WindowBackdropPref::FullWindow => p.surface.opacity(0.78),
         };
         let workspace_bg = match self.theme.backdrop {
             WindowBackdropPref::Sidebar => p.surface,

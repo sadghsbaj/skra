@@ -6,11 +6,13 @@ pub mod palette;
 pub mod squircle;
 
 use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 use gpui_kit::base::TypographyTokens;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, Pixels, SharedString, Window, WindowAppearance, WindowBackgroundAppearance, px,
+    App, FontFeatures, Pixels, SharedString, Window, WindowAppearance, WindowBackgroundAppearance,
+    px,
 };
 
 use crate::assets::{DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY};
@@ -26,6 +28,15 @@ pub const BASE_ROOT_FONT_SIZE_PX: f32 = 16.0;
 
 /// Base monospace font size (`13 px` at 100% scale).
 pub const BASE_MONO_FONT_SIZE_PX: f32 = 13.0;
+
+/// Cached OpenType `tnum` (Tabular Figures) feature list so UI Sans numbers (`Inter`) align
+/// pixel-precisely in tables, ledgers, and KPIs without switching to a coding monospace font.
+#[must_use]
+pub fn tabular_nums() -> FontFeatures {
+    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
+        LazyLock::new(|| Arc::new(vec![("tnum".to_owned(), 1)]));
+    FontFeatures(Arc::clone(&TNUM))
+}
 
 /// Fully resolved desktop theme computed from [`AppPreferences`], [`OsSignals`], and GPUI's
 /// [`WindowAppearance`].

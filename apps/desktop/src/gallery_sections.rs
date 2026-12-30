@@ -10,6 +10,7 @@ use gpui_kit::{
 use crate::gallery::{GalleryFoundationView, LabSection};
 use crate::theme::motion::spatial_expressive;
 use crate::theme::squircle::{SquircleStyle, squircle_box};
+use crate::theme::tabular_nums;
 
 const CHART_LABELS: [&str; 8] = [
     "Blue", "Indigo", "Emerald", "Amber", "Rose", "Violet", "Cyan", "Slate",
@@ -52,16 +53,16 @@ impl GalleryFoundationView {
             .text_color(p.on_primary)
             .child("New Record");
 
-        let secondary_fill = if self.theme.is_dark {
+        let secondary_fill = if self.theme.is_high_contrast {
+            p.surface_container_high
+        } else if self.theme.is_dark {
             hsla(0.0, 0.0, 1.0, 0.085)
         } else {
-            p.surface_bright
+            hsla(0.0, 0.0, 0.0, 0.075)
         };
         let mut secondary_style = SquircleStyle::filled(self.theme.scaled(14.0), secondary_fill);
         if self.theme.is_high_contrast {
             secondary_style = secondary_style.with_border(p.outline, px(1.0));
-        } else if !self.theme.is_dark {
-            secondary_style = secondary_style.with_shadow(hsla(0.0, 0.0, 0.0, 0.07));
         }
         let secondary_btn = squircle_box(secondary_style)
             .px(self.theme.scaled(18.0))
@@ -266,8 +267,8 @@ impl GalleryFoundationView {
                 )
                 .child(
                     div()
-                        .font_family(self.theme.mono_font_family.clone())
-                        .text_size(self.theme.scaled(15.0))
+                        .font_features(tabular_nums())
+                        .text_size(self.theme.scaled(15.5))
                         .font_weight(if emphasized {
                             FontWeight::SEMIBOLD
                         } else {
@@ -292,6 +293,41 @@ impl GalleryFoundationView {
             )
     }
 
+    fn render_code_card(&self) -> Div {
+        let p = self.theme.palette;
+        let code_row = |label: &'static str, code: &'static str| {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .py(self.theme.scaled(8.0))
+                .child(
+                    div()
+                        .text_size(self.theme.scaled(15.0))
+                        .text_color(p.on_surface_variant)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_family(self.theme.mono_font_family.clone())
+                        .text_size(self.theme.scaled(14.5))
+                        .text_color(p.on_surface)
+                        .child(code),
+                )
+        };
+
+        self.level1_card(20.0)
+            .w_full()
+            .px(self.theme.scaled(24.0))
+            .py(self.theme.scaled(14.0))
+            .child(
+                v_flex()
+                    .w_full()
+                    .child(code_row("Formula", "= sum(Amount) * 1.19"))
+                    .child(code_row("Record ID", "rec_01J9X4K8M2P7")),
+            )
+    }
+
     fn section_typography(&self) -> Div {
         v_flex()
             .w_full()
@@ -308,8 +344,15 @@ impl GalleryFoundationView {
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Tabular Numbers"))
+                    .child(self.subheading("Tabular Numbers (Sans tnum)"))
                     .child(self.render_ledger_card()),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(self.theme.scaled(14.0))
+                    .child(self.subheading("Formulas and IDs (Mono)"))
+                    .child(self.render_code_card()),
             )
     }
 
