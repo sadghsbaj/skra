@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "skra-desktop"
+description = "Native GPU-accelerated Desktop client for Skra built with GPUI and gpui-kit."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/sadghsbaj/skra"
+publish = false
+
+[[bin]]
+name = "skra-desktop"
+path = "src/main.rs"
+
+[[bin]]
+name = "skra-desktop-preview"
+path = "src/bin/preview.rs"
+required-features = ["headless-preview"]
+
+[features]
+default = []
+# Enable legacy X11 backend alongside Wayland on Linux (requires libxkbcommon-x11-dev).
+x11 = ["gpui-kit/x11"]
+# Enables GPUI's offscreen headless renderer + semantic query harness for agent PNG previews
+# and visual regression tests. Never enabled in release desktop binaries.
+headless-preview = ["gpui-kit/test-support", "dep:image"]
+
+[dependencies]
+gpui-kit = { version = "1.2", default-features = false, features = ["gpui-pre", "component", "assets"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "backup", "blob", "limits", "hooks", "functions", "collation"] }
+skra-model = { path = "../../crates/skra-model" }
+skra-query = { path = "../../crates/skra-query" }
+skra-render = { path = "../../crates/skra-render" }
+skra-storage = { path = "../../crates/skra-storage" }
+tempfile = "3"
+uuid = { version = "1", features = ["v7"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Keep GPUI, gpui-kit, and SQLite fast (120+ FPS) even in dev builds while local UI code
+# compiles unoptimized in ~1-3 seconds.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

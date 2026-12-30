@@ -1,5 +1,9 @@
+# Local reference clones (read-only upstream examples, never committed)
+/references/
+
 # Rust / Cargo
 /target/
+/apps/desktop/target/
 **/*.rs.bk
 *.pdb
 mutants.out*/
