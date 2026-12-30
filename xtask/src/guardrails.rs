@@ -35,9 +35,19 @@ pub(crate) fn run_all_guardrails(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates every package in `cargo metadata --all-features --format-version 1 --locked --offline`
-/// against the `[licenses].allow` list in `deny.toml`.
+/// Validates every package in `cargo metadata --all-features --format-version 1 --locked`
+/// for the root workspace against the `[licenses].allow` list in `deny.toml`.
 pub(crate) fn check_offline_licenses(root: &Path) -> Result<(), String> {
+    check_offline_licenses_for_dir(root, root, "workspace")
+}
+
+/// Validates every package in `cargo metadata --all-features --format-version 1 --locked`
+/// for `manifest_dir` against the `[licenses].allow` list in `<root>/deny.toml`.
+pub(crate) fn check_offline_licenses_for_dir(
+    root: &Path,
+    manifest_dir: &Path,
+    label: &str,
+) -> Result<(), String> {
     let deny_path = root.join("deny.toml");
     let deny_src = fs::read_to_string(&deny_path)
         .map_err(|e| format!("failed to read {}: {e}", deny_path.display()))?;
@@ -54,10 +64,10 @@ pub(crate) fn check_offline_licenses(root: &Path) -> Result<(), String> {
         meta_args.push("--offline");
     }
     let output = Command::new(cargo_bin())
-        .current_dir(root)
+        .current_dir(manifest_dir)
         .args(&meta_args)
         .output()
-        .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
+        .map_err(|e| format!("failed to run `cargo metadata` ({label}): {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -110,7 +120,7 @@ pub(crate) fn check_offline_licenses(root: &Path) -> Result<(), String> {
         ));
     }
     println!(
-        "    verified {} workspace/dependency crate licenses offline against deny.toml (--all-features)",
+        "    verified {} {label} crate licenses offline against deny.toml (--all-features)",
         packages.len()
     );
     Ok(())

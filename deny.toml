@@ -23,6 +23,11 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
+    # Permissive transitive dependencies in apps/desktop (gpui-kit: enum-iterator, notify, tiny-keccak, xxhash-rust, libfuzzer-sys)
+    "0BSD",
+    "CC0-1.0",
+    "BSL-1.0",
+    "NCSA",
     # UniFFI (weak file-level copyleft, compatible with Apache-2.0)
     "MPL-2.0",
 ]

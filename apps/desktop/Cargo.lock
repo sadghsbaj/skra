@@ -6985,12 +6985,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "skra-action"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+ "skra-model",
+ "skra-query",
+ "skra-render",
+ "skra-script",
+ "skra-storage",
+ "uuid",
+]
+
+[[package]]
 name = "skra-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "image",
  "rusqlite",
+ "skra-action",
  "skra-model",
  "skra-query",
  "skra-render",

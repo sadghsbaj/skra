@@ -9,6 +9,7 @@ doc-valid-idents = [
     "FTS5",
     "GitHub",
     "JavaScript",
+    "JetBrains",
     "JSONPath",
     "macOS",
     "NDJSON",

@@ -26,20 +26,26 @@ required-features = ["headless-preview"]
 default = []
 # Enable legacy X11 backend alongside Wayland on Linux (requires libxkbcommon-x11-dev).
 x11 = ["gpui-kit/x11"]
-# Enables GPUI's offscreen headless renderer + semantic query harness for agent PNG previews
-# and visual regression tests. Never enabled in release desktop binaries.
+# Enables GPUI's offscreen headless renderer + PNG capture for agent previews and visual
+# regression tests. Never enabled in release desktop binaries.
 headless-preview = ["gpui-kit/test-support", "dep:image"]
 
 [dependencies]
 gpui-kit = { version = "1.2", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 rusqlite = { version = "0.44", features = ["bundled", "backup", "blob", "limits", "hooks", "functions", "collation"] }
+skra-action = { path = "../../crates/skra-action" }
 skra-model = { path = "../../crates/skra-model" }
 skra-query = { path = "../../crates/skra-query" }
 skra-render = { path = "../../crates/skra-render" }
 skra-storage = { path = "../../crates/skra-storage" }
 tempfile = "3"
 uuid = { version = "1", features = ["v7"] }
+
+[dev-dependencies]
+# Enables `gpui_kit::test` / `TestWindowExt` semantic UI tests under plain `cargo test`
+# on both Linux and Windows without enabling `headless-preview` in release binaries.
+gpui-kit = { version = "1.2", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -48,6 +54,7 @@ unused_qualifications = "warn"
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+disallowed_methods = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

@@ -10,6 +10,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+mod desktop;
 mod guardrails;
 mod lint_scan;
 mod schemas;
@@ -38,6 +39,7 @@ fn main() -> ExitCode {
         (Some("tier1"), []) => run_tier1(),
         (Some("tier2"), []) => run_tier2(),
         (Some("tier3"), []) => run_tier3(),
+        (Some("desktop-check"), []) => desktop::run_desktop_check(&workspace_root()),
         (Some("file-sizes"), []) => check_file_sizes(),
         (Some("check-guardrails"), []) => guardrails::run_all_guardrails(&workspace_root()),
         (Some("check-ffi-bindings"), []) => check_ffi_bindings(),
@@ -86,6 +88,9 @@ fn print_help() {
     );
     println!(
         "  cargo tier3                           Deep checks: mutation testing (cargo-mutants) & fuzzing"
+    );
+    println!(
+        "  cargo xtask desktop-check             Verify apps/desktop (clippy.toml sync, file sizes, licenses, fmt, clippy, UI tests)"
     );
     println!(
         "  cargo xtask file-sizes                Enforce production source file line cap (1,200 lines)"
@@ -397,6 +402,7 @@ fn check_ffi_bindings() -> Result<(), String> {
         "class FfiCancelToken",
         "enum class FfiErrorCode",
         "fun `protocolVersion`(",
+        "fun `evaluateInlineCalc`(",
     ] {
         if !content.contains(required) {
             return Err(format!(

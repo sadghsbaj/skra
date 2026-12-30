@@ -159,3 +159,101 @@ jobs:
           grep -q "class SkraSession" "$KT"
           grep -q "class FfiCancelToken" "$KT"
           grep -q "enum class FfiErrorCode" "$KT"
+
+  desktop-linux:
+    name: Desktop GPUI (Linux Wayland + Lavapipe Preview)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GPUI & Lavapipe runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            libwayland-client0 \
+            fonts-dejavu-core
+
+      - name: Cache Cargo registry and desktop build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            apps/desktop/target/
+          key: ${{ runner.os }}-desktop-linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/desktop/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-desktop-linux-
+
+      - name: Cache supply-chain tools (cargo-deny, cargo-audit)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-supply-chain-tools-deny-${{ env.CARGO_DENY_VERSION }}-audit-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Install supply-chain verification tools (cargo-deny, cargo-audit)
+        env:
+          RUSTFLAGS: ""
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-deny >/dev/null 2>&1 || ! cargo deny --version | grep -q "${CARGO_DENY_VERSION}"; then
+            cargo install --locked cargo-deny --version "${CARGO_DENY_VERSION}"
+          fi
+          if ! command -v cargo-audit >/dev/null 2>&1 || ! cargo audit --version | grep -q "${CARGO_AUDIT_VERSION}"; then
+            cargo install --locked cargo-audit --version "${CARGO_AUDIT_VERSION}"
+          fi
+
+      - name: Run xtask desktop-check
+        run: cargo run --locked --package xtask -- desktop-check
+
+      - name: Run headless Lavapipe PNG preview smoke test
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: |
+          set -euo pipefail
+          OUT="apps/desktop/target/preview-ci"
+          cargo run --manifest-path apps/desktop/Cargo.toml --locked --features headless-preview --bin skra-desktop-preview -- "$OUT" 500
+          test -s "$OUT/spike-dark.png"
+          test -s "$OUT/spike-light.png"
+          test -s "$OUT/spike-filter-muenchen-dark.png"
+
+  desktop-windows:
+    name: Desktop GPUI (Windows MSVC + UI Tests)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo registry and Windows desktop build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            apps/desktop/target/
+          key: ${{ runner.os }}-desktop-windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'apps/desktop/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-desktop-windows-
+
+      - name: Run xtask desktop-check (MSVC + TestWindowExt UI tests)
+        env:
+          SKRA_SKIP_SUPPLY_CHAIN: "1"
+        run: cargo run --locked --package xtask -- desktop-check

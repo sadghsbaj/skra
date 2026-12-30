@@ -45,9 +45,28 @@ pub(crate) fn check_lint_suppression_hygiene(root: &Path) -> Result<(), String> 
         }
     }
     rs_files.sort();
+    check_lint_suppression_files(root, &rs_files, "workspace")
+}
 
+/// Verifies lint-suppression hygiene for all `.rs` files under a single production `src_dir`.
+pub(crate) fn check_lint_suppression_in_dir(
+    root: &Path,
+    src_dir: &Path,
+    label: &str,
+) -> Result<(), String> {
+    let mut rs_files = Vec::new();
+    collect_rs_files(src_dir, &mut rs_files)?;
+    rs_files.sort();
+    check_lint_suppression_files(root, &rs_files, label)
+}
+
+fn check_lint_suppression_files(
+    root: &Path,
+    rs_files: &[PathBuf],
+    label: &str,
+) -> Result<(), String> {
     let mut violations = Vec::new();
-    for path in &rs_files {
+    for path in rs_files {
         let content = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let rel = path.strip_prefix(root).unwrap_or(path);
@@ -58,13 +77,13 @@ pub(crate) fn check_lint_suppression_hygiene(root: &Path) -> Result<(), String> 
 
     if !violations.is_empty() {
         return Err(format!(
-            "lint-suppression guardrail failed ({} violation(s)):\n{}",
+            "lint-suppression guardrail ({label}) failed ({} violation(s)):\n{}",
             violations.len(),
             violations.join("\n")
         ));
     }
     println!(
-        "    verified lint-suppression hygiene across {} production source files",
+        "    verified lint-suppression hygiene across {} {label} production source files",
         rs_files.len()
     );
     Ok(())

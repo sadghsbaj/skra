@@ -109,10 +109,13 @@ apps/desktop/
    - **`Squircle`-Helper (`PathBuilder::cubic_bezier_to`):** Zeichnet Super-Ellipsen-Hintergründe, Borders und Fokus-Ringe; für abgeschnittene Kinder (Scroll-Container, Galerie-Thumbnails) klares Muster aus Inset-Padding + `rounded(...)` bzw. CPU-Corner-Masking (GPUI `ContentMask` ist rechteckig).
    - **Motion:** Cubic-Bezier (180–260 ms), gezielte `SpringConfig`s + `cx.set_reduce_motion(...)`.
    - **Custom-Font-Import:** `.ttf`/`.otf` via `safe_io` (Größenlimit, Magic-Header-Check, 1-Datei-Standard + Progressive-Disclosure-Weights, Kopie nach `<config>/fonts/`, Registrierung per `add_fonts`, sicherer Fallback).
+4. **Komponenten-Workbench (`src/bin/gallery.rs` / `skra-desktop-gallery`):**
+   - Leichtes zweites Binary direkt in `apps/desktop/` (0 extra Dependencies) als interaktive Design-Werkbank für wiederverwendbare UI-Bausteine & Mikro-Interaktionen (Theme/HC/Scale/Motion/Backdrop-Umschalter oben; Squircles/Inseln, Buttons, 3-stufiges Löschen, Validation-Pulse, Affix-Zahlenfeld + Rechen-Pill, Picker, Toasts, Chips, Mini-Charts — keine gemockten Voll-Screens/DB-Flows).
+   - Wird gleichzeitig von `skra-desktop-preview` als PNG gerendert, sodass Agenten Zustände visuell prüfen können, bevor sie in die echte App wandern.
 
 **Verifikations-Gate M5.1:**
 - Unit- & `TestWindowExt`-Tests: `AppPreferences` Roundtrip/Korruption, `ui_scale`-Persistenz über mehrere `render_frame`-Zyklen, Font-Validator (Größenlimit/kaputte Bytes/Symlink).
-- Headless PNGs: Light, Dark, Light-HC, Dark-HC, `uiScale = 125%`, Squircle-Showcase.
+- Interaktiver Check in `skra-desktop-gallery` + Headless PNGs: Light, Dark, Light-HC, Dark-HC, `uiScale = 125%`, Squircle-Showcase.
 
 ---
 

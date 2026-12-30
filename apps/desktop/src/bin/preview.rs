@@ -11,13 +11,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::assets::Assets;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Bounds, HeadlessAppContext, WindowBounds, WindowOptions, px, size,
 };
 use skra_desktop::app_view::SpikeAppView;
+use skra_desktop::assets::{SkraAssets, register_bundled_fonts};
 use skra_desktop::data::{DEFAULT_SPIKE_ROWS, SpikeStore};
 
 fn poll_ready<T: 'static>(task: gpui_kit::Task<T>) -> Result<T, String> {
@@ -41,10 +41,13 @@ fn render_scene_png(
     let start = Instant::now();
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(Assets),
+        Arc::new(SkraAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(|cx| {
+        if let Err(err) = register_bundled_fonts(cx) {
+            eprintln!("Warning: failed to register bundled fonts: {err}");
+        }
         gpui_kit::init(cx);
         Theme::change(
             if dark {

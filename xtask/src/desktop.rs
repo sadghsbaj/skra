@@ -1,0 +1,197 @@
+//! Verification gate for the isolated native GPUI desktop workspace (`apps/desktop/`).
+//!
+//! Enforces the same quality, license, file-size, and lint-suppression standards on
+//! `apps/desktop` that `cargo tier1` / `tier2` enforce on the root Rust core workspace.
+
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::{
+    HARD_MAX_SRC_LINES, SOFT_MAX_SRC_LINES, cargo_bin, collect_rs_files, guardrails,
+    has_cargo_subcommand, lint_scan,
+};
+
+/// Runs the full verification suite for `apps/desktop/`:
+/// 1. `clippy.toml` parity with repository root
+/// 2. Production file-size cap (1,200 lines)
+/// 3. Lint-suppression hygiene (`lint_scan`)
+/// 4. Offline SPDX license check against root `deny.toml`
+/// 5. `rustfmt --check`
+/// 6. `clippy --all-targets -D warnings` (plus `headless-preview` feature)
+/// 7. `cargo test` (unit tests + cross-platform `TestWindowExt` semantic UI tests)
+/// 8. `cargo-deny` & `cargo-audit` (when installed or in CI)
+pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
+    let desktop_dir = root.join("apps").join("desktop");
+    if !desktop_dir.join("Cargo.toml").is_file() {
+        return Err(format!(
+            "desktop workspace not found at {}",
+            desktop_dir.display()
+        ));
+    }
+
+    let in_ci = env::var_os("CI").is_some();
+    let offline = env::var_os("CARGO_NET_OFFLINE").is_some();
+
+    println!("==> [Desktop] Verifying apps/desktop/clippy.toml parity with root clippy.toml");
+    check_clippy_toml_sync(root, &desktop_dir)?;
+
+    println!("==> [Desktop] Checking production file sizes (max {HARD_MAX_SRC_LINES} lines)");
+    check_desktop_file_sizes(root, &desktop_dir)?;
+
+    println!("==> [Desktop] Checking lint-suppression hygiene");
+    lint_scan::check_lint_suppression_in_dir(root, &desktop_dir.join("src"), "desktop")?;
+
+    println!("==> [Desktop] Checking offline SPDX licenses against root deny.toml");
+    guardrails::check_offline_licenses_for_dir(root, &desktop_dir, "desktop")?;
+
+    println!("==> [Desktop] Checking formatting (rustfmt)");
+    run_cargo_in_dir(&desktop_dir, &["fmt", "--all", "--", "--check"])?;
+
+    println!("==> [Desktop] Running Clippy (-D warnings)");
+    let mut clippy_args = vec!["clippy", "--all-targets"];
+    if in_ci {
+        clippy_args.push("--locked");
+    }
+    if offline {
+        clippy_args.push("--offline");
+    }
+    clippy_args.extend(["--", "-D", "warnings"]);
+    run_cargo_in_dir(&desktop_dir, &clippy_args)?;
+
+    println!("==> [Desktop] Running Clippy on headless-preview binary (-D warnings)");
+    let mut preview_clippy = vec![
+        "clippy",
+        "--features",
+        "headless-preview",
+        "--bin",
+        "skra-desktop-preview",
+    ];
+    if in_ci {
+        preview_clippy.push("--locked");
+    }
+    if offline {
+        preview_clippy.push("--offline");
+    }
+    preview_clippy.extend(["--", "-D", "warnings"]);
+    run_cargo_in_dir(&desktop_dir, &preview_clippy)?;
+
+    println!("==> [Desktop] Running unit & TestWindowExt UI tests");
+    let mut test_args = vec!["test", "--lib", "--tests"];
+    if in_ci {
+        test_args.push("--locked");
+    }
+    if offline {
+        test_args.push("--offline");
+    }
+    run_cargo_in_dir(&desktop_dir, &test_args)?;
+
+    let skip_supply_chain = env::var_os("SKRA_SKIP_SUPPLY_CHAIN").is_some();
+
+    if skip_supply_chain {
+        println!("==> [Desktop] Skipping cargo-deny/cargo-audit (SKRA_SKIP_SUPPLY_CHAIN set)");
+    } else if has_cargo_subcommand("deny") {
+        println!("==> [Desktop] Running cargo-deny against root deny.toml");
+        let deny_cfg = root.join("deny.toml");
+        let deny_cfg_str = deny_cfg.to_string_lossy().into_owned();
+        let mut deny_args = vec!["deny", "--config", &deny_cfg_str, "check"];
+        if offline {
+            deny_args.push("--offline");
+        }
+        run_cargo_in_dir(&desktop_dir, &deny_args)?;
+    } else if in_ci {
+        return Err(
+            "cargo-deny is required in CI (install via `cargo install --locked cargo-deny`)"
+                .to_owned(),
+        );
+    } else {
+        println!("==> [Desktop] Skipping cargo-deny (not installed locally)");
+    }
+
+    if skip_supply_chain {
+        // Already logged above.
+    } else if has_cargo_subcommand("audit") {
+        if offline {
+            println!("==> [Desktop] Skipping cargo-audit (CARGO_NET_OFFLINE is set)");
+        } else {
+            println!("==> [Desktop] Running cargo-audit");
+            run_cargo_in_dir(&desktop_dir, &["audit"])?;
+        }
+    } else if in_ci {
+        return Err(
+            "cargo-audit is required in CI (install via `cargo install --locked cargo-audit`)"
+                .to_owned(),
+        );
+    } else {
+        println!("==> [Desktop] Skipping cargo-audit (not installed locally)");
+    }
+
+    println!("==> [Desktop] All checks passed.");
+    Ok(())
+}
+
+fn check_clippy_toml_sync(root: &Path, desktop_dir: &Path) -> Result<(), String> {
+    let root_cfg = fs::read_to_string(root.join("clippy.toml"))
+        .map_err(|e| format!("failed reading root clippy.toml: {e}"))?;
+    let desktop_cfg = fs::read_to_string(desktop_dir.join("clippy.toml"))
+        .map_err(|e| format!("failed reading apps/desktop/clippy.toml: {e}"))?;
+    if root_cfg != desktop_cfg {
+        return Err(
+            "apps/desktop/clippy.toml has drifted from root clippy.toml — synchronize them"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn check_desktop_file_sizes(root: &Path, desktop_dir: &Path) -> Result<(), String> {
+    let mut rs_files = Vec::new();
+    collect_rs_files(&desktop_dir.join("src"), &mut rs_files)?;
+    rs_files.sort();
+
+    let mut violations = Vec::new();
+    for path in rs_files {
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let line_count = content.lines().count();
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        if line_count > HARD_MAX_SRC_LINES {
+            violations.push(format!(
+                "  {} ({line_count} lines > {HARD_MAX_SRC_LINES} max)",
+                rel.display()
+            ));
+        } else if line_count > SOFT_MAX_SRC_LINES {
+            println!(
+                "    note: {} has {line_count} lines (approaching {HARD_MAX_SRC_LINES}-line cap)",
+                rel.display()
+            );
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "desktop production source file line limit exceeded:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(cargo_bin())
+        .current_dir(dir)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to spawn cargo {args:?} in {}: {e}", dir.display()))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`cargo {}` in {} exited with {status}",
+            args.join(" "),
+            dir.display()
+        ))
+    }
+}

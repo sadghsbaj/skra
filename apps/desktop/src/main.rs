@@ -7,6 +7,7 @@ use gpui_kit::{
     AppContext as _, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions, px, size,
 };
 use skra_desktop::app_view::SpikeAppView;
+use skra_desktop::assets::{SkraAssets, register_bundled_fonts};
 use skra_desktop::data::{DEFAULT_SPIKE_ROWS, SpikeStore};
 
 fn main() {
@@ -25,8 +26,11 @@ fn main() {
     );
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(SkraAssets)
         .run(move |cx| {
+            if let Err(err) = register_bundled_fonts(cx) {
+                eprintln!("Warning: failed to register bundled fonts: {err}");
+            }
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
 
