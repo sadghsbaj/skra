@@ -451,7 +451,12 @@ pub fn import_skra_archive(archive_path: &Path, dest_dir: &Path) -> Result<Datab
             }
         }
 
-        let raw_name = entry.name().to_owned();
+        let raw_name = entry
+            .name()
+            .map_err(|_| StorageError::InvalidState {
+                code: "archive_invalid_entry_path",
+            })?
+            .into_owned();
         let entry_kind = classify_and_validate_entry_name(&raw_name, entry.is_dir())?;
 
         match entry_kind {

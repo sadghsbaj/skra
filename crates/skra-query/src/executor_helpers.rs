@@ -461,7 +461,7 @@ fn decode_hex_record_id(hex: &str) -> Result<RecordId, QueryError> {
     }
     let bytes = hex.as_bytes();
     let mut out = [0u8; 16];
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| {
             QueryError::CorruptedResult(format!("invalid hex byte in RecordId `{hex}`"))
         })?;

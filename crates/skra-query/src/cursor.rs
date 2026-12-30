@@ -144,15 +144,14 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 fn base64url_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    let mut chunks = input.chunks_exact(3);
-    for chunk in chunks.by_ref() {
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(char::from(B64_URL[((n >> 18) & 0x3f) as usize]));
         out.push(char::from(B64_URL[((n >> 12) & 0x3f) as usize]));
         out.push(char::from(B64_URL[((n >> 6) & 0x3f) as usize]));
         out.push(char::from(B64_URL[(n & 0x3f) as usize]));
     }
-    let rem = chunks.remainder();
     match rem.len() {
         1 => {
             let n = u32::from(rem[0]) << 16;

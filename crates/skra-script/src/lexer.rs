@@ -612,10 +612,8 @@ pub(crate) fn lex_js(input: &str) -> Result<Vec<JsTok>, FormulaError> {
 
         if ch == ':' {
             let is_ternary = state.ternary_depth.last().copied().unwrap_or(0) > 0;
-            if is_ternary {
-                if let Some(depth) = state.ternary_depth.last_mut() {
-                    *depth = depth.saturating_sub(1);
-                }
+            if is_ternary && let Some(depth) = state.ternary_depth.last_mut() {
+                *depth = depth.saturating_sub(1);
             }
             let in_block = state.directly_in_stmt_block();
             state.last_rparen_kind = None;

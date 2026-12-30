@@ -169,6 +169,34 @@ fn run_tier2() -> Result<(), String> {
         run_cargo(&["test", "--workspace", "--doc"])?;
     }
 
+    println!("==> [Tier 2] Running Clippy on skra-ffi bindgen-cli feature");
+    if in_ci {
+        run_cargo(&[
+            "clippy",
+            "--locked",
+            "-p",
+            "skra-ffi",
+            "--all-targets",
+            "--features",
+            "bindgen-cli",
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    } else {
+        run_cargo(&[
+            "clippy",
+            "-p",
+            "skra-ffi",
+            "--all-targets",
+            "--features",
+            "bindgen-cli",
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    }
+
     println!("==> [Tier 2] Checking Kotlin UniFFI bindings");
     check_ffi_bindings()?;
 

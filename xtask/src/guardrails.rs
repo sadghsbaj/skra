@@ -43,22 +43,25 @@ pub(crate) fn check_offline_licenses(root: &Path) -> Result<(), String> {
         .map_err(|e| format!("failed to read {}: {e}", deny_path.display()))?;
     let allowed = parse_deny_toml_allowed_licenses(&deny_src)?;
 
+    let mut meta_args = vec![
+        "metadata",
+        "--all-features",
+        "--format-version",
+        "1",
+        "--locked",
+    ];
+    if env::var_os("CARGO_NET_OFFLINE").is_some() {
+        meta_args.push("--offline");
+    }
     let output = Command::new(cargo_bin())
         .current_dir(root)
-        .args([
-            "metadata",
-            "--all-features",
-            "--format-version",
-            "1",
-            "--locked",
-            "--offline",
-        ])
+        .args(&meta_args)
         .output()
         .map_err(|e| format!("failed to run `cargo metadata`: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "`cargo metadata --all-features --locked --offline` exited with {}: {stderr}",
+            "`cargo metadata --all-features --locked` exited with {}: {stderr}",
             output.status
         ));
     }
@@ -134,8 +137,10 @@ pub(crate) fn check_ffi_feature_hygiene(root: &Path) -> Result<(), String> {
             "--format",
             "{p}",
             "--locked",
-            "--offline",
         ];
+        if env::var_os("CARGO_NET_OFFLINE").is_some() {
+            args.push("--offline");
+        }
         args.extend_from_slice(extra_args);
 
         let output = Command::new(cargo_bin())

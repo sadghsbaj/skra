@@ -1194,7 +1194,7 @@ fn audit002_f008_f022_archive_script_trust_triggers_rogue_tables_and_orphan_blob
             let mut e = src_zip.by_index(i)?;
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut e, &mut bytes)?;
-            dst_zip.start_file(e.name(), opts)?;
+            dst_zip.start_file(e.name()?, opts)?;
             dst_zip.write_all(&bytes)?;
         }
         let orphan_data = b"orphan-unreferenced-payload";
