@@ -11,6 +11,7 @@ rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/sadghsbaj/skra"
 publish = false
+default-run = "skra-desktop"
 
 [[bin]]
 name = "skra-desktop"

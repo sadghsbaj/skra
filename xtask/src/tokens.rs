@@ -19,6 +19,7 @@ const GENERATED_RS_REL: &str = "schemas/generated/tokens.rs";
 #[serde(rename_all = "camelCase")]
 struct DesignTokens {
     color: ColorTokens,
+    density: DensityProfiles,
     spacing_dp: BTreeMap<String, u32>,
     radius_dp: BTreeMap<String, u32>,
     elevation_dp: BTreeMap<String, u32>,
@@ -29,9 +30,18 @@ struct DesignTokens {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct DensityProfiles {
+    desktop: BTreeMap<String, u32>,
+    touch: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ColorTokens {
     light: BTreeMap<String, String>,
     dark: BTreeMap<String, String>,
+    light_high_contrast: BTreeMap<String, String>,
+    dark_high_contrast: BTreeMap<String, String>,
     chart_series_light: Vec<String>,
     chart_series_dark: Vec<String>,
 }
@@ -288,13 +298,36 @@ pub(crate) fn check_tokens_codegen(workspace_root: &Path) -> Result<(), String> 
 }
 
 fn validate_tokens(tokens: &DesignTokens) -> Result<(), String> {
-    if tokens.color.light.is_empty() || tokens.color.dark.is_empty() {
-        return Err("color.light and color.dark must not be empty".to_owned());
+    if tokens.color.light.is_empty()
+        || tokens.color.dark.is_empty()
+        || tokens.color.light_high_contrast.is_empty()
+        || tokens.color.dark_high_contrast.is_empty()
+    {
+        return Err(
+            "color.light, color.dark, color.lightHighContrast, and color.darkHighContrast must not be empty"
+                .to_owned(),
+        );
     }
     let light_keys: Vec<&String> = tokens.color.light.keys().collect();
-    let dark_keys: Vec<&String> = tokens.color.dark.keys().collect();
-    if light_keys != dark_keys {
-        return Err("color.light and color.dark must define identical token keys".to_owned());
+    for (label, map) in [
+        ("color.dark", &tokens.color.dark),
+        ("color.lightHighContrast", &tokens.color.light_high_contrast),
+        ("color.darkHighContrast", &tokens.color.dark_high_contrast),
+    ] {
+        let keys: Vec<&String> = map.keys().collect();
+        if keys != light_keys {
+            return Err(format!(
+                "color.light and {label} must define identical token keys"
+            ));
+        }
+    }
+    if tokens.density.desktop.is_empty() || tokens.density.touch.is_empty() {
+        return Err("density.desktop and density.touch must not be empty".to_owned());
+    }
+    let desktop_keys: Vec<&String> = tokens.density.desktop.keys().collect();
+    let touch_keys: Vec<&String> = tokens.density.touch.keys().collect();
+    if desktop_keys != touch_keys {
+        return Err("density.desktop and density.touch must define identical keys".to_owned());
     }
     if tokens.color.chart_series_light.len() != tokens.color.chart_series_dark.len()
         || tokens.color.chart_series_light.is_empty()
@@ -304,7 +337,14 @@ fn validate_tokens(tokens: &DesignTokens) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    for (k, v) in tokens.color.light.iter().chain(tokens.color.dark.iter()) {
+    for (k, v) in tokens
+        .color
+        .light
+        .iter()
+        .chain(tokens.color.dark.iter())
+        .chain(tokens.color.light_high_contrast.iter())
+        .chain(tokens.color.dark_high_contrast.iter())
+    {
         parse_oklch(v).map_err(|e| format!("invalid color token `{k}`: {e}"))?;
     }
     for (idx, v) in tokens
@@ -447,6 +487,22 @@ fn render_css(tokens: &DesignTokens) -> Result<String, String> {
     write_dark_css_overrides(&mut out, tokens, "  ")?;
     out.push_str("}\n\n");
 
+    // High-contrast light & dark overrides.
+    out.push_str("@media (prefers-contrast: more) {\n");
+    out.push_str("  :root:not([data-contrast=\"standard\"]) {\n");
+    write_css_color_map(&mut out, &tokens.color.light_high_contrast, "    ")?;
+    out.push_str("  }\n");
+    out.push_str("  :root[data-theme=\"dark\"]:not([data-contrast=\"standard\"]) {\n");
+    write_css_color_map(&mut out, &tokens.color.dark_high_contrast, "    ")?;
+    out.push_str("  }\n");
+    out.push_str("}\n\n");
+    out.push_str(":root[data-contrast=\"high\"] {\n");
+    write_css_color_map(&mut out, &tokens.color.light_high_contrast, "  ")?;
+    out.push_str("}\n\n");
+    out.push_str(":root[data-theme=\"dark\"][data-contrast=\"high\"] {\n");
+    write_css_color_map(&mut out, &tokens.color.dark_high_contrast, "  ")?;
+    out.push_str("}\n\n");
+
     // Reduced-motion accessibility fallback.
     out.push_str("@media (prefers-reduced-motion: reduce) {\n");
     out.push_str("  :root {\n");
@@ -490,6 +546,19 @@ fn write_css_light_colors(out: &mut String, tokens: &DesignTokens) -> Result<(),
 }
 
 fn write_css_scales_and_motion(out: &mut String, tokens: &DesignTokens) {
+    out.push_str("\n  /* Platform Density Profiles */\n");
+    for (profile, map) in [
+        ("desktop", &tokens.density.desktop),
+        ("touch", &tokens.density.touch),
+    ] {
+        for (name, dp) in map {
+            let _ = writeln!(
+                out,
+                "  --skra-density-{profile}-{}: {dp}px;",
+                camel_to_kebab(name)
+            );
+        }
+    }
     out.push_str("\n  /* Spacing Scale */\n");
     for (name, dp) in &tokens.spacing_dp {
         let _ = writeln!(out, "  --skra-space-{}: {dp}px;", camel_to_kebab(name));
@@ -553,12 +622,12 @@ fn write_css_scales_and_motion(out: &mut String, tokens: &DesignTokens) {
     }
 }
 
-fn write_dark_css_overrides(
+fn write_css_color_map(
     out: &mut String,
-    tokens: &DesignTokens,
+    map: &BTreeMap<String, String>,
     indent: &str,
 ) -> Result<(), String> {
-    for (name, raw) in &tokens.color.dark {
+    for (name, raw) in map {
         let _ = parse_oklch(raw)?;
         let _ = writeln!(
             out,
@@ -567,6 +636,15 @@ fn write_dark_css_overrides(
             raw.trim()
         );
     }
+    Ok(())
+}
+
+fn write_dark_css_overrides(
+    out: &mut String,
+    tokens: &DesignTokens,
+    indent: &str,
+) -> Result<(), String> {
+    write_css_color_map(out, &tokens.color.dark, indent)?;
     for (idx, raw) in tokens.color.chart_series_dark.iter().enumerate() {
         let _ = parse_oklch(raw)?;
         let _ = writeln!(
@@ -597,7 +675,12 @@ fn render_kotlin(tokens: &DesignTokens) -> Result<String, String> {
 
 fn write_kotlin_colors(out: &mut String, tokens: &DesignTokens) -> Result<(), String> {
     out.push_str("object SkraColors {\n");
-    for (object_name, map) in [("Light", &tokens.color.light), ("Dark", &tokens.color.dark)] {
+    for (object_name, map) in [
+        ("Light", &tokens.color.light),
+        ("Dark", &tokens.color.dark),
+        ("LightHighContrast", &tokens.color.light_high_contrast),
+        ("DarkHighContrast", &tokens.color.dark_high_contrast),
+    ] {
         let _ = writeln!(out, "    object {object_name} {{");
         for (name, raw) in map {
             let srgb = oklch_to_srgb8(parse_oklch(raw)?);
@@ -636,6 +719,8 @@ fn write_kotlin_colors(out: &mut String, tokens: &DesignTokens) -> Result<(), St
 
 fn write_kotlin_dimensions_and_typography(out: &mut String, tokens: &DesignTokens) {
     for (obj_name, map) in [
+        ("SkraDensityDesktop", &tokens.density.desktop),
+        ("SkraDensityTouch", &tokens.density.touch),
         ("SkraSpacing", &tokens.spacing_dp),
         ("SkraRadius", &tokens.radius_dp),
         ("SkraElevation", &tokens.elevation_dp),
@@ -720,7 +805,12 @@ fn render_rust(tokens: &DesignTokens) -> Result<String, String> {
 
 fn write_rust_colors(out: &mut String, tokens: &DesignTokens) -> Result<(), String> {
     out.push_str("pub mod colors {\n");
-    for (mod_name, map) in [("light", &tokens.color.light), ("dark", &tokens.color.dark)] {
+    for (mod_name, map) in [
+        ("light", &tokens.color.light),
+        ("dark", &tokens.color.dark),
+        ("light_high_contrast", &tokens.color.light_high_contrast),
+        ("dark_high_contrast", &tokens.color.dark_high_contrast),
+    ] {
         let _ = writeln!(out, "    pub mod {mod_name} {{");
         for (name, raw) in map {
             let srgb = oklch_to_srgb8(parse_oklch(raw)?);
@@ -762,6 +852,8 @@ fn write_rust_colors(out: &mut String, tokens: &DesignTokens) -> Result<(), Stri
 
 fn write_rust_scales_and_motion(out: &mut String, tokens: &DesignTokens) {
     for (mod_name, map) in [
+        ("density_desktop", &tokens.density.desktop),
+        ("density_touch", &tokens.density.touch),
         ("spacing", &tokens.spacing_dp),
         ("radius", &tokens.radius_dp),
         ("elevation", &tokens.elevation_dp),
@@ -966,12 +1058,18 @@ mod tests {
         assert_eq!(css1, css2);
         assert!(css1.contains("--skra-color-primary: oklch("));
         assert!(css1.contains("@media (prefers-color-scheme: dark)"));
+        assert!(css1.contains("@media (prefers-contrast: more)"));
+        assert!(css1.contains("--skra-density-desktop-row-height-dp:"));
         assert!(css1.contains("@media (prefers-reduced-motion: reduce)"));
 
         let kt1 = render_kotlin(&tokens)?;
         let kt2 = render_kotlin(&tokens)?;
         assert_eq!(kt1, kt2);
         assert!(kt1.contains("package dev.skra.tokens"));
+        assert!(kt1.contains("object LightHighContrast"));
+        assert!(kt1.contains("object DarkHighContrast"));
+        assert!(kt1.contains("object SkraDensityDesktop"));
+        assert!(kt1.contains("object SkraDensityTouch"));
         assert!(kt1.contains("val ChartSeriesLight: List<Color>"));
         assert!(kt1.contains("object Spatial"));
         assert!(kt1.contains("object Effects"));
@@ -980,6 +1078,10 @@ mod tests {
         let rs2 = render_rust(&tokens)?;
         assert_eq!(rs1, rs2);
         assert!(rs1.contains("pub mod colors"));
+        assert!(rs1.contains("pub mod light_high_contrast"));
+        assert!(rs1.contains("pub mod dark_high_contrast"));
+        assert!(rs1.contains("pub mod density_desktop"));
+        assert!(rs1.contains("pub mod density_touch"));
         assert!(rs1.contains("pub const CHART_SERIES_LIGHT:"));
         assert!(rs1.contains("pub mod spatial"));
         assert!(rs1.contains("pub mod effects"));

@@ -1,0 +1,75 @@
+# 07 — Client Design System, Preferences & Platform Stacks (Desktop & Android)
+
+Verbindliche Cross-Platform-Design-, Accessibility- und Client-Architektur-Spezifikation für **M5 (Desktop GPUI)** und **M6 (Android Kotlin/Compose)**.
+
+---
+
+## 1. Zwei-Schichten-Design-System
+
+Skra teilt die **semantische Farb-, Daten- und Motion-Identität** über alle Plattformen, trennt aber **Chrome und Informationsdichte** strikt pro Plattform:
+
+1. **Shared Semantic Core (`schemas/tokens/design-tokens.json` → `tokens.rs`, `SkraTokens.kt`, `tokens.css`):**
+   - **Standard-Theme „Neutral Inverted“:** Ruhiges, achromatisches Graphite-/Monochrome-Chrome, das Daten, Tabellen und Charts den visuellen Fokus überlässt:
+     - **Light Mode:** Tiefes Anthrazit (`primary` nahe Schwarz) auf klaren hellen Neutralflächen (`surface` / `surfaceContainer*`).
+     - **Dark Mode:** Warmes Off-White (`primary` ≈ `oklch(0.945 0.004 85)`) auf tiefen neutralen Graphite-Flächen (kein blauer oder bunter Standard-Akzent im App-Chrome).
+   - **Farbe gehört den Daten:** Status-Badges (`success`, `warning`, `error`), die perzeptuell gleichmäßige 8-Farben-Chart-Palette (`chartSeriesLight` / `chartSeriesDark`), Validierungen und nutzerdefinierte Select-/Tag-Farben bleiben auf Desktop und Android identisch.
+   - **Kontrast-Stufen:** Neben `light` und `dark` generiert `xtask codegen-tokens` explizite `lightHighContrast`- und `darkHighContrast`-Paletten (stärkere Border-Trennung, klarere Container-Abstufung, Textkontrast WCAG AAA ≥ 7:1).
+
+2. **Plattform-eigenes Chrome & Density (`density.desktop` vs. `density.touch`):**
+   - **Desktop (`apps/desktop`, GPUI + `gpui-kit`):** Kein Material-3-Look. Echte Desktop-Dichte im Stil von Zed/Linear — kompakte Zeilenhöhen (`32 px`), kleine Radien (`4–8 px`), feine `1 px`-Borders, Split-Panes/Dock, dichte Toolbars, Command Palette (`Ctrl/Cmd+K`), Keyboard-First-Navigation.
+   - **Android (`apps/android`, Kotlin + Jetpack Compose):** Echtes **Material 3 Expressive** — große Touch-Targets (`48 dp`), expressive Shapes & Motion-Schemes (`Spatial`/`Effects`), Navigation Bar / Rail / Adaptive Multi-Pane für Smartphone, Tablet (S Pen / DeX) und Android Desktop (Googlebook).
+
+---
+
+## 2. Geräte-lokale App-Preferences vs. Datenbank-Settings
+
+Klare Zuständigkeitsgrenze:
+
+| Ebene | Speicherort | Sync | Inhalte |
+| :--- | :--- | :--- | :--- |
+| **App- & Geräte-Settings** | **Client-lokal:** Android `androidx.datastore:datastore-preferences`; Desktop atomare `~/.config/skra/preferences.json` (`directories` + `serde_json`) | **Nie gesynct** (Geräte haben unterschiedliche Displays, Kontrast- und Motion-Bedürfnisse) | Appearance, Theme, Contrast, Motion, Window Backdrop / Frosted Chrome, zuletzt geöffnete Bundles |
+| **Datenbank-/Bundle-Settings** | **Rust Core** (`.skra`-Bundle SQLite/Manifest) | **Gesynct** (via CRDT/OpLog) | Default-Locale, Währung, Tabellen/Views/Dashboards, Sync-Konfiguration, Script-Limits |
+
+**Warum Geräte-Settings im Client (nicht über FFI im Rust-Core) leben:**
+Auf Android muss die `Activity` schon im allerersten Frame (Splash, Edge-to-Edge Statusbar, `MaterialTheme`) Light/Dark, High Contrast und Material You kennen — noch *bevor* die native `.so`-Library per UniFFI geladen oder ein Bundle geöffnet ist. Lokaler `DataStore` eliminiert Kaltstart-Theme-Flashes und unnötige FFI-Roundtrips.
+
+### Einheitliches `AppPreferences`-Modell (Desktop & Android)
+
+| Feld | Werte | Standard | Plattform-Mapping |
+| :--- | :--- | :--- | :--- |
+| `appearance` | `System`, `Light`, `Dark` | `System` | Desktop: GPUI `WindowAppearance`; Android: `isSystemInDarkTheme()` |
+| `theme` | `Neutral`, `MaterialYou` *(nur Android)* | `Neutral` | Android: Opt-in `dynamicLightColorScheme` / `dynamicDarkColorScheme` für App-Chrome; Chart-/Datenfarben bleiben konsistent |
+| `contrast` | `System`, `Standard`, `Medium`, `High` | `System` | Android: API 34+ `UiModeManager.contrast` (`0.0`/`0.5`/`1.0`), `< 34` Fallback `Standard`; Desktop: Linux `xdg-desktop-portal` (`org.freedesktop.appearance.contrast` via `ashpd`), macOS `accessibilityDisplayShouldIncreaseContrast`, Windows High-Contrast API |
+| `motion` | `System`, `Full`, `Reduced` | `System` | Desktop: GPUI `cx.set_reduce_motion(bool)` (wirkt automatisch auf alle `SpringAnimation`s) + OS-Abfrage; Android: `Settings.Global.ANIMATOR_DURATION_SCALE == 0f` |
+| `windowBackdrop` *(Desktop)* | `Solid`, `Sidebar`, `FullWindow` | `Solid` | GPUI `WindowBackgroundAppearance::Blurred` (bzw. Windows 11 `MicaBackdrop`); bei `Contrast = High` automatisch auf `Solid` erzwungen |
+| `frostedChrome` *(Android)* | `Auto`, `Off` | `Auto` | `dev.chrisbanes.haze:haze` (`RenderEffect` API 31+) nur auf schwebendem Chrome (Floating Toolbar, Sheets, Menüs); automatisch `Off` bei `Contrast = High`, Low-RAM-Geräten oder API < 31 |
+
+---
+
+## 3. Frosted Glass & Oberflächen-Disziplin
+
+- **Grundregel:** Datenflächen (Tabellen, Formulare, Code-Editor, Charts) sind auf beiden Plattformen **immer solid** — maximale Lesbarkeit und kein visuelles Rauschen.
+- **Desktop (GPUI):**
+  - **Fenster-/Sidebar-Backdrop:** Nativ über `WindowBackgroundAppearance::Blurred` / `MicaBackdrop` konfigurierbar (`Solid` | `Sidebar` | `FullWindow`). Im Modus `Sidebar` bleibt der Arbeitsbereich 100 % opak, nur die Sidebar nutzt leichte Transparenz.
+  - **Interne Popovers, Kontextmenüs & Command Palette:** Solide, erhöhte Flächen (`surfaceContainerHigh`) mit klarer `1 px`-Highlight-Border und sauberem Schatten (GPUI ist ein Single-Pass-Forward-Renderer ohne In-Window-`backdrop-filter`).
+- **Android (Compose + M3 Expressive):**
+  - **Schwebendes Chrome** (Floating Toolbars, Bottom-Sheets, Popover-Menüs) nutzt gezielt **`haze`** (`hazeSource` auf dem scrollenden Inhalt, `hazeEffect` auf dem Floating-Chrome) mit dezentem Tinting und automatischem Solid-Fallback bei `Contrast = High` oder API < 31.
+
+---
+
+## 4. Android-Client-Stack & lokaler CLI-Workflow (M6)
+
+### Verbindliche Bibliotheken (`apps/android`)
+- **UI & Adaptive Layouts:** Jetpack Compose + Material 3 Expressive (`material3`) + `material3-adaptive` (`WindowSizeClass`, `NavigationSuiteScaffold`).
+- **Navigation:** **Jetpack Navigation 3** (`androidx.navigation3`, stable seit Nov 2025) mit App-eigenem `SnapshotStateList`-Backstack und nativen Multi-Pane-Scenes (Smartphone 1-Pane, Tablet/DeX/Android-Desktop List-Detail 2-Pane).
+- **Frosted Chrome:** `dev.chrisbanes.haze:haze` (Apache-2.0).
+- **Lokale App-Settings:** `androidx.datastore:datastore-preferences`.
+- **Bilder / Blob-Thumbnails:** `coil3` (direkt gegen lokale `blobs/`-Dateien aus dem Bundle).
+- **Dependency Injection:** Expliziter `AppContainer` (klassisches Constructor-DI, **kein** Hilt/Dagger-KSP-Overhead).
+- **Core-Anbindung:** `skra-ffi` (UniFFI Kotlin-Bindings + `libskra_ffi.so` via `cargo-ndk` für `arm64-v8a` und `x86_64`).
+
+### Lokaler CLI-Workflow (ohne Android Studio)
+- **Skill-Referenz (lokal auf Entwickler-Workstation):** `/home/colin/dotfiles/skills/android-dev/SKILL.md` (inkl. Referenzen zu M3 Expressive, Navigation 3, Large Screens, Insets, Compose Performance).
+- **Headless Visual Loop (wie GPUI `skra-desktop-preview`):** `android preview render :app --daemon` rendert `@Preview`-Composables in ~1 s als PNGs für multimodale Inspektion.
+- **Test-Matrix:** Physisches Pixel 9 (Phone), Samsung Galaxy Tab S9 FE (Tablet / S Pen / DeX) sowie die lokalen AVDs `pixel9_api37`, `tablet_api37` und `desktop_api37` (Android Desktop / Googlebook Free-Form-Windowing).
+- **System-Voraussetzung für lokale Rust-FFI-Builds:** Android NDK im `$ANDROID_HOME/ndk/` installieren (für `cargo-ndk`).

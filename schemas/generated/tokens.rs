@@ -5,88 +5,174 @@
 pub mod colors {
     pub mod light {
         pub const ERROR: u32 = 0x00B5_1F1F;
-        pub const ERROR_CONTAINER: u32 = 0x00FF_DBD7;
-        pub const INVERSE_ON_SURFACE: u32 = 0x00EE_F1F4;
-        pub const INVERSE_PRIMARY: u32 = 0x0088_D0EC;
-        pub const INVERSE_SURFACE: u32 = 0x002D_3136;
+        pub const ERROR_CONTAINER: u32 = 0x00FF_DDDA;
+        pub const INVERSE_ON_SURFACE: u32 = 0x00F3_F2EF;
+        pub const INVERSE_PRIMARY: u32 = 0x00EE_EDEA;
+        pub const INVERSE_SURFACE: u32 = 0x001E_1F22;
         pub const ON_ERROR: u32 = 0x00FF_FFFF;
         pub const ON_ERROR_CONTAINER: u32 = 0x0047_0003;
-        pub const ON_PRIMARY: u32 = 0x00FF_FFFF;
-        pub const ON_PRIMARY_CONTAINER: u32 = 0x0000_1E29;
-        pub const ON_SECONDARY: u32 = 0x00FF_FFFF;
-        pub const ON_SECONDARY_CONTAINER: u32 = 0x000C_2029;
+        pub const ON_PRIMARY: u32 = 0x00FB_FAF9;
+        pub const ON_PRIMARY_CONTAINER: u32 = 0x0010_1214;
+        pub const ON_SECONDARY: u32 = 0x00FB_FAF9;
+        pub const ON_SECONDARY_CONTAINER: u32 = 0x001B_1D20;
         pub const ON_SUCCESS: u32 = 0x00FF_FFFF;
         pub const ON_SUCCESS_CONTAINER: u32 = 0x0000_2410;
-        pub const ON_SURFACE: u32 = 0x0018_1C20;
-        pub const ON_SURFACE_VARIANT: u32 = 0x0043_4A50;
+        pub const ON_SURFACE: u32 = 0x0013_1518;
+        pub const ON_SURFACE_VARIANT: u32 = 0x0050_5357;
         pub const ON_TERTIARY: u32 = 0x00FF_FFFF;
-        pub const ON_TERTIARY_CONTAINER: u32 = 0x001E_1A38;
+        pub const ON_TERTIARY_CONTAINER: u32 = 0x000B_2039;
         pub const ON_WARNING: u32 = 0x00FF_FFFF;
         pub const ON_WARNING_CONTAINER: u32 = 0x0038_1C00;
-        pub const OUTLINE: u32 = 0x0070_787F;
-        pub const OUTLINE_VARIANT: u32 = 0x00C1_C6CC;
-        pub const PRIMARY: u32 = 0x0001_5E79;
-        pub const PRIMARY_CONTAINER: u32 = 0x00C2_E8F8;
+        pub const OUTLINE: u32 = 0x0078_7A7F;
+        pub const OUTLINE_VARIANT: u32 = 0x00D0_D3D7;
+        pub const PRIMARY: u32 = 0x0016_171A;
+        pub const PRIMARY_CONTAINER: u32 = 0x00E4_E5E8;
         pub const SCRIM: u32 = 0x0000_0000;
-        pub const SECONDARY: u32 = 0x004C_616D;
-        pub const SECONDARY_CONTAINER: u32 = 0x00D2_E5EF;
+        pub const SECONDARY: u32 = 0x004C_4F53;
+        pub const SECONDARY_CONTAINER: u32 = 0x00EA_ECEE;
         pub const SUCCESS: u32 = 0x000B_703F;
-        pub const SUCCESS_CONTAINER: u32 = 0x00C2_EED0;
-        pub const SURFACE: u32 = 0x00F7_F9FC;
-        pub const SURFACE_BRIGHT: u32 = 0x00F9_FBFD;
-        pub const SURFACE_CONTAINER: u32 = 0x00EB_EFF2;
-        pub const SURFACE_CONTAINER_HIGH: u32 = 0x00E5_EAEE;
-        pub const SURFACE_CONTAINER_HIGHEST: u32 = 0x00E0_E5E9;
-        pub const SURFACE_CONTAINER_LOW: u32 = 0x00F1_F4F7;
+        pub const SUCCESS_CONTAINER: u32 = 0x00C9_F0D5;
+        pub const SURFACE: u32 = 0x00F9_FAFB;
+        pub const SURFACE_BRIGHT: u32 = 0x00FC_FCFD;
+        pub const SURFACE_CONTAINER: u32 = 0x00ED_EEF1;
+        pub const SURFACE_CONTAINER_HIGH: u32 = 0x00E6_E8EB;
+        pub const SURFACE_CONTAINER_HIGHEST: u32 = 0x00DF_E1E5;
+        pub const SURFACE_CONTAINER_LOW: u32 = 0x00F3_F4F6;
         pub const SURFACE_CONTAINER_LOWEST: u32 = 0x00FF_FFFF;
-        pub const SURFACE_DIM: u32 = 0x00D6_DADD;
-        pub const TERTIARY: u32 = 0x005E_5B82;
-        pub const TERTIARY_CONTAINER: u32 = 0x00DF_DEFC;
+        pub const SURFACE_DIM: u32 = 0x00DC_DEE1;
+        pub const TERTIARY: u32 = 0x0040_5F87;
+        pub const TERTIARY_CONTAINER: u32 = 0x00DC_E7F6;
         pub const WARNING: u32 = 0x0096_5800;
-        pub const WARNING_CONTAINER: u32 = 0x00FE_DFBE;
+        pub const WARNING_CONTAINER: u32 = 0x00FE_E1C2;
     }
 
     pub mod dark {
         pub const ERROR: u32 = 0x00FF_ABA3;
-        pub const ERROR_CONTAINER: u32 = 0x0088_0C10;
-        pub const INVERSE_ON_SURFACE: u32 = 0x002D_3136;
-        pub const INVERSE_PRIMARY: u32 = 0x0001_5E79;
-        pub const INVERSE_SURFACE: u32 = 0x00DE_E2E6;
+        pub const ERROR_CONTAINER: u32 = 0x0081_1213;
+        pub const INVERSE_ON_SURFACE: u32 = 0x0011_1315;
+        pub const INVERSE_PRIMARY: u32 = 0x0016_171A;
+        pub const INVERSE_SURFACE: u32 = 0x00EB_E9E6;
         pub const ON_ERROR: u32 = 0x005A_0608;
-        pub const ON_ERROR_CONTAINER: u32 = 0x00FF_DBD7;
-        pub const ON_PRIMARY: u32 = 0x0000_3343;
-        pub const ON_PRIMARY_CONTAINER: u32 = 0x00C2_E8F8;
-        pub const ON_SECONDARY: u32 = 0x001F_333E;
-        pub const ON_SECONDARY_CONTAINER: u32 = 0x00D2_E5EF;
+        pub const ON_ERROR_CONTAINER: u32 = 0x00FF_E2DF;
+        pub const ON_PRIMARY: u32 = 0x000D_0E11;
+        pub const ON_PRIMARY_CONTAINER: u32 = 0x00F1_F0ED;
+        pub const ON_SECONDARY: u32 = 0x0011_1315;
+        pub const ON_SECONDARY_CONTAINER: u32 = 0x00E3_E5E8;
         pub const ON_SUCCESS: u32 = 0x0000_381C;
-        pub const ON_SUCCESS_CONTAINER: u32 = 0x00C2_EED0;
-        pub const ON_SURFACE: u32 = 0x00DE_E2E6;
-        pub const ON_SURFACE_VARIANT: u32 = 0x00C1_C6CC;
-        pub const ON_TERTIARY: u32 = 0x002F_2C49;
-        pub const ON_TERTIARY_CONTAINER: u32 = 0x00DF_DEFC;
+        pub const ON_SUCCESS_CONTAINER: u32 = 0x00CA_F2D6;
+        pub const ON_SURFACE: u32 = 0x00EB_E9E6;
+        pub const ON_SURFACE_VARIANT: u32 = 0x00A7_A9AD;
+        pub const ON_TERTIARY: u32 = 0x000B_192A;
+        pub const ON_TERTIARY_CONTAINER: u32 = 0x00DA_E6F5;
         pub const ON_WARNING: u32 = 0x004D_2900;
-        pub const ON_WARNING_CONTAINER: u32 = 0x00FE_DFBE;
-        pub const OUTLINE: u32 = 0x008B_9298;
-        pub const OUTLINE_VARIANT: u32 = 0x0043_4A50;
-        pub const PRIMARY: u32 = 0x0088_D0EC;
-        pub const PRIMARY_CONTAINER: u32 = 0x0000_4D63;
+        pub const ON_WARNING_CONTAINER: u32 = 0x00FF_E2C5;
+        pub const OUTLINE: u32 = 0x006C_6F73;
+        pub const OUTLINE_VARIANT: u32 = 0x002F_3033;
+        pub const PRIMARY: u32 = 0x00EE_EDEA;
+        pub const PRIMARY_CONTAINER: u32 = 0x0028_2A2D;
         pub const SCRIM: u32 = 0x0000_0000;
-        pub const SECONDARY: u32 = 0x00B3_C8D3;
-        pub const SECONDARY_CONTAINER: u32 = 0x0036_4B56;
+        pub const SECONDARY: u32 = 0x00AF_B1B5;
+        pub const SECONDARY_CONTAINER: u32 = 0x0021_2326;
         pub const SUCCESS: u32 = 0x0091_D7A9;
-        pub const SUCCESS_CONTAINER: u32 = 0x0008_5630;
-        pub const SURFACE: u32 = 0x000F_1316;
-        pub const SURFACE_BRIGHT: u32 = 0x0035_3A3E;
-        pub const SURFACE_CONTAINER: u32 = 0x001C_2024;
-        pub const SURFACE_CONTAINER_HIGH: u32 = 0x0026_2B2F;
-        pub const SURFACE_CONTAINER_HIGHEST: u32 = 0x0030_3539;
-        pub const SURFACE_CONTAINER_LOW: u32 = 0x0017_1C1F;
-        pub const SURFACE_CONTAINER_LOWEST: u32 = 0x0009_0D0F;
-        pub const SURFACE_DIM: u32 = 0x000F_1316;
-        pub const TERTIARY: u32 = 0x00C2_BFE7;
-        pub const TERTIARY_CONTAINER: u32 = 0x0046_4364;
+        pub const SUCCESS_CONTAINER: u32 = 0x000B_502D;
+        pub const SURFACE: u32 = 0x000D_0E10;
+        pub const SURFACE_BRIGHT: u32 = 0x0030_3235;
+        pub const SURFACE_CONTAINER: u32 = 0x0019_1B1D;
+        pub const SURFACE_CONTAINER_HIGH: u32 = 0x0023_2426;
+        pub const SURFACE_CONTAINER_HIGHEST: u32 = 0x002C_2E31;
+        pub const SURFACE_CONTAINER_LOW: u32 = 0x0014_1517;
+        pub const SURFACE_CONTAINER_LOWEST: u32 = 0x0007_080A;
+        pub const SURFACE_DIM: u32 = 0x0008_090B;
+        pub const TERTIARY: u32 = 0x0093_B4DD;
+        pub const TERTIARY_CONTAINER: u32 = 0x0023_344A;
         pub const WARNING: u32 = 0x00F3_B773;
-        pub const WARNING_CONTAINER: u32 = 0x0070_4000;
+        pub const WARNING_CONTAINER: u32 = 0x0068_3B01;
+    }
+
+    pub mod light_high_contrast {
+        pub const ERROR: u32 = 0x0081_0009;
+        pub const ERROR_CONTAINER: u32 = 0x00FD_C9C4;
+        pub const INVERSE_ON_SURFACE: u32 = 0x00FF_FFFF;
+        pub const INVERSE_PRIMARY: u32 = 0x00FB_FAF9;
+        pub const INVERSE_SURFACE: u32 = 0x0005_0607;
+        pub const ON_ERROR: u32 = 0x00FF_FFFF;
+        pub const ON_ERROR_CONTAINER: u32 = 0x001B_0000;
+        pub const ON_PRIMARY: u32 = 0x00FF_FFFF;
+        pub const ON_PRIMARY_CONTAINER: u32 = 0x0002_0202;
+        pub const ON_SECONDARY: u32 = 0x00FF_FFFF;
+        pub const ON_SECONDARY_CONTAINER: u32 = 0x0003_0304;
+        pub const ON_SUCCESS: u32 = 0x00FF_FFFF;
+        pub const ON_SUCCESS_CONTAINER: u32 = 0x0000_0B03;
+        pub const ON_SURFACE: u32 = 0x0002_0202;
+        pub const ON_SURFACE_VARIANT: u32 = 0x001E_1F22;
+        pub const ON_TERTIARY: u32 = 0x00FF_FFFF;
+        pub const ON_TERTIARY_CONTAINER: u32 = 0x0000_0514;
+        pub const ON_WARNING: u32 = 0x00FF_FFFF;
+        pub const ON_WARNING_CONTAINER: u32 = 0x0016_0700;
+        pub const OUTLINE: u32 = 0x0036_383B;
+        pub const OUTLINE_VARIANT: u32 = 0x0072_7578;
+        pub const PRIMARY: u32 = 0x0003_0304;
+        pub const PRIMARY_CONTAINER: u32 = 0x00C9_CACD;
+        pub const SCRIM: u32 = 0x0000_0000;
+        pub const SECONDARY: u32 = 0x0020_2224;
+        pub const SECONDARY_CONTAINER: u32 = 0x00D3_D4D7;
+        pub const SUCCESS: u32 = 0x0000_4725;
+        pub const SUCCESS_CONTAINER: u32 = 0x00B6_E5C5;
+        pub const SURFACE: u32 = 0x00FD_FDFD;
+        pub const SURFACE_BRIGHT: u32 = 0x00FF_FFFF;
+        pub const SURFACE_CONTAINER: u32 = 0x00E5_E6E9;
+        pub const SURFACE_CONTAINER_HIGH: u32 = 0x00DA_DCE0;
+        pub const SURFACE_CONTAINER_HIGHEST: u32 = 0x00D0_D3D7;
+        pub const SURFACE_CONTAINER_LOW: u32 = 0x00EF_F0F2;
+        pub const SURFACE_CONTAINER_LOWEST: u32 = 0x00FF_FFFF;
+        pub const SURFACE_DIM: u32 = 0x00D0_D1D3;
+        pub const TERTIARY: u32 = 0x0000_346B;
+        pub const TERTIARY_CONTAINER: u32 = 0x00C0_D3EB;
+        pub const WARNING: u32 = 0x0066_3800;
+        pub const WARNING_CONTAINER: u32 = 0x00F8_D3AD;
+    }
+
+    pub mod dark_high_contrast {
+        pub const ERROR: u32 = 0x00FF_CDC8;
+        pub const ERROR_CONTAINER: u32 = 0x00A7_2724;
+        pub const INVERSE_ON_SURFACE: u32 = 0x0002_0202;
+        pub const INVERSE_PRIMARY: u32 = 0x0003_0304;
+        pub const INVERSE_SURFACE: u32 = 0x00FC_FCFA;
+        pub const ON_ERROR: u32 = 0x001F_0001;
+        pub const ON_ERROR_CONTAINER: u32 = 0x00FF_FBFA;
+        pub const ON_PRIMARY: u32 = 0x0001_0101;
+        pub const ON_PRIMARY_CONTAINER: u32 = 0x00FF_FFFF;
+        pub const ON_SECONDARY: u32 = 0x0002_0202;
+        pub const ON_SECONDARY_CONTAINER: u32 = 0x00FC_FCFA;
+        pub const ON_SUCCESS: u32 = 0x0000_0D04;
+        pub const ON_SUCCESS_CONTAINER: u32 = 0x00EF_FFF4;
+        pub const ON_SURFACE: u32 = 0x00FC_FCFA;
+        pub const ON_SURFACE_VARIANT: u32 = 0x00D4_D6D9;
+        pub const ON_TERTIARY: u32 = 0x0000_030D;
+        pub const ON_TERTIARY_CONTAINER: u32 = 0x00F4_F9FF;
+        pub const ON_WARNING: u32 = 0x0019_0900;
+        pub const ON_WARNING_CONTAINER: u32 = 0x00FF_FBF7;
+        pub const OUTLINE: u32 = 0x00AC_AEB2;
+        pub const OUTLINE_VARIANT: u32 = 0x006D_6F72;
+        pub const PRIMARY: u32 = 0x00FC_FCFA;
+        pub const PRIMARY_CONTAINER: u32 = 0x0040_4246;
+        pub const SCRIM: u32 = 0x0000_0000;
+        pub const SECONDARY: u32 = 0x00D5_D7DB;
+        pub const SECONDARY_CONTAINER: u32 = 0x0036_383B;
+        pub const SUCCESS: u32 = 0x00A1_F0BC;
+        pub const SUCCESS_CONTAINER: u32 = 0x0019_6C40;
+        pub const SURFACE: u32 = 0x0003_0304;
+        pub const SURFACE_BRIGHT: u32 = 0x003B_3D40;
+        pub const SURFACE_CONTAINER: u32 = 0x0012_1314;
+        pub const SURFACE_CONTAINER_HIGH: u32 = 0x001E_1F22;
+        pub const SURFACE_CONTAINER_HIGHEST: u32 = 0x002B_2D30;
+        pub const SURFACE_CONTAINER_LOW: u32 = 0x0009_0A0B;
+        pub const SURFACE_CONTAINER_LOWEST: u32 = 0x0001_0101;
+        pub const SURFACE_DIM: u32 = 0x0002_0202;
+        pub const TERTIARY: u32 = 0x00B8_D7FF;
+        pub const TERTIARY_CONTAINER: u32 = 0x0034_4E70;
+        pub const WARNING: u32 = 0x00FF_D4A6;
+        pub const WARNING_CONTAINER: u32 = 0x0089_510E;
     }
 
     pub const CHART_SERIES_LIGHT: [u32; 8] = [
@@ -110,6 +196,28 @@ pub mod colors {
         0x00AC_BDCF,
         0x00D3_B968,
     ];
+}
+
+pub mod density_desktop {
+    pub const BORDER_WIDTH_DP: f32 = 1.0;
+    pub const CARD_PADDING_DP: f32 = 12.0;
+    pub const CONTROL_HEIGHT_DP: f32 = 30.0;
+    pub const CONTROL_RADIUS_DP: f32 = 6.0;
+    pub const HEADER_HEIGHT_DP: f32 = 34.0;
+    pub const PANEL_RADIUS_DP: f32 = 8.0;
+    pub const ROW_HEIGHT_DP: f32 = 32.0;
+    pub const SIDEBAR_WIDTH_DP: f32 = 224.0;
+}
+
+pub mod density_touch {
+    pub const BORDER_WIDTH_DP: f32 = 1.0;
+    pub const CARD_PADDING_DP: f32 = 16.0;
+    pub const CONTROL_HEIGHT_DP: f32 = 48.0;
+    pub const CONTROL_RADIUS_DP: f32 = 12.0;
+    pub const HEADER_HEIGHT_DP: f32 = 44.0;
+    pub const PANEL_RADIUS_DP: f32 = 16.0;
+    pub const ROW_HEIGHT_DP: f32 = 48.0;
+    pub const SIDEBAR_WIDTH_DP: f32 = 280.0;
 }
 
 pub mod spacing {

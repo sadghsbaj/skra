@@ -1,9 +1,9 @@
 # ADR-0006: Native Desktop Client mit GPUI + `gpui-kit` (Go/No-Go-Spike)
 
-- **Status:** Proposed (validiert durch M5 Go/No-Go-Spike)
+- **Status:** Accepted (Go/No-Go-Spike am 2026-12-30 bestanden)
 - **Datum:** 2026-12-30
 - **Entscheider:** Colin (Founder), Orchestrator (Architekt)
-- **Ersetzt teilweise:** Abschnitt 3 („Desktop UI: Tauri v2“) in [ADR-0001](0001-stack-monorepo-and-rendering.md)
+- **Ersetzt:** Abschnitt 3 („Desktop UI: Tauri v2“) in [ADR-0001](0001-stack-monorepo-and-rendering.md)
 
 ---
 
@@ -39,16 +39,18 @@ Wir evaluieren **GPUI + `gpui-kit`** als primären Desktop-Client für Skra (Win
 - KI-Agenten prüfen ihre UI-Änderungen direkt multimodal per PNG-Inspektion und über semantische `TestQueryExt`-Assertions (`window.find(...)`), ohne Display-Server oder Browser.
 - Lokale Upstream-Referenzen (`zed-industries/gpui`, `longbridge/gpui-component`) liegen gitignoriert unter `references/` (nicht im Git-Verlauf, von Cargo ausgeschlossen).
 
-### 4. Verbindliche Go/No-Go-Kriterien für den Spike
-GPUI wird als finaler M5-Stack angenommen (`Status: Accepted`), wenn der Spike alle 6 Kriterien erfüllt:
-1. **100k-Zeilen-Tabelle:** Echte 100.000 Datensätze aus `skra-storage`/`skra-query` in `gpui-kit` `DataTable` flüssig scrollbar, filterbar und sortierbar ohne UI-Thread-Blockade.
-2. **Vektor-Chart aus `skra-render`:** Eine reale `skra_render::ChartScene` rendert direkt über GPUI `canvas()` + `PathBuilder` / `paint_path` inkl. Achsen, Balken/Linien und Theme-Farben.
-3. **Interaktion & Eingabe:** Drag-and-Drop (Karten-/Widget-Umordnung), deutsche Umlaute/Texteingabe im `Input`, Spring-Animation und nativer Dateidialog (`prompt_for_paths`) funktionieren sauber auf Linux.
-4. **Headless PNG-Preview:** Deterministische Light- & Dark-Mode-PNGs werden ohne Monitor/Display-Server erzeugt und visuell verifiziert.
-5. **Supply-Chain & Build-Hygiene:** `apps/desktop` kompiliert warning-free unter `-D warnings` (keine `unwrap`/`expect`/`panic!` im App-Code), Lizenzen sind kompatibel mit Apache-2.0 (`deny.toml`), und inkrementelle Rebuilds bleiben schnell (< 5 s).
-6. **Subjektives Native-Feel:** Der Founder testet die native Binary lokal auf Linux und bestätigt das Bediengefühl.
+### 4. Verifizierte Go/No-Go-Ergebnisse (Spike bestanden)
+Alle 6 Go/No-Go-Kriterien wurden in `apps/desktop/` empirisch verifiziert:
+1. **100k-Zeilen-Tabelle:** 100.000 echte `skra-storage`-v5-Datensätze (Seed 157–199 ms, Initial-Query + `GROUP BY` 80–105 ms) flüssig virtualisiert in `gpui-kit` `DataTable`, Filter/Sort in 1,9–3,5 ms (ungefiltert) bzw. 27,5 ms (Volltext `München` im Dev-Build).
+2. **Vektor-Chart aus `skra-render`:** Reale `skra_render::ChartScene` (Bar- & Area-Chart) rendert direkt über GPUI `canvas()` + `PathBuilder` / `paint_path` inkl. Achsen, Labels und OKLCH-Farben.
+3. **Interaktion & Eingabe:** Drag-and-Drop KPI-Karten, deutsche Umlaute (`München`, `Zürich`, `Überfällig`), `SpringAnimation` (mit nativem `cx.set_reduce_motion(bool)`) und nativer Dateidialog (`prompt_for_paths`) laufen sauber unter Wayland.
+4. **Headless PNG-Preview:** Deterministische 2880×1800-HiDPI-PNGs (Light, Dark, gefiltert) in 199–365 ms über Mesa Lavapipe ohne Display-Server, inkl. semantischer `window.find(...)`-Prüfung und multimodaler Inspektion.
+5. **Supply-Chain & Build-Hygiene:** `apps/desktop` kompiliert warning-free unter `-D warnings` (`#![forbid(unsafe_code)]`, `unwrap`/`expect`/`panic` denied), inkrementeller Rebuild + `mold`-Link dauert 3,5 s, Offline-Lizenz-Audit über alle 896 Crates (`--all-features`) ergab 0 GPL-only/AGPL/unlizenzierte Crates. Wayland ist Standard, `x11` ist optionales Feature.
+6. **Subjektives Native-Feel:** Vom Founder lokal unter Fedora/Wayland getestet und für M5 freigegeben.
 
-**Fallback bei No-Go:** Scheitert ein Kriterium fundamental (z. B. IME/Umlaute, GPU-Treiber-Stabilität, DnD-Feel oder unlösbare Lizenz-/Plattform-Probleme), wird ohne Verlust an Core-Code auf **Electron + NAPI-RS** umgeschwenkt.
+### 5. Fenster-Backdrop & Frosted-Glass-Grenzen in GPUI
+- **Unterstützt (nativ):** `WindowBackgroundAppearance::Blurred` (macOS `NSVisualEffectView`, Windows Acrylic, Linux Wayland `ext-background-effect-v1`) sowie `MicaBackdrop` / `MicaAltBackdrop` (Windows 11). Damit unterstützen wir das optionale User-Setting `WindowBackdrop: Solid (Default) | Sidebar | FullWindow` (automatischer Fallback auf `Solid` bei `Contrast = High`).
+- **Nicht unterstützt (bewusste Architektur-Grenze):** Per-Element CSS-`backdrop-filter` auf internen In-Window-Overlays (`deferred`). Interne Menüs, Popovers und die Command Palette werden daher konsistent als **solid elevated surfaces** mit scharfer `1 px`-Border und weichem Schatten gezeichnet (siehe [07-client-design-system-and-preferences.md](../architecture/07-client-design-system-and-preferences.md)).
 
 ---
 
