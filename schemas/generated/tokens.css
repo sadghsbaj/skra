@@ -4,25 +4,25 @@
   color-scheme: light dark;
 
   /* Semantic Colors (Light, OKLCH) */
-  --skra-color-error: oklch(0.565 0.215 20);
-  --skra-color-error-container: oklch(0.940 0.036 20);
+  --skra-color-error: oklch(0.585 0.155 16);
+  --skra-color-error-container: oklch(0.948 0.028 16);
   --skra-color-inverse-on-surface: oklch(0.965 0.003 85);
   --skra-color-inverse-primary: oklch(0.965 0.003 85);
   --skra-color-inverse-surface: oklch(0.210 0.006 265);
   --skra-color-on-error: oklch(1 0 0);
-  --skra-color-on-error-container: oklch(0.290 0.115 20);
+  --skra-color-on-error-container: oklch(0.300 0.090 16);
   --skra-color-on-primary: oklch(0.990 0.002 85);
   --skra-color-on-primary-container: oklch(0.165 0.005 265);
   --skra-color-on-secondary: oklch(0.990 0.002 85);
   --skra-color-on-secondary-container: oklch(0.220 0.006 265);
   --skra-color-on-success: oklch(1 0 0);
-  --skra-color-on-success-container: oklch(0.240 0.080 158);
+  --skra-color-on-success-container: oklch(0.260 0.065 160);
   --skra-color-on-surface: oklch(0.185 0.005 265);
   --skra-color-on-surface-variant: oklch(0.465 0.008 265);
   --skra-color-on-tertiary: oklch(1 0 0);
-  --skra-color-on-tertiary-container: oklch(0.260 0.095 264);
+  --skra-color-on-tertiary-container: oklch(0.280 0.075 252);
   --skra-color-on-warning: oklch(1 0 0);
-  --skra-color-on-warning-container: oklch(0.290 0.080 62);
+  --skra-color-on-warning-container: oklch(0.310 0.068 68);
   --skra-color-outline: oklch(0.620 0.008 265);
   --skra-color-outline-variant: oklch(0.885 0.005 265);
   --skra-color-primary: oklch(0.185 0.005 265);
@@ -30,8 +30,8 @@
   --skra-color-scrim: oklch(0 0 0);
   --skra-color-secondary: oklch(0.430 0.007 265);
   --skra-color-secondary-container: oklch(0.945 0.004 265);
-  --skra-color-success: oklch(0.560 0.165 158);
-  --skra-color-success-container: oklch(0.940 0.038 158);
+  --skra-color-success: oklch(0.575 0.125 160);
+  --skra-color-success-container: oklch(0.945 0.026 160);
   --skra-color-surface: oklch(0.955 0.003 265);
   --skra-color-surface-bright: oklch(1 0 0);
   --skra-color-surface-container: oklch(0.968 0.003 265);
@@ -40,28 +40,28 @@
   --skra-color-surface-container-low: oklch(1 0 0);
   --skra-color-surface-container-lowest: oklch(1 0 0);
   --skra-color-surface-dim: oklch(0.915 0.004 265);
-  --skra-color-tertiary: oklch(0.545 0.210 264);
-  --skra-color-tertiary-container: oklch(0.935 0.032 264);
-  --skra-color-warning: oklch(0.650 0.175 68);
-  --skra-color-warning-container: oklch(0.945 0.042 74);
+  --skra-color-tertiary: oklch(0.575 0.145 252);
+  --skra-color-tertiary-container: oklch(0.945 0.024 252);
+  --skra-color-warning: oklch(0.665 0.130 74);
+  --skra-color-warning-container: oklch(0.950 0.030 76);
 
   /* Chart Series Palette (Light, OKLCH) */
-  --skra-chart-series-1: oklch(0.530 0.215 265);
-  --skra-chart-series-2: oklch(0.550 0.165 158);
-  --skra-chart-series-3: oklch(0.640 0.175 68);
-  --skra-chart-series-4: oklch(0.560 0.215 18);
-  --skra-chart-series-5: oklch(0.540 0.205 298);
-  --skra-chart-series-6: oklch(0.550 0.145 204);
-  --skra-chart-series-7: oklch(0.570 0.195 344);
-  --skra-chart-series-8: oklch(0.500 0.035 255);
+  --skra-chart-series-1: oklch(0.580 0.145 250);
+  --skra-chart-series-2: oklch(0.565 0.145 276);
+  --skra-chart-series-3: oklch(0.580 0.125 160);
+  --skra-chart-series-4: oklch(0.670 0.130 74);
+  --skra-chart-series-5: oklch(0.595 0.150 14);
+  --skra-chart-series-6: oklch(0.580 0.140 304);
+  --skra-chart-series-7: oklch(0.595 0.110 204);
+  --skra-chart-series-8: oklch(0.545 0.025 256);
 
   /* Platform Density Profiles */
   --skra-density-desktop-border-width-dp: 1px;
   --skra-density-desktop-card-padding-dp: 16px;
   --skra-density-desktop-control-height-dp: 34px;
-  --skra-density-desktop-control-radius-dp: 10px;
+  --skra-density-desktop-control-radius-dp: 14px;
   --skra-density-desktop-header-height-dp: 38px;
-  --skra-density-desktop-panel-radius-dp: 14px;
+  --skra-density-desktop-panel-radius-dp: 20px;
   --skra-density-desktop-row-height-dp: 36px;
   --skra-density-desktop-sidebar-width-dp: 236px;
   --skra-density-touch-border-width-dp: 1px;
@@ -199,8 +199,8 @@
     --skra-color-on-success-container: oklch(0.935 0.050 158);
     --skra-color-on-surface: oklch(0.950 0.003 85);
     --skra-color-on-surface-variant: oklch(0.700 0.007 265);
-    --skra-color-on-tertiary: oklch(0.160 0.045 264);
-    --skra-color-on-tertiary-container: oklch(0.925 0.045 264);
+    --skra-color-on-tertiary: oklch(0.160 0.045 250);
+    --skra-color-on-tertiary-container: oklch(0.925 0.045 250);
     --skra-color-on-warning: oklch(0.200 0.055 68);
     --skra-color-on-warning-container: oklch(0.945 0.045 76);
     --skra-color-outline: oklch(0.520 0.008 265);
@@ -220,18 +220,18 @@
     --skra-color-surface-container-low: oklch(0.192 0.005 265);
     --skra-color-surface-container-lowest: oklch(0.115 0.004 265);
     --skra-color-surface-dim: oklch(0.120 0.004 265);
-    --skra-color-tertiary: oklch(0.710 0.185 264);
-    --skra-color-tertiary-container: oklch(0.290 0.065 264);
+    --skra-color-tertiary: oklch(0.715 0.165 250);
+    --skra-color-tertiary-container: oklch(0.290 0.065 250);
     --skra-color-warning: oklch(0.810 0.165 76);
     --skra-color-warning-container: oklch(0.330 0.080 70);
-    --skra-chart-series-1: oklch(0.685 0.195 265);
-    --skra-chart-series-2: oklch(0.760 0.175 158);
-    --skra-chart-series-3: oklch(0.810 0.165 76);
-    --skra-chart-series-4: oklch(0.690 0.205 18);
-    --skra-chart-series-5: oklch(0.700 0.195 298);
-    --skra-chart-series-6: oklch(0.770 0.145 204);
-    --skra-chart-series-7: oklch(0.720 0.185 344);
-    --skra-chart-series-8: oklch(0.720 0.030 255);
+    --skra-chart-series-1: oklch(0.715 0.165 250);
+    --skra-chart-series-2: oklch(0.675 0.175 276);
+    --skra-chart-series-3: oklch(0.755 0.160 160);
+    --skra-chart-series-4: oklch(0.805 0.155 76);
+    --skra-chart-series-5: oklch(0.700 0.185 16);
+    --skra-chart-series-6: oklch(0.710 0.180 304);
+    --skra-chart-series-7: oklch(0.765 0.135 204);
+    --skra-chart-series-8: oklch(0.720 0.026 256);
   }
 }
 
@@ -251,8 +251,8 @@
   --skra-color-on-success-container: oklch(0.935 0.050 158);
   --skra-color-on-surface: oklch(0.950 0.003 85);
   --skra-color-on-surface-variant: oklch(0.700 0.007 265);
-  --skra-color-on-tertiary: oklch(0.160 0.045 264);
-  --skra-color-on-tertiary-container: oklch(0.925 0.045 264);
+  --skra-color-on-tertiary: oklch(0.160 0.045 250);
+  --skra-color-on-tertiary-container: oklch(0.925 0.045 250);
   --skra-color-on-warning: oklch(0.200 0.055 68);
   --skra-color-on-warning-container: oklch(0.945 0.045 76);
   --skra-color-outline: oklch(0.520 0.008 265);
@@ -272,18 +272,18 @@
   --skra-color-surface-container-low: oklch(0.192 0.005 265);
   --skra-color-surface-container-lowest: oklch(0.115 0.004 265);
   --skra-color-surface-dim: oklch(0.120 0.004 265);
-  --skra-color-tertiary: oklch(0.710 0.185 264);
-  --skra-color-tertiary-container: oklch(0.290 0.065 264);
+  --skra-color-tertiary: oklch(0.715 0.165 250);
+  --skra-color-tertiary-container: oklch(0.290 0.065 250);
   --skra-color-warning: oklch(0.810 0.165 76);
   --skra-color-warning-container: oklch(0.330 0.080 70);
-  --skra-chart-series-1: oklch(0.685 0.195 265);
-  --skra-chart-series-2: oklch(0.760 0.175 158);
-  --skra-chart-series-3: oklch(0.810 0.165 76);
-  --skra-chart-series-4: oklch(0.690 0.205 18);
-  --skra-chart-series-5: oklch(0.700 0.195 298);
-  --skra-chart-series-6: oklch(0.770 0.145 204);
-  --skra-chart-series-7: oklch(0.720 0.185 344);
-  --skra-chart-series-8: oklch(0.720 0.030 255);
+  --skra-chart-series-1: oklch(0.715 0.165 250);
+  --skra-chart-series-2: oklch(0.675 0.175 276);
+  --skra-chart-series-3: oklch(0.755 0.160 160);
+  --skra-chart-series-4: oklch(0.805 0.155 76);
+  --skra-chart-series-5: oklch(0.700 0.185 16);
+  --skra-chart-series-6: oklch(0.710 0.180 304);
+  --skra-chart-series-7: oklch(0.765 0.135 204);
+  --skra-chart-series-8: oklch(0.720 0.026 256);
 }
 
 @media (prefers-contrast: more) {

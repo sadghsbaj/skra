@@ -149,7 +149,7 @@ impl WindowBackdropPref {
         match self {
             Self::Solid => "Solid",
             Self::Sidebar => "Sidebar",
-            Self::FullWindow => "Fenster",
+            Self::FullWindow => "Window",
         }
     }
 }

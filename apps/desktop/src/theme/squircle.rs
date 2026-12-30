@@ -13,11 +13,15 @@ use gpui_kit::{
     canvas, div, point, px,
 };
 
-/// Default super-ellipse exponent (`n = 4.6` produces unmistakable iOS/Figma squircle shoulders).
-pub const DEFAULT_SQUIRCLE_EXPONENT: f32 = 4.6;
+/// Default super-ellipse exponent (`n = 4.0` produces smooth Apple/iOS continuous corners
+/// without looking boxy or overly sharp).
+pub const DEFAULT_SQUIRCLE_EXPONENT: f32 = 4.0;
 
 /// Smooth sampling resolution per corner quadrant (12 segments × 4 corners = 48 vertices).
 const CORNER_STEPS: usize = 12;
+
+/// Number of soft vertical fade steps down each upper side wall for Dark-Mode Lichtkante.
+const SIDE_FADE_STEPS: usize = 6;
 
 /// Visual styling specification for a painted [`Squircle`] surface.
 #[derive(Clone, Copy, Debug)]
@@ -182,23 +186,45 @@ fn build_squircle_path_inset(
     pb.build().ok()
 }
 
-/// Builds a subtle 1-px curved top **Lichtkante** stroke along the top edge and upper corner
-/// shoulders of a squircle surface.
+/// Builds a graduated set of `(Path, alpha_multiplier)` strokes for a smooth-fading top-to-side
+/// **Lichtkante** (inset highlight): full intensity across the top edge, smoothly attenuating
+/// around both upper super-ellipse shoulders, and dissolving seamlessly down the upper side walls
+/// with zero abrupt cutoff and zero bottom edge.
 #[must_use]
-fn build_top_highlight_path(
+fn build_top_highlight_segments(
     bounds: Bounds<Pixels>,
     radius: Pixels,
     exponent: f32,
     extra_inset: Pixels,
-) -> Option<Path> {
-    let (x0, y0, x1, _y1, corner_w, corner_h, exp) =
-        resolve_geometry(bounds, radius, exponent, extra_inset, Some(px(1.0)))?;
+) -> Vec<(Path, f32)> {
+    let Some((x0, y0, x1, y1, corner_w, corner_h, exp)) =
+        resolve_geometry(bounds, radius, exponent, extra_inset, Some(px(1.0)))
+    else {
+        return Vec::new();
+    };
 
-    let mut pb = PathBuilder::stroke(px(1.0));
+    let mut segments = Vec::with_capacity(1 + CORNER_STEPS * 2 + SIDE_FADE_STEPS * 2);
+    let push_line = |out: &mut Vec<(Path, f32)>, a: Point<Pixels>, b: Point<Pixels>, mul: f32| {
+        if mul <= 0.01 {
+            return;
+        }
+        let mut pb = PathBuilder::stroke(px(1.0));
+        pb.move_to(a);
+        pb.line_to(b);
+        if let Ok(path) = pb.build() {
+            out.push((path, mul));
+        }
+    };
+
+    let ih = (y1 - y0).max(0.0);
     if corner_w <= 0.25 || corner_h <= 0.25 {
-        pb.move_to(point(px(x0), px(y0)));
-        pb.line_to(point(px(x1), px(y0)));
-        return pb.build().ok();
+        push_line(
+            &mut segments,
+            point(px(x0), px(y0)),
+            point(px(x1), px(y0)),
+            1.0,
+        );
+        return segments;
     }
 
     let pts = sample_corner_offsets(corner_w, corner_h, exp);
@@ -206,18 +232,65 @@ fn build_top_highlight_path(
     let right_inner = x1 - corner_w;
     let top_inner = y0 + corner_h;
 
-    // Begin slightly up the top-left shoulder (idx >= 3) so the top light edge tapers naturally.
-    let start_idx = 3;
-    let (sdx, sdy) = pts[start_idx];
-    pb.move_to(point(px(left_inner - sdx), px(top_inner - sdy)));
-    for &(dx, dy) in &pts[start_idx + 1..] {
-        pb.line_to(point(px(left_inner - dx), px(top_inner - dy)));
+    // 1. Crisp top straight edge at full alpha.
+    push_line(
+        &mut segments,
+        point(px(left_inner), px(y0)),
+        point(px(right_inner), px(y0)),
+        1.0,
+    );
+
+    // 2. Graduated super-ellipse corner shoulders (top -> side tangent: 1.0 -> 0.34).
+    let steps_f = f32::from(u16::try_from(CORNER_STEPS).unwrap_or(12));
+    for idx in 0..CORNER_STEPS {
+        let mid_t = (f32::from(u16::try_from(idx).unwrap_or(0)) + 0.5) / steps_f;
+        let alpha_mul = 0.34 + 0.66 * mid_t.powf(1.25);
+        let (dx0, dy0) = pts[idx];
+        let (dx1, dy1) = pts[idx + 1];
+
+        push_line(
+            &mut segments,
+            point(px(left_inner - dx0), px(top_inner - dy0)),
+            point(px(left_inner - dx1), px(top_inner - dy1)),
+            alpha_mul,
+        );
+        push_line(
+            &mut segments,
+            point(px(right_inner + dx0), px(top_inner - dy0)),
+            point(px(right_inner + dx1), px(top_inner - dy1)),
+            alpha_mul,
+        );
     }
-    pb.line_to(point(px(right_inner), px(y0)));
-    for &(dx, dy) in pts[start_idx..].iter().rev() {
-        pb.line_to(point(px(right_inner + dx), px(top_inner - dy)));
+
+    // 3. Soft vertical fade down the upper side walls (0.34 -> 0.0) so no edge cuts off harshly.
+    let available_side = (y1 - top_inner - corner_h).max(0.0);
+    let fade_len = (ih * 0.30).min(36.0).min(available_side);
+    if fade_len > 1.0 {
+        let side_f = f32::from(u16::try_from(SIDE_FADE_STEPS).unwrap_or(6));
+        for step in 0..SIDE_FADE_STEPS {
+            let s0 = f32::from(u16::try_from(step).unwrap_or(0)) / side_f;
+            let s1 = f32::from(u16::try_from(step + 1).unwrap_or(1)) / side_f;
+            let mid_s = f32::midpoint(s0, s1);
+            let alpha_mul = 0.34 * (1.0 - mid_s).powf(1.8);
+            let sy0 = top_inner + fade_len * s0;
+            let sy1 = top_inner + fade_len * s1;
+
+            push_line(
+                &mut segments,
+                point(px(x0), px(sy0)),
+                point(px(x0), px(sy1)),
+                alpha_mul,
+            );
+            push_line(
+                &mut segments,
+                point(px(x1), px(sy0)),
+                point(px(x1), px(sy1)),
+                alpha_mul,
+            );
+        }
     }
-    pb.build().ok()
+
+    segments
 }
 
 fn resolve_geometry(
@@ -267,10 +340,10 @@ fn resolve_geometry(
     } else {
         0.0
     };
-    // Extend corner shoulder by 1.32x so super-ellipse visual curvature matches nominal radius
-    // (like Apple continuous corners), clamped cleanly to half each side.
-    let corner_w = (r * 1.32).min(iw * 0.5);
-    let corner_h = (r * 1.32).min(ih * 0.5);
+    // Extend corner shoulder by 1.42x so super-ellipse visual curvature feels generous and
+    // organic (Apple continuous corners), clamped cleanly to half each side.
+    let corner_w = (r * 1.42).min(iw * 0.5);
+    let corner_h = (r * 1.42).min(ih * 0.5);
     let exp = if exponent.is_finite() {
         exponent.clamp(2.0, 8.0)
     } else {
@@ -300,9 +373,14 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
     canvas(
         move |_bounds, _window, _cx| (),
         move |bounds, (), window, _cx| {
-            // Soft layered squircle shadow behind Light-Mode floating islands.
+            // Soft Tailwind `shadow-sm` style layered squircle drop shadow behind Light-Mode
+            // floating white islands (zero border required).
             if let Some(shadow) = style.shadow_color {
-                for (dy, expand, alpha_mul) in [(1.5_f32, 0.5_f32, 0.55_f32), (4.0, 2.0, 0.28)] {
+                for (dy, expand, alpha_mul) in [
+                    (1.0_f32, 0.0_f32, 0.65_f32),
+                    (2.5, 1.2, 0.34),
+                    (5.0, 2.8, 0.14),
+                ] {
                     let sb = offset_bounds(bounds, 0.0, dy, expand);
                     if let Some(path) = build_squircle_path(
                         sb,
@@ -349,10 +427,10 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
 
             if let Some(highlight) = style.top_highlight {
                 let hi_inset = if has_valid_border { px(bw) } else { px(0.0) };
-                if let Some(path) =
-                    build_top_highlight_path(bounds, style.radius, style.exponent, hi_inset)
+                for (path, mul) in
+                    build_top_highlight_segments(bounds, style.radius, style.exponent, hi_inset)
                 {
-                    window.paint_path(path, highlight);
+                    window.paint_path(path, highlight.opacity(highlight.a * mul));
                 }
             }
         },
@@ -383,8 +461,8 @@ mod tests {
                 .is_some()
         );
         assert!(
-            build_top_highlight_path(normal, px(16.0), DEFAULT_SQUIRCLE_EXPONENT, px(0.0))
-                .is_some()
+            !build_top_highlight_segments(normal, px(16.0), DEFAULT_SQUIRCLE_EXPONENT, px(0.0))
+                .is_empty()
         );
         assert!(build_squircle_path(normal, px(999.0), 5.0, None).is_some());
         assert!(build_squircle_path(normal, px(0.0), 4.6, None).is_some());

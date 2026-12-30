@@ -1,10 +1,10 @@
-//! Clean, spacious section views for the Skra Design Lab (`Flächen`, `Typografie`, `Farben`,
-//! `Bewegung`). Strictly free of `cursor_pointer` on controls and free of middot/ASCII noise.
+//! Clean, spacious section views for the Skra Design Lab (`Surfaces`, `Typography`, `Colors`,
+//! `Motion`). Strictly English, concise labels without prose clutter, native default arrow cursor.
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnimationExt as _, Context, Div, FontWeight, Hsla, InteractiveElement as _, ParentElement as _,
-    SpringAnimation, StatefulInteractiveElement as _, Styled as _, div, px,
+    SpringAnimation, StatefulInteractiveElement as _, Styled as _, div, hsla, px,
 };
 
 use crate::gallery::{GalleryFoundationView, LabSection};
@@ -12,7 +12,7 @@ use crate::theme::motion::spatial_expressive;
 use crate::theme::squircle::{SquircleStyle, squircle_box};
 
 const CHART_LABELS: [&str; 8] = [
-    "Indigo", "Emerald", "Amber", "Rose", "Violett", "Cyan", "Magenta", "Schiefer",
+    "Blue", "Indigo", "Emerald", "Amber", "Rose", "Violet", "Cyan", "Slate",
 ];
 
 impl GalleryFoundationView {
@@ -26,29 +26,17 @@ impl GalleryFoundationView {
         }
     }
 
-    fn section_header(&self, title: &'static str, subtitle: &'static str) -> Div {
-        let p = self.theme.palette;
-        v_flex()
-            .w_full()
-            .gap(self.theme.scaled(6.0))
-            .child(
-                div()
-                    .text_size(self.theme.scaled(24.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.on_surface)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(self.theme.scaled(15.0))
-                    .text_color(p.on_surface_variant)
-                    .child(subtitle),
-            )
+    fn section_title(&self, title: &'static str) -> Div {
+        div()
+            .text_size(self.theme.scaled(26.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.theme.palette.on_surface)
+            .child(title)
     }
 
     fn subheading(&self, title: &'static str) -> Div {
         div()
-            .text_size(self.theme.scaled(16.0))
+            .text_size(self.theme.scaled(18.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(self.theme.palette.on_surface)
             .child(title)
@@ -56,30 +44,35 @@ impl GalleryFoundationView {
 
     fn render_surface_hierarchy_card(&self) -> Div {
         let p = self.theme.palette;
-        let primary_btn = squircle_box(SquircleStyle::filled(self.theme.scaled(11.0), p.primary))
+        let primary_btn = squircle_box(SquircleStyle::filled(self.theme.scaled(14.0), p.primary))
             .px(self.theme.scaled(18.0))
-            .py(self.theme.scaled(9.0))
-            .text_size(self.theme.scaled(14.0))
+            .py(self.theme.scaled(10.0))
+            .text_size(self.theme.scaled(14.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(p.on_primary)
-            .child("Neuer Eintrag");
+            .child("New Record");
 
-        let neutral_btn_bg = if self.theme.is_dark {
-            p.surface_container_highest
+        let secondary_fill = if self.theme.is_dark {
+            hsla(0.0, 0.0, 1.0, 0.085)
         } else {
-            p.surface_container_low
+            p.surface_bright
         };
-        let neutral_btn = self
-            .nested_surface(11.0, neutral_btn_bg)
+        let mut secondary_style = SquircleStyle::filled(self.theme.scaled(14.0), secondary_fill);
+        if self.theme.is_high_contrast {
+            secondary_style = secondary_style.with_border(p.outline, px(1.0));
+        } else if !self.theme.is_dark {
+            secondary_style = secondary_style.with_shadow(hsla(0.0, 0.0, 0.0, 0.07));
+        }
+        let secondary_btn = squircle_box(secondary_style)
             .px(self.theme.scaled(18.0))
-            .py(self.theme.scaled(9.0))
-            .text_size(self.theme.scaled(14.0))
+            .py(self.theme.scaled(10.0))
+            .text_size(self.theme.scaled(14.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(p.on_surface)
-            .child("Exportieren");
+            .child("Export");
 
-        let focus_panel = self
-            .nested_surface(14.0, p.surface_container_high)
+        let embedded_group = self
+            .level2_surface(16.0)
             .w_full()
             .p(self.theme.scaled(18.0))
             .child(
@@ -94,27 +87,27 @@ impl GalleryFoundationView {
                             .gap(self.theme.scaled(3.0))
                             .child(
                                 div()
-                                    .text_size(self.theme.scaled(15.0))
+                                    .text_size(self.theme.scaled(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.on_surface)
-                                    .child("Erhöhte Fokus-Fläche"),
+                                    .child("Embedded Group"),
                             )
                             .child(
                                 div()
-                                    .text_size(self.theme.scaled(13.5))
+                                    .text_size(self.theme.scaled(14.0))
                                     .text_color(p.on_surface_variant)
-                                    .child("Standard-Pfeilcursor auf allen Bedienelementen."),
+                                    .child("Level 2"),
                             ),
                     )
                     .child(
                         h_flex()
                             .gap(self.theme.scaled(10.0))
-                            .child(neutral_btn)
+                            .child(secondary_btn)
                             .child(primary_btn),
                     ),
             );
 
-        self.nested_surface(18.0, p.surface_container)
+        self.level1_card(20.0)
             .w_full()
             .p(self.theme.scaled(22.0))
             .child(
@@ -123,27 +116,28 @@ impl GalleryFoundationView {
                     .gap(self.theme.scaled(16.0))
                     .child(
                         div()
-                            .text_size(self.theme.scaled(14.0))
+                            .text_size(self.theme.scaled(15.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.on_surface_variant)
-                            .child("Eingebettete Container-Ebene"),
+                            .child("Level 1 Card"),
                     )
-                    .child(focus_panel),
+                    .child(embedded_group),
             )
     }
 
     fn render_radius_card(&self, label: &'static str, radius: f32) -> Div {
         let p = self.theme.palette;
-        self.nested_surface(radius, p.surface_container)
+        self.level1_card(radius)
             .flex_1()
-            .min_w(self.theme.scaled(150.0))
-            .h(self.theme.scaled(104.0))
-            .p(self.theme.scaled(16.0))
+            .min_w(self.theme.scaled(160.0))
+            .h(self.theme.scaled(108.0))
+            .p(self.theme.scaled(18.0))
             .flex()
             .flex_col()
             .justify_between()
             .child(
                 div()
-                    .text_size(self.theme.scaled(15.0))
+                    .text_size(self.theme.scaled(16.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.on_surface)
                     .child(label),
@@ -151,7 +145,7 @@ impl GalleryFoundationView {
             .child(
                 div()
                     .font_family(self.theme.mono_font_family.clone())
-                    .text_size(self.theme.scaled(13.0))
+                    .text_size(self.theme.scaled(14.0))
                     .text_color(p.on_surface_variant)
                     .child(format!("{radius:.0} px")),
             )
@@ -161,31 +155,27 @@ impl GalleryFoundationView {
         v_flex()
             .w_full()
             .gap(self.theme.scaled(28.0))
-            .child(self.section_header(
-                "Flächen und Squircles",
-                "Ruhige Tiefe über echte Super-Ellipsen, eine subtile Lichtkante im Dunkelmodus \
-                 und weiße schwebende Inseln im Hellmodus.",
-            ))
+            .child(self.section_title("Surfaces"))
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Ebenen-Hierarchie"))
+                    .child(self.subheading("Layer Hierarchy"))
                     .child(self.render_surface_hierarchy_card()),
             )
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Super-Ellipsen-Radien"))
+                    .child(self.subheading("Super-Ellipse Radii"))
                     .child(
                         h_flex()
                             .w_full()
                             .flex_wrap()
-                            .gap(self.theme.scaled(14.0))
-                            .child(self.render_radius_card("Steuerelement", 10.0))
-                            .child(self.render_radius_card("Karte", 16.0))
-                            .child(self.render_radius_card("Insel", 22.0)),
+                            .gap(self.theme.scaled(16.0))
+                            .child(self.render_radius_card("Control", 14.0))
+                            .child(self.render_radius_card("Card", 20.0))
+                            .child(self.render_radius_card("Island", 24.0)),
                     ),
             )
     }
@@ -210,48 +200,48 @@ impl GalleryFoundationView {
                     .child(
                         div()
                             .font_family(self.theme.mono_font_family.clone())
-                            .text_size(self.theme.scaled(13.0))
+                            .text_size(self.theme.scaled(13.5))
                             .text_color(p.on_surface_variant)
                             .child(format!("{name}  {size:.0} px")),
                     )
             };
 
-        self.nested_surface(16.0, p.surface_container)
+        self.level1_card(20.0)
             .w_full()
-            .p(self.theme.scaled(22.0))
+            .p(self.theme.scaled(24.0))
             .child(
                 v_flex()
                     .w_full()
-                    .gap(self.theme.scaled(16.0))
+                    .gap(self.theme.scaled(18.0))
                     .child(sample_row(
-                        "Titel",
-                        24.0,
+                        "Title",
+                        26.0,
                         FontWeight::SEMIBOLD,
-                        "Kunden und Rechnungen",
+                        "Customers and Invoices",
                     ))
                     .child(sample_row(
-                        "Abschnitt",
+                        "Heading",
                         18.0,
                         FontWeight::SEMIBOLD,
-                        "Monatliche Auswertung",
+                        "Monthly Revenue Summary",
                     ))
                     .child(sample_row(
-                        "Fließtext",
-                        15.0,
+                        "Body",
+                        16.0,
                         FontWeight::NORMAL,
-                        "Alle Daten liegen lokal in deiner Datenbank ohne Cloud-Zwang.",
+                        "All records stay local on your machine in SQLite.",
                     ))
                     .child(sample_row(
-                        "Steuerung",
-                        14.0,
+                        "Control",
+                        15.0,
                         FontWeight::MEDIUM,
-                        "Filter anwenden und Ansicht speichern",
+                        "Apply Filter and Save View",
                     ))
                     .child(sample_row(
-                        "Hinweis",
+                        "Caption",
                         13.0,
                         FontWeight::NORMAL,
-                        "Änderungen werden beim Bestätigen automatisch gesichert.",
+                        "Changes commit automatically on confirmation.",
                     )),
             )
     }
@@ -263,10 +253,10 @@ impl GalleryFoundationView {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .py(self.theme.scaled(8.0))
+                .py(self.theme.scaled(9.0))
                 .child(
                     div()
-                        .text_size(self.theme.scaled(14.5))
+                        .text_size(self.theme.scaled(15.5))
                         .text_color(if emphasized {
                             p.on_surface_variant
                         } else {
@@ -277,7 +267,7 @@ impl GalleryFoundationView {
                 .child(
                     div()
                         .font_family(self.theme.mono_font_family.clone())
-                        .text_size(self.theme.scaled(14.5))
+                        .text_size(self.theme.scaled(15.0))
                         .font_weight(if emphasized {
                             FontWeight::SEMIBOLD
                         } else {
@@ -288,17 +278,17 @@ impl GalleryFoundationView {
                 )
         };
 
-        self.nested_surface(16.0, p.surface_container)
+        self.level1_card(20.0)
             .w_full()
-            .px(self.theme.scaled(22.0))
+            .px(self.theme.scaled(24.0))
             .py(self.theme.scaled(14.0))
             .child(
                 v_flex()
                     .w_full()
-                    .child(ledger_row("Beratung Q4", "4.800,00 €", false))
-                    .child(ledger_row("Wartungsvertrag", "1.234,56 €", false))
-                    .child(ledger_row("Fahrtkosten", "98,40 €", false))
-                    .child(ledger_row("Zwischensumme", "6.132,96 €", true)),
+                    .child(ledger_row("Consulting Q4", "4,800.00 EUR", false))
+                    .child(ledger_row("Retainer", "1,234.56 EUR", false))
+                    .child(ledger_row("Travel", "98.40 EUR", false))
+                    .child(ledger_row("Subtotal", "6,132.96 EUR", true)),
             )
     }
 
@@ -306,17 +296,19 @@ impl GalleryFoundationView {
         v_flex()
             .w_full()
             .gap(self.theme.scaled(28.0))
-            .child(self.section_header(
-                "Typografie",
-                "Gebündeltes Inter für ruhige Desktop-Lesbarkeit und JetBrains Mono für bündige \
-                 Zahlen, Beträge und Formeln.",
-            ))
-            .child(self.render_type_scale_card())
+            .child(self.section_title("Typography"))
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Tabellarische Zahlen"))
+                    .child(self.subheading("Scale"))
+                    .child(self.render_type_scale_card()),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(self.theme.scaled(14.0))
+                    .child(self.subheading("Tabular Numbers"))
                     .child(self.render_ledger_card()),
             )
     }
@@ -325,7 +317,7 @@ impl GalleryFoundationView {
         let p = self.theme.palette;
 
         let dot_badge = |label: &'static str, dot_color: Hsla| {
-            self.nested_surface(10.0, p.surface_container)
+            self.level2_surface(12.0)
                 .px(self.theme.scaled(14.0))
                 .py(self.theme.scaled(8.0))
                 .child(
@@ -340,7 +332,7 @@ impl GalleryFoundationView {
                         )
                         .child(
                             div()
-                                .text_size(self.theme.scaled(14.0))
+                                .text_size(self.theme.scaled(14.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.on_surface)
                                 .child(label),
@@ -355,16 +347,16 @@ impl GalleryFoundationView {
             .map(|(color, name)| {
                 v_flex()
                     .flex_1()
-                    .min_w(self.theme.scaled(84.0))
+                    .min_w(self.theme.scaled(86.0))
                     .gap(self.theme.scaled(8.0))
                     .child(
-                        squircle_box(SquircleStyle::filled(self.theme.scaled(12.0), color))
+                        squircle_box(SquircleStyle::filled(self.theme.scaled(14.0), color))
                             .w_full()
-                            .h(self.theme.scaled(52.0)),
+                            .h(self.theme.scaled(54.0)),
                     )
                     .child(
                         div()
-                            .text_size(self.theme.scaled(13.0))
+                            .text_size(self.theme.scaled(14.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.on_surface_variant)
                             .child(name),
@@ -374,136 +366,152 @@ impl GalleryFoundationView {
         v_flex()
             .w_full()
             .gap(self.theme.scaled(28.0))
-            .child(self.section_header(
-                "Farben",
-                "Ruhiges Neutral Inverted für die Oberfläche. Farbe gehört gezielt den Daten, \
-                 Status-Indikatoren und Diagrammen.",
-            ))
+            .child(self.section_title("Colors"))
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Neutrale Status-Badges"))
+                    .child(self.subheading("Status Badges"))
                     .child(
-                        h_flex()
+                        self.level1_card(20.0)
                             .w_full()
-                            .flex_wrap()
-                            .gap(self.theme.scaled(10.0))
-                            .child(dot_badge("Bezahlt", p.success))
-                            .child(dot_badge("In Prüfung", p.warning))
-                            .child(dot_badge("Überfällig", p.error))
-                            .child(dot_badge("Synchronisiert", p.tertiary)),
+                            .p(self.theme.scaled(20.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(self.theme.scaled(10.0))
+                                    .child(dot_badge("Paid", p.success))
+                                    .child(dot_badge("Pending", p.warning))
+                                    .child(dot_badge("Overdue", p.error))
+                                    .child(dot_badge("Synced", p.tertiary)),
+                            ),
                     ),
             )
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Diagramm-Palette"))
+                    .child(self.subheading("Chart Palette"))
                     .child(
-                        h_flex()
+                        self.level1_card(20.0)
                             .w_full()
-                            .flex_wrap()
-                            .gap(self.theme.scaled(12.0))
-                            .children(chart_swatches),
+                            .p(self.theme.scaled(20.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(self.theme.scaled(12.0))
+                                    .children(chart_swatches),
+                            ),
                     ),
             )
     }
 
     fn render_spring_slider(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let slot_w = self.theme.scaled(116.0);
+        let slot_w = self.theme.scaled(120.0);
         let target_x =
             px(f32::from(slot_w) * f32::from(u16::try_from(self.spring_slot).unwrap_or(0)));
 
-        self.nested_surface(14.0, p.surface_container)
-            .w(self.theme.scaled(356.0))
-            .h(self.theme.scaled(48.0))
-            .p(self.theme.scaled(4.0))
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(20.0))
             .child(
-                div()
-                    .relative()
-                    .size_full()
+                self.level2_surface(16.0)
+                    .w(self.theme.scaled(368.0))
+                    .h(self.theme.scaled(50.0))
+                    .p(self.theme.scaled(4.0))
                     .child(
-                        squircle_box(SquircleStyle::filled(self.theme.scaled(10.0), p.primary))
-                            .absolute()
-                            .top_0()
-                            .h_full()
-                            .w(slot_w)
-                            .with_spring(
-                                "lab-spring-pill",
-                                SpringAnimation::new(spatial_expressive())
-                                    .to(target_x)
-                                    .with_epsilon(0.15),
-                                gpui_kit::Styled::left,
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(
+                                squircle_box(self.soft_pill_style(12.5))
+                                    .absolute()
+                                    .top_0()
+                                    .h_full()
+                                    .w(slot_w)
+                                    .with_spring(
+                                        "lab-spring-pill",
+                                        SpringAnimation::new(spatial_expressive())
+                                            .to(target_x)
+                                            .with_epsilon(0.15),
+                                        gpui_kit::Styled::left,
+                                    ),
+                            )
+                            .child(
+                                h_flex().relative().size_full().children(
+                                    [(0usize, "Left"), (1, "Center"), (2, "Right")]
+                                        .into_iter()
+                                        .map(|(idx, label)| {
+                                            let active = self.spring_slot == idx;
+                                            div()
+                                                .id(("btn-spring-slot", idx))
+                                                .w(slot_w)
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(self.theme.scaled(14.5))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if active {
+                                                    p.on_surface
+                                                } else {
+                                                    p.on_surface_variant
+                                                })
+                                                .on_click(cx.listener(move |this, _, _w, cx| {
+                                                    this.spring_slot = idx;
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        }),
+                                ),
                             ),
-                    )
-                    .child(
-                        h_flex().relative().size_full().children(
-                            [(0usize, "Links"), (1, "Mitte"), (2, "Rechts")]
-                                .into_iter()
-                                .map(|(idx, label)| {
-                                    let active = self.spring_slot == idx;
-                                    div()
-                                        .id(("btn-spring-slot", idx))
-                                        .w(slot_w)
-                                        .h_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(self.theme.scaled(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if active {
-                                            p.on_primary
-                                        } else {
-                                            p.on_surface_variant
-                                        })
-                                        .on_click(cx.listener(move |this, _, _w, cx| {
-                                            this.spring_slot = idx;
-                                            cx.notify();
-                                        }))
-                                        .child(label)
-                                }),
-                        ),
                     ),
             )
     }
 
     fn render_spring_drawer(&self, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
         let p = self.theme.palette;
+        let header_h = self.theme.scaled(60.0);
         let drawer_target_h = if self.drawer_expanded {
-            self.theme.scaled(144.0)
+            self.theme.scaled(124.0)
         } else {
-            self.theme.scaled(68.0)
+            header_h
         };
 
-        self.nested_surface(14.0, p.surface_container)
+        self.level1_card(20.0)
             .w_full()
             .overflow_hidden()
-            .px(self.theme.scaled(18.0))
-            .py(self.theme.scaled(15.0))
             .child(
                 v_flex()
                     .w_full()
-                    .gap(self.theme.scaled(14.0))
                     .child(
                         h_flex()
                             .w_full()
+                            .h(header_h)
+                            .flex_shrink_0()
+                            .px(self.theme.scaled(20.0))
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(self.theme.scaled(15.0))
+                                    .text_size(self.theme.scaled(16.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.on_surface)
-                                    .child("Ausklappbarer Detailbereich"),
+                                    .child("Detail Drawer"),
                             )
                             .child(self.seg_button(
                                 "btn-gallery-motion-demo",
                                 if self.drawer_expanded {
-                                    "Zuklappen"
+                                    "Collapse"
                                 } else {
-                                    "Aufklappen"
+                                    "Expand"
                                 },
                                 self.drawer_expanded,
                                 |this, _w, cx| {
@@ -515,12 +523,11 @@ impl GalleryFoundationView {
                     )
                     .child(
                         div()
-                            .text_size(self.theme.scaled(14.0))
+                            .px(self.theme.scaled(20.0))
+                            .pb(self.theme.scaled(18.0))
+                            .text_size(self.theme.scaled(15.0))
                             .text_color(p.on_surface_variant)
-                            .child(
-                                "Bei reduzierter Bewegung springt der Bereich sofort auf das Ziel, \
-                                 ohne Feder-Nachschwingen.",
-                            ),
+                            .child("Expanded content area"),
                     ),
             )
             .with_spring(
@@ -543,36 +550,36 @@ impl GalleryFoundationView {
             h_flex()
                 .w_full()
                 .justify_between()
-                .py(self.theme.scaled(6.0))
+                .py(self.theme.scaled(7.0))
                 .child(
                     div()
-                        .text_size(self.theme.scaled(14.0))
+                        .text_size(self.theme.scaled(15.0))
                         .text_color(p.on_surface_variant)
                         .child(k),
                 )
                 .child(
                     div()
                         .font_family(self.theme.mono_font_family.clone())
-                        .text_size(self.theme.scaled(14.0))
+                        .text_size(self.theme.scaled(14.5))
                         .text_color(p.on_surface)
                         .child(v),
                 )
         };
 
-        self.nested_surface(16.0, p.surface_container)
+        self.level1_card(20.0)
             .w_full()
-            .px(self.theme.scaled(20.0))
+            .px(self.theme.scaled(22.0))
             .py(self.theme.scaled(12.0))
             .child(
                 v_flex()
                     .w_full()
-                    .child(kv_row("Fenstermanager", wm_label.to_owned()))
+                    .child(kv_row("Window Manager", wm_label.to_owned()))
                     .child(kv_row(
-                        "Fensterrahmen",
+                        "Window Chrome",
                         self.theme.window_chrome.label().to_owned(),
                     ))
                     .child(kv_row(
-                        "Basisschrift",
+                        "Root Font",
                         format!("{:.1} px", f32::from(self.theme.root_font_size())),
                     ))
                     .child(kv_row("Backdrop", self.theme.backdrop.label().to_owned())),
@@ -583,30 +590,26 @@ impl GalleryFoundationView {
         v_flex()
             .w_full()
             .gap(self.theme.scaled(28.0))
-            .child(self.section_header(
-                "Bewegung",
-                "Lebendige Feder-Physik für direkte Interaktionen und sofortiger Rückfall bei \
-                 reduzierter Bewegung.",
-            ))
+            .child(self.section_title("Motion"))
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Gleitender Auswahl-Indikator"))
+                    .child(self.subheading("Segmented Indicator"))
                     .child(self.render_spring_slider(cx)),
             )
             .child(
                 v_flex()
                     .w_full()
                     .gap(self.theme.scaled(14.0))
-                    .child(self.subheading("Flächen-Übergang"))
+                    .child(self.subheading("Expandable Panel"))
                     .child(self.render_spring_drawer(cx)),
             )
             .child(
                 v_flex()
                     .w_full()
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Umgebung"))
+                    .gap(self.theme.scaled(14.0))
+                    .child(self.subheading("Environment"))
                     .child(self.render_environment_card()),
             )
     }

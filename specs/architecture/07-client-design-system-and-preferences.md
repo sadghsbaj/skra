@@ -61,16 +61,20 @@ Auf Android muss die `Activity` schon im allerersten Frame (Splash, Edge-to-Edge
 
 ## 2c. Desktop-Designkultur & verbindliche Haptik-Regeln
 
-Verbindliche Stil- und Interaktionsregeln für alle Desktop-Ansichten (`apps/desktop`):
-- **Kein `cursor_pointer` auf App-Controls:** Buttons, Toggles, Sidebar-Einträge, Tabs, Chips, Menüs und Tabellenzeilen nutzen konsequent den nativen **Standard-Pfeilcursor (`Arrow`)** — wie in nativen Desktop-Apps (macOS/Windows/Zed/Linear). Spezielle Cursor gibt es gezielt nur bei echtem Drag/Resize (`grab`/`ew-resize`), Textfeldern (`IBeam`) und externen Web-Links.
-- **Angenehme Desktop-Grundgröße bei `100 %`:** Keine winzigen `11–12 px`-Controls. Standard-Desktop-Skala bei `100 %`: Body `15 px`, Controls/Buttons/Sidebar/Labels `14 px`, Monospace/Zahlen `14 px`, Section-Headings `17–18 px`, Page-Titles `24 px`, ruhige Captions frühestens `13 px`.
-- **Light- vs. Dark-Flächen-Tiefenmodell:**
-  - **Light Mode:** Sanfter neutraler Hellgrau-Canvas (`surface`) + **reinweiße Floating-Inseln** (`#FFFFFF`) mit weichem Schatten und hauchdünner Außenkante.
-  - **Dark Mode:** Tiefer Graphite-Canvas (`surface`) + klar abgesetzte Floating-Inseln mit subtiler **1-px-Top-Lichtkante** (GPU-Inset-Highlight statt grauer Trennlinien).
-  - **High Contrast:** Klare WCAG-AAA-Rahmen (`outline`), 100 % opake Flächen.
-- **Echte Super-Ellipsen (`|x|^n + |y|^n = 1`):** Alle Inseln, Cards, Buttons und Badges nutzen echte mathematische Super-Ellipsen (`n ≈ 4.6`, 10–18 px Radien) statt flacher Kreisbogen-Approximationen.
-- **Neutrale Badges statt bunter Soft-Kästen:** Status-Badges nutzen standardmäßig eine **neutrale Fläche + klaren farbigen Indikator-Punkt oder farbiges Icon** (moderne, satte OKLCH-Farben), keine matschigen pastelligen Soft-Hintergründe. Farbige Flächen bleiben gezielten Akzenten (Charts, Pulse-Effekte, ausgewählte Tags) vorbehalten.
-- **Kein ASCII-/Middot-Rauschen:** Niemals technische Metadaten mit `·`-Punkten aneinanderketten (`A · B · C`) und keine internen Milestone-/Debug-Labels im UI. Klare Abstände und ruhige Typografie statt Trennzeichen.
+Verbindliche Stil- und Interaktionsregeln für alle Desktop-Ansichten (`apps/desktop`, inkl. Design Lab):
+- **Sprache & Text-Disziplin:** Alle UI-Labels, Demo-Daten und Komponenten-Ansichten sind konsequent auf **Englisch** (nur der Entwickler-Chat ist Deutsch). Keine unnötigen Erklär-Absätze, kein ASCII-/Middot-Rauschen (`·`), keine internen Milestone-/Debug-Labels (`M5.1`) in der Oberfläche.
+- **Kein `cursor_pointer` auf App-Controls:** Buttons, Toggles, Sidebar-Einträge, Tabs, Chips, Menüs und Tabellenzeilen nutzen konsequent den nativen **Standard-Pfeilcursor (`Arrow`)**. Spezielle Cursor gibt es gezielt nur bei Drag/Resize (`grab`/`ew-resize`), Textfeldern (`IBeam`) und externen Web-Links.
+- **Komfortable Desktop-Grundgröße bei `100 %`:** Body **`16 px`** (wie klassischer Desktop-Web-Standard), Section-Headings **`18 px`**, Page-Titles **`26 px`**, Controls/Labels/Mono **`14.5–15 px`**, ruhige Captions frühestens **`13.5 px`**.
+- **Super-Ellipsen-Geometrie (`|u|^n + |v|^n = 1`, `n = 4.0`) & konzentrische Radien:** Weil Super-Ellipsen optisch kantiger wirken als einfache Kreisbögen, liegen die Radien bewusst großzügiger und konzentrisch abgestuft: **Controls `14 px`** (Segmented-Track `15–16 px`, Thumb `12 px`), **Cards `20 px`**, **Islands `24 px`**.
+- **Saubere Light- vs. Dark-Flächen-Tiefe (kein Rahmen-Müll!):**
+  - **Light Mode:** Ruhiger neutraler Hellgrau-Canvas (`surface`); der Main-Arbeitsbereich liegt direkt auf diesem Canvas (kein überdimensionierter weißer Kasten drumherum). **Weiße Floating-Karten & Sidebar (`#FFFFFF`)** tragen einen weichen, dezenten Außen-Schatten (Tailwind `shadow-sm`-Charakter) und **keinen Rahmen** (im Standard-Kontrast). Eingebettete Elemente *auf* weißen Karten tragen **weder Rahmen noch Schatten**, sondern trennen sich rein über einen flachen neutralen/transluzenten Ton (`rgba(0,0,0,0.045)`).
+  - **Dark Mode:** Tiefer Graphite-Canvas (`surface`). **Nur Ebene 1** (primäre Karten & Sidebar direkt auf dem Canvas) erhält eine weich auslaufende **Top-Lichtkante** (1-px-Inset-Highlight oben, das über die Schultern sanft ~28 % die Seiten hinunter auf 0 % ausblendet — kein harter Schnitt an den Ecken, kein unterer Rand). **Ebene 2+** (eingebettete Container, Segmented Controls, Badges) erhält **keine Lichtkante und keinen Rahmen**, sondern trennt sich über flache, leicht hellere transluzente Dark-Töne (`rgba(255,255,255,0.045–0.12)`).
+  - **High Contrast:** Explizite WCAG-AAA-Rahmen (`outline`), 100 % opake Flächen.
+- **Aktive Zustände & Akzent-Disziplin:**
+  - **Segmented Controls, Tabs & Sidebar-Auswahl:** Ruhiger **neutraler Soft-Ton** (kein harter Inverted-Kontrastblock) — Text behält dieselbe Polarität, was bei gleitenden Spring-Indikatoren zugleich jedes Kontrast-Flashing eliminiert.
+  - **Neutral Inverted (`primary`):** Gezielt reserviert für **Primary Action Buttons (CTAs)**.
+- **Neutrale Badges & kultivierte OKLCH-Farben:** Status-Badges nutzen neutrale Flächen + farbigen Indikator-Punkt (`9 px`), keine matschigen farbigen Soft-Hintergründe. Die 8-Farben-Datenpalette enthält sowohl ein klares modernes **Blue** als auch ein echtes violettstichiges **Indigo** (plus Emerald, Amber, Rose, Violet, Cyan, Slate). Im **Light Mode** bleiben Farben kultiviert und modern (gedämpftere Chroma statt greller Bootstrap-Sättigung).
+- **Window-Backdrop-Trennung:** `Solid` = komplett opak; `Sidebar` = **nur** der Sidebar-Slot ist translucent (Arbeitsbereich bleibt 100 % opak); `Window` = gesamtes Fenster leicht translucent.
 
 ---
 

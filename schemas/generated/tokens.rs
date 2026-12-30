@@ -4,25 +4,25 @@
 
 pub mod colors {
     pub mod light {
-        pub const ERROR: u32 = 0x00D7_1B3D;
-        pub const ERROR_CONTAINER: u32 = 0x00FF_E4E3;
+        pub const ERROR: u32 = 0x00C6_4D5C;
+        pub const ERROR_CONTAINER: u32 = 0x00FF_E7E8;
         pub const INVERSE_ON_SURFACE: u32 = 0x00F4_F3F1;
         pub const INVERSE_PRIMARY: u32 = 0x00F4_F3F1;
         pub const INVERSE_SURFACE: u32 = 0x0017_181B;
         pub const ON_ERROR: u32 = 0x00FF_FFFF;
-        pub const ON_ERROR_CONTAINER: u32 = 0x0057_0111;
+        pub const ON_ERROR_CONTAINER: u32 = 0x0052_151E;
         pub const ON_PRIMARY: u32 = 0x00FC_FCFA;
         pub const ON_PRIMARY_CONTAINER: u32 = 0x000D_0E11;
         pub const ON_SECONDARY: u32 = 0x00FC_FCFA;
         pub const ON_SECONDARY_CONTAINER: u32 = 0x0019_1B1D;
         pub const ON_SUCCESS: u32 = 0x00FF_FFFF;
-        pub const ON_SUCCESS_CONTAINER: u32 = 0x0000_2715;
+        pub const ON_SUCCESS_CONTAINER: u32 = 0x0000_2C1A;
         pub const ON_SURFACE: u32 = 0x0012_1315;
         pub const ON_SURFACE_VARIANT: u32 = 0x0057_595E;
         pub const ON_TERTIARY: u32 = 0x00FF_FFFF;
-        pub const ON_TERTIARY_CONTAINER: u32 = 0x000B_1F51;
+        pub const ON_TERTIARY_CONTAINER: u32 = 0x0006_2A4C;
         pub const ON_WARNING: u32 = 0x00FF_FFFF;
-        pub const ON_WARNING_CONTAINER: u32 = 0x0042_2200;
+        pub const ON_WARNING_CONTAINER: u32 = 0x0046_2900;
         pub const OUTLINE: u32 = 0x0084_868B;
         pub const OUTLINE_VARIANT: u32 = 0x00D7_D9DC;
         pub const PRIMARY: u32 = 0x0012_1315;
@@ -30,8 +30,8 @@ pub mod colors {
         pub const SCRIM: u32 = 0x0000_0000;
         pub const SECONDARY: u32 = 0x004E_5054;
         pub const SECONDARY_CONTAINER: u32 = 0x00EB_EDEF;
-        pub const SUCCESS: u32 = 0x0000_8B56;
-        pub const SUCCESS_CONTAINER: u32 = 0x00D7_F3E2;
+        pub const SUCCESS: u32 = 0x0014_8F5F;
+        pub const SUCCESS_CONTAINER: u32 = 0x00DF_F3E7;
         pub const SURFACE: u32 = 0x00EF_F0F2;
         pub const SURFACE_BRIGHT: u32 = 0x00FF_FFFF;
         pub const SURFACE_CONTAINER: u32 = 0x00F3_F4F6;
@@ -40,10 +40,10 @@ pub mod colors {
         pub const SURFACE_CONTAINER_LOW: u32 = 0x00FF_FFFF;
         pub const SURFACE_CONTAINER_LOWEST: u32 = 0x00FF_FFFF;
         pub const SURFACE_DIM: u32 = 0x00E1_E3E6;
-        pub const TERTIARY: u32 = 0x002D_63E8;
-        pub const TERTIARY_CONTAINER: u32 = 0x00DF_EAFF;
-        pub const WARNING: u32 = 0x00C7_7C00;
-        pub const WARNING_CONTAINER: u32 = 0x00FE_E9CF;
+        pub const TERTIARY: u32 = 0x002B_7BCB;
+        pub const TERTIARY_CONTAINER: u32 = 0x00E2_EEFD;
+        pub const WARNING: u32 = 0x00C2_8623;
+        pub const WARNING_CONTAINER: u32 = 0x00FA_ECD9;
     }
 
     pub mod dark {
@@ -62,8 +62,8 @@ pub mod colors {
         pub const ON_SUCCESS_CONTAINER: u32 = 0x00CF_F4DD;
         pub const ON_SURFACE: u32 = 0x00EF_EEEC;
         pub const ON_SURFACE_VARIANT: u32 = 0x009C_9EA3;
-        pub const ON_TERTIARY: u32 = 0x0004_0C20;
-        pub const ON_TERTIARY_CONTAINER: u32 = 0x00DA_E7FF;
+        pub const ON_TERTIARY: u32 = 0x0000_0E20;
+        pub const ON_TERTIARY_CONTAINER: u32 = 0x00D4_E9FF;
         pub const ON_WARNING: u32 = 0x0023_1200;
         pub const ON_WARNING_CONTAINER: u32 = 0x00FF_E9CC;
         pub const OUTLINE: u32 = 0x0067_696E;
@@ -83,8 +83,8 @@ pub mod colors {
         pub const SURFACE_CONTAINER_LOW: u32 = 0x0013_1417;
         pub const SURFACE_CONTAINER_LOWEST: u32 = 0x0005_0506;
         pub const SURFACE_DIM: u32 = 0x0005_0607;
-        pub const TERTIARY: u32 = 0x0071_9EFF;
-        pub const TERTIARY_CONTAINER: u32 = 0x001A_2A4B;
+        pub const TERTIARY: u32 = 0x004D_A8FF;
+        pub const TERTIARY_CONTAINER: u32 = 0x000E_2D4A;
         pub const WARNING: u32 = 0x00FD_B01C;
         pub const WARNING_CONTAINER: u32 = 0x004C_2E00;
     }
@@ -176,25 +176,25 @@ pub mod colors {
     }
 
     pub const CHART_SERIES_LIGHT: [u32; 8] = [
-        0x002C_5CE5,
-        0x0000_8754,
-        0x00C3_7900,
-        0x00D5_1741,
-        0x0080_47D3,
-        0x0000_818B,
-        0x00C0_3893,
-        0x0056_6577,
+        0x0025_7ECC,
+        0x0060_6BC9,
+        0x0017_9060,
+        0x00C4_8725,
+        0x00C7_5263,
+        0x008D_62BD,
+        0x0000_909A,
+        0x0067_717F,
     ];
 
     pub const CHART_SERIES_DARK: [u32; 8] = [
-        0x0067_94FF,
-        0x0013_D185,
-        0x00FD_B01C,
-        0x00FF_596B,
-        0x00AE_81FF,
-        0x0000_CCDA,
-        0x00F1_6EC1,
-        0x0098_A6B8,
+        0x004D_A8FF,
+        0x007C_89FF,
+        0x002D_CE8C,
+        0x00F8_B032,
+        0x00FC_6476,
+        0x00BA_80FB,
+        0x0000_CAD9,
+        0x009A_A6B5,
     ];
 }
 
@@ -202,9 +202,9 @@ pub mod density_desktop {
     pub const BORDER_WIDTH_DP: f32 = 1.0;
     pub const CARD_PADDING_DP: f32 = 16.0;
     pub const CONTROL_HEIGHT_DP: f32 = 34.0;
-    pub const CONTROL_RADIUS_DP: f32 = 10.0;
+    pub const CONTROL_RADIUS_DP: f32 = 14.0;
     pub const HEADER_HEIGHT_DP: f32 = 38.0;
-    pub const PANEL_RADIUS_DP: f32 = 14.0;
+    pub const PANEL_RADIUS_DP: f32 = 20.0;
     pub const ROW_HEIGHT_DP: f32 = 36.0;
     pub const SIDEBAR_WIDTH_DP: f32 = 236.0;
 }

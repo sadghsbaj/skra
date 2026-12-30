@@ -1,13 +1,20 @@
 //! Focused, calm Skra Design Lab (`skra-desktop-gallery`).
 //!
-//! Layout structure:
-//! - Left floating sidebar island to switch cleanly between design sections (and future
-//!   component workbenches).
-//! - Fixed top global control strip (Light/Dark, Contrast, Scale, Motion, Backdrop) active
-//!   across every section.
-//! - Scrollable main island with generous whitespace, comfortable desktop typography (`14–15 px`
-//!   at 100%), native default arrow cursor (no `cursor_pointer`), true mathematical super-ellipses
-//!   with 1-px Dark-Mode Lichtkante & Light-Mode floating shadows, and neutral dot-badges.
+//! Layout & design culture:
+//! - 100% English UI, minimal labels, zero explanatory prose paragraphs, zero ASCII/middot noise.
+//! - Native default arrow cursor on all desktop controls (zero `cursor_pointer`).
+//! - Comfortable 16 px desktop body scale and smooth concentric `n = 4.0` super-ellipses
+//!   (`14 px` controls, `20 px` cards, `24 px` islands).
+//! - Clean Light vs. Dark depth model:
+//!   - Light Mode: content rests directly on the neutral light canvas; white floating cards and
+//!     sidebar carry a soft Tailwind `shadow-sm` drop shadow and zero borders; nested surfaces
+//!     use flat translucent neutral fills with zero borders or shadows.
+//!   - Dark Mode: only Level-1 islands/cards directly on the dark canvas carry a smooth-fading
+//!     top-to-side Lichtkante; Level-2+ nested surfaces use flat translucent neutral fills with
+//!     zero Lichtkante or borders.
+//! - Segmented controls and sidebar items use calm soft-neutral active pills (keeping text
+//!   polarity consistent so sliding spring animations never flash); Neutral Inverted (`primary`)
+//!   is reserved for primary CTA buttons.
 
 use std::path::PathBuf;
 
@@ -29,12 +36,12 @@ use crate::theme::squircle::{SquircleStyle, squircle_box};
 /// Selectable sections in the Design Lab sidebar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LabSection {
-    /// Floating surfaces, depth hierarchy, super-ellipse shoulders, and Lichtkante.
+    /// Floating surfaces, depth hierarchy, and concentric super-ellipse radii.
     #[default]
     Surfaces,
     /// Inter UI scale & JetBrains Mono tabular numeric alignment.
     Typography,
-    /// Neutral Inverted core, neutral dot status badges, and modern 8-color chart palette.
+    /// Neutral dot status badges and modern 8-color OKLCH chart palette.
     Colors,
     /// Live tactile spring physics demos & OS environment readout.
     Motion,
@@ -44,14 +51,14 @@ impl LabSection {
     /// Ordered navigation tabs shown in the Lab sidebar.
     pub const ALL: [Self; 4] = [Self::Surfaces, Self::Typography, Self::Colors, Self::Motion];
 
-    /// German display label shown in the sidebar.
+    /// English display label shown in the sidebar.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Surfaces => "Flächen",
-            Self::Typography => "Typografie",
-            Self::Colors => "Farben",
-            Self::Motion => "Bewegung",
+            Self::Surfaces => "Surfaces",
+            Self::Typography => "Typography",
+            Self::Colors => "Colors",
+            Self::Motion => "Motion",
         }
     }
 
@@ -203,40 +210,69 @@ impl GalleryFoundationView {
         cx.notify();
     }
 
-    /// Builds a primary floating squircle island with Dark-Mode 1-px top Lichtkante, Light-Mode
-    /// soft shadow + subtle hairline, or crisp WCAG AAA borders in High Contrast.
-    pub(crate) fn floating_island(&self, radius_px: f32, fill: Hsla) -> Div {
+    /// Level-1 primary floating card or island sitting directly on the app canvas.
+    ///
+    /// - Light Mode (Standard): pure white fill + soft Tailwind `shadow-sm` drop shadow, **no border**.
+    /// - Dark Mode (Standard): stepped graphite fill + smooth-fading top-to-side Lichtkante, **no border**.
+    /// - High Contrast: explicit `1.5 px` WCAG AAA outline border.
+    pub(crate) fn level1_card(&self, radius_px: f32) -> Div {
+        let p = self.theme.palette;
+        let fill = match self.theme.backdrop {
+            WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
+                p.surface_container_low.opacity(0.86)
+            }
+            _ => p.surface_container_low,
+        };
+        self.level1_surface_with_fill(radius_px, fill)
+    }
+
+    pub(crate) fn level1_surface_with_fill(&self, radius_px: f32, fill: Hsla) -> Div {
         let mut style = SquircleStyle::filled(self.theme.scaled(radius_px), fill);
         if self.theme.is_high_contrast {
             style = style.with_border(self.theme.palette.outline, px(1.5));
         } else if self.theme.is_dark {
-            style = style
-                .with_border(hsla(0.0, 0.0, 1.0, 0.045), px(1.0))
-                .with_top_highlight(hsla(0.0, 0.0, 1.0, 0.095));
+            style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.11));
         } else {
-            style = style
-                .with_shadow(hsla(0.0, 0.0, 0.0, 0.06))
-                .with_border(hsla(0.0, 0.0, 0.0, 0.065), px(1.0));
+            style = style.with_shadow(hsla(0.0, 0.0, 0.0, 0.075));
         }
         squircle_box(style)
     }
 
-    /// Builds a recessed or nested squircle card inside a floating island.
-    pub(crate) fn nested_surface(&self, radius_px: f32, fill: Hsla) -> Div {
+    /// Level-2+ nested surface inside a Level-1 card.
+    ///
+    /// Uses flat translucent neutral tints so it adapts cleanly to any parent surface without
+    /// borders, shadows, or stacked Lichtkanten (High Contrast adds a clean `1 px` outline).
+    pub(crate) fn level2_surface(&self, radius_px: f32) -> Div {
+        let p = self.theme.palette;
+        let fill = if self.theme.is_high_contrast {
+            p.surface_container
+        } else if self.theme.is_dark {
+            hsla(0.0, 0.0, 1.0, 0.048)
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.042)
+        };
         let mut style = SquircleStyle::filled(self.theme.scaled(radius_px), fill);
         if self.theme.is_high_contrast {
-            style = style.with_border(self.theme.palette.outline, px(1.25));
-        } else if self.theme.is_dark {
-            style = style
-                .with_border(hsla(0.0, 0.0, 1.0, 0.04), px(1.0))
-                .with_top_highlight(hsla(0.0, 0.0, 1.0, 0.07));
-        } else {
-            style = style.with_border(hsla(0.0, 0.0, 0.0, 0.055), px(1.0));
+            style = style.with_border(p.outline, px(1.0));
         }
         squircle_box(style)
     }
 
-    /// Segmented control pill (strictly default desktop arrow cursor — NO `cursor_pointer`).
+    /// Calm soft-neutral active pill style for segmented controls and toggles (zero inverted glare).
+    pub(crate) fn soft_pill_style(&self, radius_px: f32) -> SquircleStyle {
+        let p = self.theme.palette;
+        let radius = self.theme.scaled(radius_px);
+        if self.theme.is_high_contrast {
+            SquircleStyle::filled(radius, p.surface_container_highest)
+                .with_border(p.outline, px(1.25))
+        } else if self.theme.is_dark {
+            SquircleStyle::filled(radius, hsla(0.0, 0.0, 1.0, 0.12))
+        } else {
+            SquircleStyle::filled(radius, p.surface_bright).with_shadow(hsla(0.0, 0.0, 0.0, 0.08))
+        }
+    }
+
+    /// Segmented control option (native default arrow cursor, calm neutral active pill).
     pub(crate) fn seg_button(
         &self,
         id: &'static str,
@@ -246,27 +282,23 @@ impl GalleryFoundationView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.theme.palette;
-        let fill = if active {
-            p.primary
+        let style = if active {
+            self.soft_pill_style(11.0)
         } else {
-            hsla(0.0, 0.0, 0.0, 0.0)
+            SquircleStyle::filled(self.theme.scaled(11.0), hsla(0.0, 0.0, 0.0, 0.0))
         };
         let fg = if active {
-            p.on_primary
+            p.on_surface
         } else {
             p.on_surface_variant
         };
-        let mut style = SquircleStyle::filled(self.theme.scaled(9.0), fill);
-        if active && self.theme.is_high_contrast {
-            style = style.with_border(p.primary, px(1.0));
-        }
 
         squircle_box(style)
             .id(id)
             .px(self.theme.scaled(12.0))
             .py(self.theme.scaled(6.0))
             .text_color(fg)
-            .text_size(self.theme.scaled(13.5))
+            .text_size(self.theme.scaled(14.0))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
@@ -277,16 +309,11 @@ impl GalleryFoundationView {
     }
 
     fn seg_track(&self) -> Div {
-        let p = self.theme.palette;
-        let mut style = SquircleStyle::filled(self.theme.scaled(11.0), p.surface_container);
-        if self.theme.is_high_contrast {
-            style = style.with_border(p.outline, px(1.0));
-        }
-        squircle_box(style)
+        self.level2_surface(14.0)
             .flex()
             .flex_row()
             .items_center()
-            .p(self.theme.scaled(3.0))
+            .p(self.theme.scaled(3.5))
             .gap(self.theme.scaled(2.0))
     }
 
@@ -305,25 +332,22 @@ impl GalleryFoundationView {
                     .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
-                    .text_size(self.theme.scaled(13.0))
+                    .text_size(self.theme.scaled(13.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.on_surface_variant)
                     .child("Skra Design Lab"),
             )
             .child(
-                squircle_box(SquircleStyle::filled(
-                    self.theme.scaled(8.0),
-                    p.surface_container,
-                ))
-                .id("btn-gallery-close")
-                .px(self.theme.scaled(10.0))
-                .py(self.theme.scaled(3.0))
-                .text_size(self.theme.scaled(14.0))
-                .text_color(p.on_surface_variant)
-                .on_click(cx.listener(|_this, _, window, _cx| {
-                    window.remove_window();
-                }))
-                .child("×"),
+                self.level2_surface(10.0)
+                    .id("btn-gallery-close")
+                    .px(self.theme.scaled(10.0))
+                    .py(self.theme.scaled(3.0))
+                    .text_size(self.theme.scaled(14.0))
+                    .text_color(p.on_surface_variant)
+                    .on_click(cx.listener(|_this, _, window, _cx| {
+                        window.remove_window();
+                    }))
+                    .child("×"),
             )
     }
 
@@ -332,10 +356,12 @@ impl GalleryFoundationView {
         let nav_items = LabSection::ALL.into_iter().map(|section| {
             let active = self.active_section == section;
             let fill = if active {
-                if self.theme.is_dark {
-                    p.surface_container_high
+                if self.theme.is_high_contrast {
+                    p.surface_container_highest
+                } else if self.theme.is_dark {
+                    hsla(0.0, 0.0, 1.0, 0.095)
                 } else {
-                    p.surface_container
+                    hsla(0.0, 0.0, 0.0, 0.055)
                 }
             } else {
                 hsla(0.0, 0.0, 0.0, 0.0)
@@ -345,11 +371,9 @@ impl GalleryFoundationView {
             } else {
                 p.on_surface_variant
             };
-            let mut style = SquircleStyle::filled(self.theme.scaled(10.0), fill);
+            let mut style = SquircleStyle::filled(self.theme.scaled(14.0), fill);
             if active && self.theme.is_high_contrast {
                 style = style.with_border(p.outline, px(1.0));
-            } else if active && self.theme.is_dark {
-                style = style.with_top_highlight(hsla(0.0, 0.0, 1.0, 0.08));
             }
 
             squircle_box(style)
@@ -357,7 +381,7 @@ impl GalleryFoundationView {
                 .w_full()
                 .px(self.theme.scaled(14.0))
                 .py(self.theme.scaled(10.0))
-                .text_size(self.theme.scaled(14.5))
+                .text_size(self.theme.scaled(15.0))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -371,13 +395,16 @@ impl GalleryFoundationView {
         });
 
         let sidebar_fill = match self.theme.backdrop {
-            WindowBackdropPref::Sidebar | WindowBackdropPref::FullWindow => {
-                p.surface_container_low.opacity(0.82)
+            WindowBackdropPref::Sidebar if !self.theme.is_high_contrast => {
+                p.surface_container_low.opacity(0.66)
             }
-            WindowBackdropPref::Solid => p.surface_container_low,
+            WindowBackdropPref::FullWindow if !self.theme.is_high_contrast => {
+                p.surface_container_low.opacity(0.84)
+            }
+            _ => p.surface_container_low,
         };
 
-        self.floating_island(18.0, sidebar_fill)
+        self.level1_surface_with_fill(24.0, sidebar_fill)
             .w(self.theme.scaled(228.0))
             .flex_shrink_0()
             .h_full()
@@ -394,14 +421,14 @@ impl GalleryFoundationView {
                             .gap(self.theme.scaled(2.0))
                             .child(
                                 div()
-                                    .text_size(self.theme.scaled(17.0))
+                                    .text_size(self.theme.scaled(18.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.on_surface)
                                     .child("Skra"),
                             )
                             .child(
                                 div()
-                                    .text_size(self.theme.scaled(13.0))
+                                    .text_size(self.theme.scaled(13.5))
                                     .text_color(p.on_surface_variant)
                                     .child("Design Lab"),
                             ),
@@ -435,7 +462,7 @@ impl GalleryFoundationView {
             .gap(self.theme.scaled(8.0))
             .child(
                 div()
-                    .text_size(self.theme.scaled(13.0))
+                    .text_size(self.theme.scaled(13.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(self.theme.palette.on_surface_variant)
                     .child(title),
@@ -447,14 +474,14 @@ impl GalleryFoundationView {
         self.seg_track()
             .child(self.seg_button(
                 "btn-gallery-light",
-                "Hell",
+                "Light",
                 !self.theme.is_dark,
                 |this, w, cx| this.set_appearance(AppearancePref::Light, w, cx),
                 cx,
             ))
             .child(self.seg_button(
                 "btn-gallery-dark",
-                "Dunkel",
+                "Dark",
                 self.theme.is_dark,
                 |this, w, cx| this.set_appearance(AppearancePref::Dark, w, cx),
                 cx,
@@ -472,7 +499,7 @@ impl GalleryFoundationView {
             ))
             .child(self.seg_button(
                 "btn-gallery-contrast-hc",
-                "Hoch",
+                "High",
                 self.theme.is_high_contrast,
                 |this, w, cx| this.set_contrast(ContrastPref::High, w, cx),
                 cx,
@@ -483,28 +510,28 @@ impl GalleryFoundationView {
         self.seg_track()
             .child(self.seg_button(
                 "btn-gallery-scale-85",
-                "85 %",
+                "85%",
                 self.prefs.ui_scale == UiScale::Pct85,
                 |this, w, cx| this.set_scale(UiScale::Pct85, w, cx),
                 cx,
             ))
             .child(self.seg_button(
                 "btn-gallery-scale-100",
-                "100 %",
+                "100%",
                 matches!(self.prefs.ui_scale, UiScale::System | UiScale::Pct100),
                 |this, w, cx| this.set_scale(UiScale::Pct100, w, cx),
                 cx,
             ))
             .child(self.seg_button(
                 "btn-gallery-scale-110",
-                "110 %",
+                "110%",
                 self.prefs.ui_scale == UiScale::Pct110,
                 |this, w, cx| this.set_scale(UiScale::Pct110, w, cx),
                 cx,
             ))
             .child(self.seg_button(
                 "btn-gallery-scale-125",
-                "125 %",
+                "125%",
                 self.prefs.ui_scale == UiScale::Pct125,
                 |this, w, cx| this.set_scale(UiScale::Pct125, w, cx),
                 cx,
@@ -515,14 +542,14 @@ impl GalleryFoundationView {
         self.seg_track()
             .child(self.seg_button(
                 "btn-gallery-motion-full",
-                "Voll",
+                "Full",
                 !self.theme.reduced_motion,
                 |this, w, cx| this.set_motion(MotionPref::Full, w, cx),
                 cx,
             ))
             .child(self.seg_button(
                 "btn-gallery-motion-reduced",
-                "Reduziert",
+                "Reduced",
                 self.theme.reduced_motion,
                 |this, w, cx| this.set_motion(MotionPref::Reduced, w, cx),
                 cx,
@@ -547,7 +574,7 @@ impl GalleryFoundationView {
             ))
             .child(self.seg_button(
                 "btn-gallery-backdrop-full",
-                "Fenster",
+                "Window",
                 self.theme.backdrop == WindowBackdropPref::FullWindow,
                 |this, w, cx| this.set_backdrop(WindowBackdropPref::FullWindow, w, cx),
                 cx,
@@ -555,8 +582,7 @@ impl GalleryFoundationView {
     }
 
     fn render_global_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.theme.palette;
-        self.floating_island(16.0, p.surface_container_low)
+        self.level1_card(20.0)
             .w_full()
             .px(self.theme.scaled(18.0))
             .py(self.theme.scaled(12.0))
@@ -567,9 +593,9 @@ impl GalleryFoundationView {
                     .items_center()
                     .gap_x(self.theme.scaled(20.0))
                     .gap_y(self.theme.scaled(10.0))
-                    .child(self.control_block("Modus", self.render_mode_track(cx)))
-                    .child(self.control_block("Kontrast", self.render_contrast_track(cx)))
-                    .child(self.control_block("Skala", self.render_scale_track(cx)))
+                    .child(self.control_block("Mode", self.render_mode_track(cx)))
+                    .child(self.control_block("Contrast", self.render_contrast_track(cx)))
+                    .child(self.control_block("Scale", self.render_scale_track(cx)))
                     .child(self.control_block("Motion", self.render_motion_track(cx)))
                     .child(self.control_block("Backdrop", self.render_backdrop_track(cx))),
             )
@@ -579,45 +605,54 @@ impl GalleryFoundationView {
 impl Render for GalleryFoundationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.theme.palette;
-        let canvas_bg = match self.theme.backdrop {
+        // Distinct backdrop semantics:
+        // - Solid: opaque canvas everywhere.
+        // - Sidebar: translucent window behind the sidebar pane ONLY; workspace stays 100% opaque.
+        // - Window: translucent canvas across the entire window.
+        let root_bg = match self.theme.backdrop {
             WindowBackdropPref::Solid => p.surface,
-            WindowBackdropPref::Sidebar | WindowBackdropPref::FullWindow => p.surface.opacity(0.84),
+            WindowBackdropPref::Sidebar => hsla(0.0, 0.0, 0.0, 0.0),
+            WindowBackdropPref::FullWindow => p.surface.opacity(0.76),
+        };
+        let workspace_bg = match self.theme.backdrop {
+            WindowBackdropPref::Sidebar => p.surface,
+            WindowBackdropPref::Solid | WindowBackdropPref::FullWindow => hsla(0.0, 0.0, 0.0, 0.0),
         };
         let is_narrow = f32::from(window.viewport_size().width) < breakpoints::EXPANDED_MIN;
         let show_csd_bar = self.theme.window_chrome == ResolvedWindowChrome::Integrated;
 
-        let main_stage = self
-            .floating_island(18.0, p.surface_container_low)
+        let main_scroll = div()
+            .id("gallery-main-scroll")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
+            .overflow_y_scroll()
+            .px(self.theme.scaled(8.0))
+            .py(self.theme.scaled(8.0))
             .child(
-                div()
-                    .id("gallery-main-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .p(self.theme.scaled(28.0))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(self.theme.scaled(860.0))
-                            .gap(self.theme.scaled(28.0))
-                            .child(self.render_active_section(cx)),
-                    ),
+                v_flex()
+                    .w_full()
+                    .max_w(self.theme.scaled(840.0))
+                    .gap(self.theme.scaled(28.0))
+                    .pb(self.theme.scaled(24.0))
+                    .child(self.render_active_section(cx)),
             );
 
         let right_col = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .gap(self.theme.scaled(14.0))
+            .bg(workspace_bg)
+            .p(self.theme.scaled(16.0))
+            .gap(self.theme.scaled(18.0))
             .child(self.render_global_controls(cx))
-            .child(main_stage);
+            .child(main_scroll);
 
         let mut root = v_flex()
             .id("gallery-root")
             .size_full()
-            .bg(canvas_bg)
+            .bg(root_bg)
             .font_family(self.theme.ui_font_family.clone())
             .text_color(p.on_surface);
 
@@ -631,9 +666,13 @@ impl Render for GalleryFoundationView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(self.theme.scaled(14.0))
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.render_narrow_tabs(cx))
+                    .bg(workspace_bg)
+                    .child(
+                        div()
+                            .px(self.theme.scaled(16.0))
+                            .pt(self.theme.scaled(14.0))
+                            .child(self.render_narrow_tabs(cx)),
+                    )
                     .child(right_col),
             )
         } else {
@@ -642,9 +681,13 @@ impl Render for GalleryFoundationView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(self.theme.scaled(16.0))
-                    .gap(self.theme.scaled(16.0))
-                    .child(self.render_sidebar(cx))
+                    .child(
+                        div()
+                            .h_full()
+                            .py(self.theme.scaled(16.0))
+                            .pl(self.theme.scaled(16.0))
+                            .child(self.render_sidebar(cx)),
+                    )
                     .child(right_col),
             )
         }

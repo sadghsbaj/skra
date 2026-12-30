@@ -10,25 +10,25 @@ import androidx.compose.ui.unit.sp
 
 object SkraColors {
     object Light {
-        val Error: Color = Color(0xFFD71B3D)
-        val ErrorContainer: Color = Color(0xFFFFE4E3)
+        val Error: Color = Color(0xFFC64D5C)
+        val ErrorContainer: Color = Color(0xFFFFE7E8)
         val InverseOnSurface: Color = Color(0xFFF4F3F1)
         val InversePrimary: Color = Color(0xFFF4F3F1)
         val InverseSurface: Color = Color(0xFF17181B)
         val OnError: Color = Color(0xFFFFFFFF)
-        val OnErrorContainer: Color = Color(0xFF570111)
+        val OnErrorContainer: Color = Color(0xFF52151E)
         val OnPrimary: Color = Color(0xFFFCFCFA)
         val OnPrimaryContainer: Color = Color(0xFF0D0E11)
         val OnSecondary: Color = Color(0xFFFCFCFA)
         val OnSecondaryContainer: Color = Color(0xFF191B1D)
         val OnSuccess: Color = Color(0xFFFFFFFF)
-        val OnSuccessContainer: Color = Color(0xFF002715)
+        val OnSuccessContainer: Color = Color(0xFF002C1A)
         val OnSurface: Color = Color(0xFF121315)
         val OnSurfaceVariant: Color = Color(0xFF57595E)
         val OnTertiary: Color = Color(0xFFFFFFFF)
-        val OnTertiaryContainer: Color = Color(0xFF0B1F51)
+        val OnTertiaryContainer: Color = Color(0xFF062A4C)
         val OnWarning: Color = Color(0xFFFFFFFF)
-        val OnWarningContainer: Color = Color(0xFF422200)
+        val OnWarningContainer: Color = Color(0xFF462900)
         val Outline: Color = Color(0xFF84868B)
         val OutlineVariant: Color = Color(0xFFD7D9DC)
         val Primary: Color = Color(0xFF121315)
@@ -36,8 +36,8 @@ object SkraColors {
         val Scrim: Color = Color(0xFF000000)
         val Secondary: Color = Color(0xFF4E5054)
         val SecondaryContainer: Color = Color(0xFFEBEDEF)
-        val Success: Color = Color(0xFF008B56)
-        val SuccessContainer: Color = Color(0xFFD7F3E2)
+        val Success: Color = Color(0xFF148F5F)
+        val SuccessContainer: Color = Color(0xFFDFF3E7)
         val Surface: Color = Color(0xFFEFF0F2)
         val SurfaceBright: Color = Color(0xFFFFFFFF)
         val SurfaceContainer: Color = Color(0xFFF3F4F6)
@@ -46,10 +46,10 @@ object SkraColors {
         val SurfaceContainerLow: Color = Color(0xFFFFFFFF)
         val SurfaceContainerLowest: Color = Color(0xFFFFFFFF)
         val SurfaceDim: Color = Color(0xFFE1E3E6)
-        val Tertiary: Color = Color(0xFF2D63E8)
-        val TertiaryContainer: Color = Color(0xFFDFEAFF)
-        val Warning: Color = Color(0xFFC77C00)
-        val WarningContainer: Color = Color(0xFFFEE9CF)
+        val Tertiary: Color = Color(0xFF2B7BCB)
+        val TertiaryContainer: Color = Color(0xFFE2EEFD)
+        val Warning: Color = Color(0xFFC28623)
+        val WarningContainer: Color = Color(0xFFFAECD9)
     }
 
     object Dark {
@@ -68,8 +68,8 @@ object SkraColors {
         val OnSuccessContainer: Color = Color(0xFFCFF4DD)
         val OnSurface: Color = Color(0xFFEFEEEC)
         val OnSurfaceVariant: Color = Color(0xFF9C9EA3)
-        val OnTertiary: Color = Color(0xFF040C20)
-        val OnTertiaryContainer: Color = Color(0xFFDAE7FF)
+        val OnTertiary: Color = Color(0xFF000E20)
+        val OnTertiaryContainer: Color = Color(0xFFD4E9FF)
         val OnWarning: Color = Color(0xFF231200)
         val OnWarningContainer: Color = Color(0xFFFFE9CC)
         val Outline: Color = Color(0xFF67696E)
@@ -89,8 +89,8 @@ object SkraColors {
         val SurfaceContainerLow: Color = Color(0xFF131417)
         val SurfaceContainerLowest: Color = Color(0xFF050506)
         val SurfaceDim: Color = Color(0xFF050607)
-        val Tertiary: Color = Color(0xFF719EFF)
-        val TertiaryContainer: Color = Color(0xFF1A2A4B)
+        val Tertiary: Color = Color(0xFF4DA8FF)
+        val TertiaryContainer: Color = Color(0xFF0E2D4A)
         val Warning: Color = Color(0xFFFDB01C)
         val WarningContainer: Color = Color(0xFF4C2E00)
     }
@@ -182,25 +182,25 @@ object SkraColors {
     }
 
     val ChartSeriesLight: List<Color> = listOf(
-        Color(0xFF2C5CE5),
-        Color(0xFF008754),
-        Color(0xFFC37900),
-        Color(0xFFD51741),
-        Color(0xFF8047D3),
-        Color(0xFF00818B),
-        Color(0xFFC03893),
-        Color(0xFF566577)
+        Color(0xFF257ECC),
+        Color(0xFF606BC9),
+        Color(0xFF179060),
+        Color(0xFFC48725),
+        Color(0xFFC75263),
+        Color(0xFF8D62BD),
+        Color(0xFF00909A),
+        Color(0xFF67717F)
     )
 
     val ChartSeriesDark: List<Color> = listOf(
-        Color(0xFF6794FF),
-        Color(0xFF13D185),
-        Color(0xFFFDB01C),
-        Color(0xFFFF596B),
-        Color(0xFFAE81FF),
-        Color(0xFF00CCDA),
-        Color(0xFFF16EC1),
-        Color(0xFF98A6B8)
+        Color(0xFF4DA8FF),
+        Color(0xFF7C89FF),
+        Color(0xFF2DCE8C),
+        Color(0xFFF8B032),
+        Color(0xFFFC6476),
+        Color(0xFFBA80FB),
+        Color(0xFF00CAD9),
+        Color(0xFF9AA6B5)
     )
 }
 
@@ -208,9 +208,9 @@ object SkraDensityDesktop {
     val BorderWidthDp: Dp = 1.dp
     val CardPaddingDp: Dp = 16.dp
     val ControlHeightDp: Dp = 34.dp
-    val ControlRadiusDp: Dp = 10.dp
+    val ControlRadiusDp: Dp = 14.dp
     val HeaderHeightDp: Dp = 38.dp
-    val PanelRadiusDp: Dp = 14.dp
+    val PanelRadiusDp: Dp = 20.dp
     val RowHeightDp: Dp = 36.dp
     val SidebarWidthDp: Dp = 236.dp
 }
