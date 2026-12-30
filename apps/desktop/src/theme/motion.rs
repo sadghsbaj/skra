@@ -50,6 +50,18 @@ pub fn spatial_fast() -> SpringConfig {
     spring_from_token(motion::spatial::FAST)
 }
 
+/// Tactile, visibly lively spring (`stiffness = 300`, `damping_ratio = 0.68`) for interactive
+/// switches, sliding pill indicators, and drawer reveals where physical momentum should feel
+/// smooth and unmistakable (automatically bypassed when `cx.reduce_motion()` is active).
+#[must_use]
+pub fn spatial_expressive() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 300.0,
+        damping_ratio: 0.68,
+        duration_ms_fallback: 320,
+    })
+}
+
 /// Default effects spring (color, glow, subtle highlight pulse).
 #[must_use]
 pub fn effects_default() -> SpringConfig {

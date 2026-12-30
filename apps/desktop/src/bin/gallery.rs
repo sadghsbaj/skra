@@ -52,8 +52,8 @@ fn main() {
             let bounds = Bounds::centered(
                 None,
                 Size {
-                    width: px(1120.0),
-                    height: px(720.0),
+                    width: px(1240.0),
+                    height: px(800.0),
                 },
                 cx,
             );

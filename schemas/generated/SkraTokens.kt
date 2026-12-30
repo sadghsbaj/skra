@@ -10,89 +10,89 @@ import androidx.compose.ui.unit.sp
 
 object SkraColors {
     object Light {
-        val Error: Color = Color(0xFFB51F1F)
-        val ErrorContainer: Color = Color(0xFFFFDDDA)
-        val InverseOnSurface: Color = Color(0xFFF3F2EF)
-        val InversePrimary: Color = Color(0xFFEEEDEA)
-        val InverseSurface: Color = Color(0xFF1E1F22)
+        val Error: Color = Color(0xFFD71B3D)
+        val ErrorContainer: Color = Color(0xFFFFE4E3)
+        val InverseOnSurface: Color = Color(0xFFF4F3F1)
+        val InversePrimary: Color = Color(0xFFF4F3F1)
+        val InverseSurface: Color = Color(0xFF17181B)
         val OnError: Color = Color(0xFFFFFFFF)
-        val OnErrorContainer: Color = Color(0xFF470003)
-        val OnPrimary: Color = Color(0xFFFBFAF9)
-        val OnPrimaryContainer: Color = Color(0xFF101214)
-        val OnSecondary: Color = Color(0xFFFBFAF9)
-        val OnSecondaryContainer: Color = Color(0xFF1B1D20)
+        val OnErrorContainer: Color = Color(0xFF570111)
+        val OnPrimary: Color = Color(0xFFFCFCFA)
+        val OnPrimaryContainer: Color = Color(0xFF0D0E11)
+        val OnSecondary: Color = Color(0xFFFCFCFA)
+        val OnSecondaryContainer: Color = Color(0xFF191B1D)
         val OnSuccess: Color = Color(0xFFFFFFFF)
-        val OnSuccessContainer: Color = Color(0xFF002410)
-        val OnSurface: Color = Color(0xFF131518)
-        val OnSurfaceVariant: Color = Color(0xFF505357)
+        val OnSuccessContainer: Color = Color(0xFF002715)
+        val OnSurface: Color = Color(0xFF121315)
+        val OnSurfaceVariant: Color = Color(0xFF57595E)
         val OnTertiary: Color = Color(0xFFFFFFFF)
-        val OnTertiaryContainer: Color = Color(0xFF0B2039)
+        val OnTertiaryContainer: Color = Color(0xFF0B1F51)
         val OnWarning: Color = Color(0xFFFFFFFF)
-        val OnWarningContainer: Color = Color(0xFF381C00)
-        val Outline: Color = Color(0xFF787A7F)
-        val OutlineVariant: Color = Color(0xFFD0D3D7)
-        val Primary: Color = Color(0xFF16171A)
-        val PrimaryContainer: Color = Color(0xFFE4E5E8)
+        val OnWarningContainer: Color = Color(0xFF422200)
+        val Outline: Color = Color(0xFF84868B)
+        val OutlineVariant: Color = Color(0xFFD7D9DC)
+        val Primary: Color = Color(0xFF121315)
+        val PrimaryContainer: Color = Color(0xFFE1E3E6)
         val Scrim: Color = Color(0xFF000000)
-        val Secondary: Color = Color(0xFF4C4F53)
-        val SecondaryContainer: Color = Color(0xFFEAECEE)
-        val Success: Color = Color(0xFF0B703F)
-        val SuccessContainer: Color = Color(0xFFC9F0D5)
-        val Surface: Color = Color(0xFFF9FAFB)
-        val SurfaceBright: Color = Color(0xFFFCFCFD)
-        val SurfaceContainer: Color = Color(0xFFEDEEF1)
-        val SurfaceContainerHigh: Color = Color(0xFFE6E8EB)
-        val SurfaceContainerHighest: Color = Color(0xFFDFE1E5)
-        val SurfaceContainerLow: Color = Color(0xFFF3F4F6)
+        val Secondary: Color = Color(0xFF4E5054)
+        val SecondaryContainer: Color = Color(0xFFEBEDEF)
+        val Success: Color = Color(0xFF008B56)
+        val SuccessContainer: Color = Color(0xFFD7F3E2)
+        val Surface: Color = Color(0xFFEFF0F2)
+        val SurfaceBright: Color = Color(0xFFFFFFFF)
+        val SurfaceContainer: Color = Color(0xFFF3F4F6)
+        val SurfaceContainerHigh: Color = Color(0xFFE8E9EC)
+        val SurfaceContainerHighest: Color = Color(0xFFDCDEE1)
+        val SurfaceContainerLow: Color = Color(0xFFFFFFFF)
         val SurfaceContainerLowest: Color = Color(0xFFFFFFFF)
-        val SurfaceDim: Color = Color(0xFFDCDEE1)
-        val Tertiary: Color = Color(0xFF405F87)
-        val TertiaryContainer: Color = Color(0xFFDCE7F6)
-        val Warning: Color = Color(0xFF965800)
-        val WarningContainer: Color = Color(0xFFFEE1C2)
+        val SurfaceDim: Color = Color(0xFFE1E3E6)
+        val Tertiary: Color = Color(0xFF2D63E8)
+        val TertiaryContainer: Color = Color(0xFFDFEAFF)
+        val Warning: Color = Color(0xFFC77C00)
+        val WarningContainer: Color = Color(0xFFFEE9CF)
     }
 
     object Dark {
-        val Error: Color = Color(0xFFFFABA3)
-        val ErrorContainer: Color = Color(0xFF811213)
-        val InverseOnSurface: Color = Color(0xFF111315)
-        val InversePrimary: Color = Color(0xFF16171A)
-        val InverseSurface: Color = Color(0xFFEBE9E6)
-        val OnError: Color = Color(0xFF5A0608)
-        val OnErrorContainer: Color = Color(0xFFFFE2DF)
-        val OnPrimary: Color = Color(0xFF0D0E11)
-        val OnPrimaryContainer: Color = Color(0xFFF1F0ED)
-        val OnSecondary: Color = Color(0xFF111315)
-        val OnSecondaryContainer: Color = Color(0xFFE3E5E8)
-        val OnSuccess: Color = Color(0xFF00381C)
-        val OnSuccessContainer: Color = Color(0xFFCAF2D6)
-        val OnSurface: Color = Color(0xFFEBE9E6)
-        val OnSurfaceVariant: Color = Color(0xFFA7A9AD)
-        val OnTertiary: Color = Color(0xFF0B192A)
-        val OnTertiaryContainer: Color = Color(0xFFDAE6F5)
-        val OnWarning: Color = Color(0xFF4D2900)
-        val OnWarningContainer: Color = Color(0xFFFFE2C5)
-        val Outline: Color = Color(0xFF6C6F73)
-        val OutlineVariant: Color = Color(0xFF2F3033)
-        val Primary: Color = Color(0xFFEEEDEA)
-        val PrimaryContainer: Color = Color(0xFF282A2D)
+        val Error: Color = Color(0xFFFF5563)
+        val ErrorContainer: Color = Color(0xFF57161B)
+        val InverseOnSurface: Color = Color(0xFF0D0E11)
+        val InversePrimary: Color = Color(0xFF121315)
+        val InverseSurface: Color = Color(0xFFEFEEEC)
+        val OnError: Color = Color(0xFF200204)
+        val OnErrorContainer: Color = Color(0xFFFFE4E3)
+        val OnPrimary: Color = Color(0xFF090A0C)
+        val OnPrimaryContainer: Color = Color(0xFFF4F3F1)
+        val OnSecondary: Color = Color(0xFF0D0E11)
+        val OnSecondaryContainer: Color = Color(0xFFE6E8EB)
+        val OnSuccess: Color = Color(0xFF001308)
+        val OnSuccessContainer: Color = Color(0xFFCFF4DD)
+        val OnSurface: Color = Color(0xFFEFEEEC)
+        val OnSurfaceVariant: Color = Color(0xFF9C9EA3)
+        val OnTertiary: Color = Color(0xFF040C20)
+        val OnTertiaryContainer: Color = Color(0xFFDAE7FF)
+        val OnWarning: Color = Color(0xFF231200)
+        val OnWarningContainer: Color = Color(0xFFFFE9CC)
+        val Outline: Color = Color(0xFF67696E)
+        val OutlineVariant: Color = Color(0xFF2C2E31)
+        val Primary: Color = Color(0xFFF4F3F1)
+        val PrimaryContainer: Color = Color(0xFF26282B)
         val Scrim: Color = Color(0xFF000000)
-        val Secondary: Color = Color(0xFFAFB1B5)
-        val SecondaryContainer: Color = Color(0xFF212326)
-        val Success: Color = Color(0xFF91D7A9)
-        val SuccessContainer: Color = Color(0xFF0B502D)
-        val Surface: Color = Color(0xFF0D0E10)
-        val SurfaceBright: Color = Color(0xFF303235)
-        val SurfaceContainer: Color = Color(0xFF191B1D)
-        val SurfaceContainerHigh: Color = Color(0xFF232426)
-        val SurfaceContainerHighest: Color = Color(0xFF2C2E31)
-        val SurfaceContainerLow: Color = Color(0xFF141517)
-        val SurfaceContainerLowest: Color = Color(0xFF07080A)
-        val SurfaceDim: Color = Color(0xFF08090B)
-        val Tertiary: Color = Color(0xFF93B4DD)
-        val TertiaryContainer: Color = Color(0xFF23344A)
-        val Warning: Color = Color(0xFFF3B773)
-        val WarningContainer: Color = Color(0xFF683B01)
+        val Secondary: Color = Color(0xFFAEAFB3)
+        val SecondaryContainer: Color = Color(0xFF1E1F22)
+        val Success: Color = Color(0xFF18D386)
+        val SuccessContainer: Color = Color(0xFF003820)
+        val Surface: Color = Color(0xFF090A0C)
+        val SurfaceBright: Color = Color(0xFF313337)
+        val SurfaceContainer: Color = Color(0xFF1C1D20)
+        val SurfaceContainerHigh: Color = Color(0xFF26282B)
+        val SurfaceContainerHighest: Color = Color(0xFF313337)
+        val SurfaceContainerLow: Color = Color(0xFF131417)
+        val SurfaceContainerLowest: Color = Color(0xFF050506)
+        val SurfaceDim: Color = Color(0xFF050607)
+        val Tertiary: Color = Color(0xFF719EFF)
+        val TertiaryContainer: Color = Color(0xFF1A2A4B)
+        val Warning: Color = Color(0xFFFDB01C)
+        val WarningContainer: Color = Color(0xFF4C2E00)
     }
 
     object LightHighContrast {
@@ -182,37 +182,37 @@ object SkraColors {
     }
 
     val ChartSeriesLight: List<Color> = listOf(
-        Color(0xFF007493),
-        Color(0xFF1F7C4B),
-        Color(0xFF6C59AA),
-        Color(0xFF9C5300),
-        Color(0xFFA6415E),
-        Color(0xFF007974),
-        Color(0xFF586B80),
-        Color(0xFF7F6600)
+        Color(0xFF2C5CE5),
+        Color(0xFF008754),
+        Color(0xFFC37900),
+        Color(0xFFD51741),
+        Color(0xFF8047D3),
+        Color(0xFF00818B),
+        Color(0xFFC03893),
+        Color(0xFF566577)
     )
 
     val ChartSeriesDark: List<Color> = listOf(
-        Color(0xFF6DC8EB),
-        Color(0xFF81CF9D),
-        Color(0xFFBCAEF9),
-        Color(0xFFF2A86E),
-        Color(0xFFF99BB1),
-        Color(0xFF6ACEC8),
-        Color(0xFFACBDCF),
-        Color(0xFFD3B968)
+        Color(0xFF6794FF),
+        Color(0xFF13D185),
+        Color(0xFFFDB01C),
+        Color(0xFFFF596B),
+        Color(0xFFAE81FF),
+        Color(0xFF00CCDA),
+        Color(0xFFF16EC1),
+        Color(0xFF98A6B8)
     )
 }
 
 object SkraDensityDesktop {
     val BorderWidthDp: Dp = 1.dp
-    val CardPaddingDp: Dp = 12.dp
-    val ControlHeightDp: Dp = 30.dp
-    val ControlRadiusDp: Dp = 6.dp
-    val HeaderHeightDp: Dp = 34.dp
-    val PanelRadiusDp: Dp = 8.dp
-    val RowHeightDp: Dp = 32.dp
-    val SidebarWidthDp: Dp = 224.dp
+    val CardPaddingDp: Dp = 16.dp
+    val ControlHeightDp: Dp = 34.dp
+    val ControlRadiusDp: Dp = 10.dp
+    val HeaderHeightDp: Dp = 38.dp
+    val PanelRadiusDp: Dp = 14.dp
+    val RowHeightDp: Dp = 36.dp
+    val SidebarWidthDp: Dp = 236.dp
 }
 
 object SkraDensityTouch {

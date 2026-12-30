@@ -5,6 +5,7 @@ pub mod assets;
 pub mod chart_canvas;
 pub mod data;
 pub mod gallery;
+mod gallery_sections;
 pub mod prefs;
 pub mod theme;
 pub mod tokens;

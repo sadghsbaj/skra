@@ -19,7 +19,7 @@ use gpui_kit::{
 use skra_desktop::app_view::SpikeAppView;
 use skra_desktop::assets::{SkraAssets, register_bundled_fonts};
 use skra_desktop::data::{DEFAULT_SPIKE_ROWS, SpikeStore};
-use skra_desktop::gallery::GalleryFoundationView;
+use skra_desktop::gallery::{GalleryFoundationView, LabSection};
 use skra_desktop::prefs::os::OsSignals;
 use skra_desktop::prefs::{AppPreferences, AppearancePref, ContrastPref, UiScale};
 
@@ -130,6 +130,7 @@ fn render_gallery_png(
     appearance: AppearancePref,
     contrast: ContrastPref,
     scale: UiScale,
+    section: LabSection,
     width: f32,
     height: f32,
     out_path: &PathBuf,
@@ -167,7 +168,10 @@ fn render_gallery_png(
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    GalleryFoundationView::new(prefs, OsSignals::default(), None, window, cx)
+                    let mut view =
+                        GalleryFoundationView::new(prefs, OsSignals::default(), None, window, cx);
+                    view.set_section(section, cx);
+                    view
                 })
             },
         )
@@ -202,6 +206,82 @@ fn render_gallery_png(
     );
     Ok(())
 }
+
+struct GallerySceneSpec {
+    filename: &'static str,
+    appearance: AppearancePref,
+    contrast: ContrastPref,
+    scale: UiScale,
+    section: LabSection,
+    width: f32,
+    height: f32,
+}
+
+const GALLERY_SCENES: &[GallerySceneSpec] = &[
+    GallerySceneSpec {
+        filename: "gallery-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Surfaces,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-light.png",
+        appearance: AppearancePref::Light,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Surfaces,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-colors-dark.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Colors,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-colors-light.png",
+        appearance: AppearancePref::Light,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Colors,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-dark-hc.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::High,
+        scale: UiScale::Pct100,
+        section: LabSection::Surfaces,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-scale-125.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct125,
+        section: LabSection::Typography,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-narrow-600.png",
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Motion,
+        width: 600.0,
+        height: 760.0,
+    },
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -240,53 +320,18 @@ fn main() -> ExitCode {
         }
     }
 
-    let gallery_scenes = [
-        (
-            "gallery-dark.png",
-            AppearancePref::Dark,
-            ContrastPref::Standard,
-            UiScale::Pct100,
-            1120.0,
-            720.0,
-        ),
-        (
-            "gallery-light.png",
-            AppearancePref::Light,
-            ContrastPref::Standard,
-            UiScale::Pct100,
-            1120.0,
-            720.0,
-        ),
-        (
-            "gallery-dark-hc.png",
-            AppearancePref::Dark,
-            ContrastPref::High,
-            UiScale::Pct100,
-            1120.0,
-            720.0,
-        ),
-        (
-            "gallery-scale-125.png",
-            AppearancePref::Dark,
-            ContrastPref::Standard,
-            UiScale::Pct125,
-            1120.0,
-            720.0,
-        ),
-        (
-            "gallery-narrow-600.png",
-            AppearancePref::Dark,
-            ContrastPref::Standard,
-            UiScale::Pct100,
-            600.0,
-            480.0,
-        ),
-    ];
-    for (filename, appearance, contrast, scale, width, height) in gallery_scenes {
-        let out_path = out_dir.join(filename);
-        if let Err(err) = render_gallery_png(appearance, contrast, scale, width, height, &out_path)
-        {
-            eprintln!("Gallery preview failed for {filename}: {err}");
+    for spec in GALLERY_SCENES {
+        let out_path = out_dir.join(spec.filename);
+        if let Err(err) = render_gallery_png(
+            spec.appearance,
+            spec.contrast,
+            spec.scale,
+            spec.section,
+            spec.width,
+            spec.height,
+            &out_path,
+        ) {
+            eprintln!("Gallery preview failed for {}: {err}", spec.filename);
             return ExitCode::FAILURE;
         }
     }

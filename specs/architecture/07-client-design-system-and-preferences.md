@@ -59,6 +59,21 @@ Auf Android muss die `Activity` schon im allerersten Frame (Splash, Edge-to-Edge
 
 ---
 
+## 2c. Desktop-Designkultur & verbindliche Haptik-Regeln
+
+Verbindliche Stil- und Interaktionsregeln für alle Desktop-Ansichten (`apps/desktop`):
+- **Kein `cursor_pointer` auf App-Controls:** Buttons, Toggles, Sidebar-Einträge, Tabs, Chips, Menüs und Tabellenzeilen nutzen konsequent den nativen **Standard-Pfeilcursor (`Arrow`)** — wie in nativen Desktop-Apps (macOS/Windows/Zed/Linear). Spezielle Cursor gibt es gezielt nur bei echtem Drag/Resize (`grab`/`ew-resize`), Textfeldern (`IBeam`) und externen Web-Links.
+- **Angenehme Desktop-Grundgröße bei `100 %`:** Keine winzigen `11–12 px`-Controls. Standard-Desktop-Skala bei `100 %`: Body `15 px`, Controls/Buttons/Sidebar/Labels `14 px`, Monospace/Zahlen `14 px`, Section-Headings `17–18 px`, Page-Titles `24 px`, ruhige Captions frühestens `13 px`.
+- **Light- vs. Dark-Flächen-Tiefenmodell:**
+  - **Light Mode:** Sanfter neutraler Hellgrau-Canvas (`surface`) + **reinweiße Floating-Inseln** (`#FFFFFF`) mit weichem Schatten und hauchdünner Außenkante.
+  - **Dark Mode:** Tiefer Graphite-Canvas (`surface`) + klar abgesetzte Floating-Inseln mit subtiler **1-px-Top-Lichtkante** (GPU-Inset-Highlight statt grauer Trennlinien).
+  - **High Contrast:** Klare WCAG-AAA-Rahmen (`outline`), 100 % opake Flächen.
+- **Echte Super-Ellipsen (`|x|^n + |y|^n = 1`):** Alle Inseln, Cards, Buttons und Badges nutzen echte mathematische Super-Ellipsen (`n ≈ 4.6`, 10–18 px Radien) statt flacher Kreisbogen-Approximationen.
+- **Neutrale Badges statt bunter Soft-Kästen:** Status-Badges nutzen standardmäßig eine **neutrale Fläche + klaren farbigen Indikator-Punkt oder farbiges Icon** (moderne, satte OKLCH-Farben), keine matschigen pastelligen Soft-Hintergründe. Farbige Flächen bleiben gezielten Akzenten (Charts, Pulse-Effekte, ausgewählte Tags) vorbehalten.
+- **Kein ASCII-/Middot-Rauschen:** Niemals technische Metadaten mit `·`-Punkten aneinanderketten (`A · B · C`) und keine internen Milestone-/Debug-Labels im UI. Klare Abstände und ruhige Typografie statt Trennzeichen.
+
+---
+
 ## 3. Frosted Glass & Oberflächen-Disziplin
 
 - **Grundregel:** Datenflächen (Tabellen, Formulare, Code-Editor, Charts) sind auf beiden Plattformen **immer solid** — maximale Lesbarkeit und kein visuelles Rauschen.
