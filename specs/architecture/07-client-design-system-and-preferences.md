@@ -85,4 +85,4 @@ Auf Android muss die `Activity` schon im allerersten Frame (Splash, Edge-to-Edge
 - **Skill-Referenz (lokal auf Entwickler-Workstation):** `/home/colin/dotfiles/skills/android-dev/SKILL.md` (inkl. Referenzen zu M3 Expressive, Navigation 3, Large Screens, Insets, Compose Performance).
 - **Headless Visual Loop (wie GPUI `skra-desktop-preview`):** `android preview render :app --daemon` rendert `@Preview`-Composables in ~1 s als PNGs für multimodale Inspektion.
 - **Test-Matrix:** Physisches Pixel 9 (Phone), Samsung Galaxy Tab S9 FE (Tablet / S Pen / DeX) sowie die lokalen AVDs `pixel9_api37`, `tablet_api37` und `desktop_api37` (Android Desktop / Googlebook Free-Form-Windowing).
-- **System-Voraussetzung für lokale Rust-FFI-Builds:** Android NDK im `$ANDROID_HOME/ndk/` installieren (für `cargo-ndk`).
+- **System-Voraussetzung für lokale Rust-FFI-Builds:** Android NDK r30 LTS (`30.0.16248370`, 16-KB-Page-Size-Alignment aktiv) unter `$ANDROID_HOME/ndk/` + `cargo-ndk 4.x` (`-P 28` Platform-Flag).
