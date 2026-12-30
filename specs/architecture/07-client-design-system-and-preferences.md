@@ -43,6 +43,18 @@ Auf Android muss die `Activity` schon im allerersten Frame (Splash, Edge-to-Edge
 | `motion` | `System`, `Full`, `Reduced` | `System` | Desktop: GPUI `cx.set_reduce_motion(bool)` (wirkt automatisch auf alle `SpringAnimation`s) + OS-Abfrage; Android: `Settings.Global.ANIMATOR_DURATION_SCALE == 0f` |
 | `windowBackdrop` *(Desktop)* | `Solid`, `Sidebar`, `FullWindow` | `Solid` | GPUI `WindowBackgroundAppearance::Blurred` (bzw. Windows 11 `MicaBackdrop`); bei `Contrast = High` automatisch auf `Solid` erzwungen |
 | `frostedChrome` *(Android)* | `Auto`, `Off` | `Auto` | `dev.chrisbanes.haze:haze` (`RenderEffect` API 31+) nur auf schwebendem Chrome (Floating Toolbar, Sheets, Menüs); automatisch `Off` bei `Contrast = High`, Low-RAM-Geräten oder API < 31 |
+| `uiFont` | Desktop: `Inter` (Default), `System`, `Custom(<name>)`; Android: `System` (Default), `Inter` | Desktop: `Inter`; Android: `System` | Desktop liest installierte System-Fonts über GPUI `text_system().all_font_names()`; Android respektiert OEM-Systemschrift (Google Sans, One UI Sans, MiSans) |
+| `monoFont` | `JetBrainsMono` (Default), `System`, Desktop zusätzlich `Custom(<name>)` | `JetBrainsMono` | Gebündeltes `JetBrains Mono` (Regular/Medium, ~220 KB) auf beiden Plattformen für Formeln, JS-Scripts, IDs und tabellarische Zahlen (`tnum`) |
+
+---
+
+## 2b. Typografie, Icons & Fenster-Modell (festgelegt)
+
+- **Typografie:**
+  - **Desktop:** Eingebettetes **Inter** (UI) + **JetBrains Mono** (Formeln, Skripte, IDs, Beträge mit Tabular-Numbers) als Standard; in den Settings umschaltbar auf System-Font oder beliebigen installierten Custom-Font.
+  - **Android:** **System-Sans-Font** als Standard (übernimmt nativ Pixel/Samsung/Xiaomi-Systemschrift); **JetBrains Mono** wird gezielt mitgeliefert, weil Android-System-Monospace herstellerabhängig meist veraltetes `Droid Sans Mono` ist. Optionales Umschalten auf `Inter` / System-Mono in den Settings.
+- **Icons (plattformübergreifend einheitlich):** **Lucide** (`ISC`-Lizenz, konsistente Strichstärke) auf Desktop (`gpui-kit` bringt Lucide direkt mit) **und** Android (Compose Vector-Assets).
+- **Fenster- & Datenbank-Modell (Desktop):** **1 Datenbank pro Fenster**, beliebig viele Fenster parallel (Multi-Monitor / Ultrawide) + schneller Workspace-Switcher. Kein unübersichtliches Mischen mehrerer Datenbanken in derselben Tab-Leiste.
 
 ---
 
