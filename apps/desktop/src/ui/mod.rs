@@ -180,8 +180,11 @@ pub fn focus_ring_overlay_custom(
     };
     let ring_w_px = if theme.is_high_contrast { 2.5 } else { 2.0 };
     let total_off_px = gap_px + ring_w_px;
-    let outer_r = theme.scaled(radius_px + total_off_px);
+    // Scale super-ellipse corner radius by `1 / 1.42` of the outward offset so the outer focus
+    // shoulder tracks the control's `n = 4.0` / `3.4` corner concentrically at every UI scale.
+    let outer_r = theme.scaled(radius_px + total_off_px / 1.42);
     let offset = theme.scaled(total_off_px);
+    let ring_stroke = theme.scaled(ring_w_px);
 
     let mut ring = div()
         .absolute()
@@ -191,7 +194,7 @@ pub fn focus_ring_overlay_custom(
         .right(-offset)
         .child(
             squircle_canvas(
-                SquircleStyle::outline(outer_r, ring_color, px(ring_w_px)).with_exponent(exponent),
+                SquircleStyle::outline(outer_r, ring_color, ring_stroke).with_exponent(exponent),
             )
             .absolute()
             .inset_0()
@@ -207,10 +210,10 @@ pub fn focus_ring_overlay_custom(
             hsla(0.0, 0.0, 1.0, 0.95)
         };
         let moat_inset = theme.scaled(ring_w_px);
+        let moat_r = theme.scaled(radius_px + gap_px / 1.42);
         ring = ring.child(
             squircle_canvas(
-                SquircleStyle::outline(theme.scaled(radius_px + gap_px), sep, px(1.5))
-                    .with_exponent(exponent),
+                SquircleStyle::outline(moat_r, sep, theme.scaled(gap_px)).with_exponent(exponent),
             )
             .absolute()
             .top(moat_inset)
@@ -325,20 +328,17 @@ pub enum UiIcon {
 /// Optically balanced Lucide SVG stroke weight paired with adjacent text [`FontWeight`].
 ///
 /// Compile-time enforcement of Skra's canonical icon/font pairing:
-/// - `Regular` (`2.0`)      <-> `FontWeight::NORMAL` (400)
-/// - `Medium` (`2.25`)      <-> `FontWeight::MEDIUM` (500)
-/// - `Semibold` (`2.5`)     <-> `FontWeight::SEMIBOLD` (600) & `CloseButtonSize::Md`
-/// - `CompactClose` (`2.75`) <-> compact icon-only `CloseButtonSize::Sm` (no adjacent label)
+/// - `Regular` (`2.0`)   <-> `FontWeight::NORMAL` (400)
+/// - `Medium` (`2.25`)   <-> `FontWeight::MEDIUM` (500)
+/// - `Semibold` (`2.5`)  <-> `FontWeight::SEMIBOLD` (600) & `CloseButton`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconStroke {
     /// Lucide `stroke-width="2"` (paired with `FontWeight::NORMAL` / 400).
     Regular,
     /// Lucide `stroke-width="2.25"` (paired with `FontWeight::MEDIUM` / 500).
     Medium,
-    /// Lucide `stroke-width="2.5"` (paired with `FontWeight::SEMIBOLD` / 600).
+    /// Lucide `stroke-width="2.5"` (paired with `FontWeight::SEMIBOLD` / 600 & `CloseButton`).
     Semibold,
-    /// Lucide `stroke-width="2.75"` (compact icon-only `CloseButtonSize::Sm`).
-    CompactClose,
 }
 
 impl IconStroke {
@@ -361,7 +361,6 @@ impl IconStroke {
             Self::Regular => None,
             Self::Medium => Some("2.25"),
             Self::Semibold => Some("2.5"),
-            Self::CompactClose => Some("2.75"),
         }
     }
 }
@@ -487,7 +486,6 @@ mod tests {
         for (stroke, expected) in [
             (IconStroke::Medium, "stroke-width=\"2.25\""),
             (IconStroke::Semibold, "stroke-width=\"2.5\""),
-            (IconStroke::CompactClose, "stroke-width=\"2.75\""),
         ] {
             let weighted = SkraAssets
                 .load(UiIcon::Close.weighted_asset_path(stroke).as_ref())

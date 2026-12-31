@@ -92,7 +92,7 @@ impl SpinnerSize {
 pub struct SpinnerProps {
     /// Stable GPUI animation ID.
     pub id: SharedString,
-    /// Visual style variant (`Comet`, `BreathingArc`, `Petal`, `Orbit`).
+    /// Visual style variant (`Comet` or `Orbit`).
     pub variant: SpinnerVariant,
     /// Proportional size tier (`Sm`, `Md`, `Lg`).
     pub size: SpinnerSize,
@@ -136,20 +136,57 @@ impl SpinnerProps {
 
 /// Renders a smooth, GPU-accelerated Skra `Spinner`.
 ///
-/// Honors `theme.reduced_motion` by replacing rotation with a calm, slow opacity pulse.
+/// Honors `theme.reduced_motion` by rendering a crisp, full-contrast static indicator without
+/// scheduling animation frames (avoiding GPUI's `reduce_motion` animation freeze at `delta = 0`).
 #[must_use]
 pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
     let box_sz = theme.scaled(props.size.px_size());
     let stroke_w = f32::from(theme.scaled(props.size.stroke_px()));
     let color = props.color.unwrap_or(theme.palette.on_surface);
     let variant = props.variant;
-    let reduced = theme.reduced_motion;
-    let dur = if reduced {
-        Duration::from_millis(1600)
-    } else {
-        variant.cycle_duration()
-    };
 
+    if theme.reduced_motion {
+        let static_color = if theme.is_high_contrast {
+            color
+        } else {
+            scale_alpha(color, 0.85)
+        };
+        return div()
+            .w(box_sz)
+            .h(box_sz)
+            .flex_shrink_0()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _cx| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
+                            return;
+                        }
+                        let cx = f32::from(bounds.origin.x) + w * 0.5;
+                        let cy = f32::from(bounds.origin.y) + h * 0.5;
+                        let radius = ((w.min(h) - stroke_w) * 0.5).max(1.0);
+                        paint_spinner_frame(
+                            window,
+                            variant,
+                            SpinnerFrame {
+                                cx,
+                                cy,
+                                radius,
+                                stroke_w,
+                                delta: 0.15,
+                                color: static_color,
+                            },
+                        );
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element();
+    }
+
+    let dur = variant.cycle_duration();
     div()
         .w(box_sz)
         .h(box_sz)
@@ -175,17 +212,9 @@ pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
                             let cx = f32::from(bounds.origin.x) + w * 0.5;
                             let cy = f32::from(bounds.origin.y) + h * 0.5;
                             let radius = ((w.min(h) - stroke_w) * 0.5).max(1.0);
-                            let frame = if reduced {
-                                let pulse = 0.38 + 0.50 * (0.5 - 0.5 * (d * TAU).cos());
-                                SpinnerFrame {
-                                    cx,
-                                    cy,
-                                    radius,
-                                    stroke_w,
-                                    delta: 0.15,
-                                    color: scale_alpha(color, pulse),
-                                }
-                            } else {
+                            paint_spinner_frame(
+                                window,
+                                variant,
                                 SpinnerFrame {
                                     cx,
                                     cy,
@@ -193,9 +222,8 @@ pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
                                     stroke_w,
                                     delta: d,
                                     color,
-                                }
-                            };
-                            paint_spinner_frame(window, variant, frame);
+                                },
+                            );
                         },
                     )
                     .size_full(),

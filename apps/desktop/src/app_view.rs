@@ -777,5 +777,6 @@ impl Render for SpikeAppView {
                     .child(h_flex().w_full().gap_3().children(kpi_cards))
                     .child(self.render_workspace(&palette)),
             )
+            .child(crate::ui::focus_modality_tracker())
     }
 }

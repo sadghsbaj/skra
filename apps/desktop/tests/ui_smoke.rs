@@ -10,7 +10,11 @@ use std::time::Duration;
 
 use gpui_kit::component::{Root, Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, Entity, SharedString, TestAppContext, point, px};
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, SharedString, Styled as _, TestAppContext, Window,
+    WindowAppearance, div, point, px,
+};
 use skra_desktop::action_protocol_version;
 use skra_desktop::app_view::SpikeAppView;
 use skra_desktop::assets::register_bundled_fonts;
@@ -19,6 +23,14 @@ use skra_desktop::gallery::{GalleryFoundationView, LabSection};
 use skra_desktop::prefs::os::OsSignals;
 use skra_desktop::prefs::{
     AppPreferences, AppearancePref, ContrastPref, MotionPref, UiScale, WindowBackdropPref,
+};
+use skra_desktop::theme::SkraTheme;
+use skra_desktop::ui::UiIcon;
+use skra_desktop::ui::button::{
+    ButtonInteractionState, ButtonProps, ButtonStatus, ButtonVariant, skra_button,
+};
+use skra_desktop::ui::close_button::{
+    CloseButtonProps, CloseButtonSize, CloseButtonVariant, close_button,
 };
 use skra_desktop::ui::menu::{MenuController, MenuItem, MenuTriggerKind, SubmenuMode};
 use skra_desktop::ui::toast::{ToastAction, ToastHost, ToastSeverity, ToastSpec};
@@ -508,5 +520,244 @@ fn toast_host_hover_handoff_and_newest_first_eviction(cx: &mut TestAppContext) {
             .collect();
         // Newest and Toast A auto-dismissed (A was NOT stuck immortal!), Toast B stays hovered.
         assert_eq!(titles, vec!["Toast B"]);
+    });
+}
+
+struct ButtonEdgeCaseHarness {
+    theme: SkraTheme,
+    hits: Arc<AtomicUsize>,
+    blocked_hits: Arc<AtomicUsize>,
+    parent_hits: Arc<AtomicUsize>,
+    states: [ButtonInteractionState; 9],
+}
+
+impl ButtonEdgeCaseHarness {
+    fn new(
+        hits: Arc<AtomicUsize>,
+        blocked_hits: Arc<AtomicUsize>,
+        parent_hits: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            theme: SkraTheme::resolve(
+                &AppPreferences::default(),
+                OsSignals::default(),
+                WindowAppearance::Dark,
+                None,
+                None,
+            ),
+            hits,
+            blocked_hits,
+            parent_hits,
+            states: std::array::from_fn(|_| ButtonInteractionState::default()),
+        }
+    }
+    fn render_truncation_cases(&self, window: &Window) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div().w(px(120.0)).child(skra_button(
+                    &self.theme,
+                    ButtonProps::labeled(
+                        "edge-btn-trunc-primary",
+                        "Export entire relational workspace to archive",
+                    )
+                    .variant(ButtonVariant::Primary),
+                    &self.states[0],
+                    window,
+                    |_, _, _| {},
+                )),
+            )
+            .child(
+                div().w(px(120.0)).child(skra_button(
+                    &self.theme,
+                    ButtonProps::labeled(
+                        "edge-btn-trunc-ghost",
+                        "Synchronize offline local snapshot immediately",
+                    )
+                    .variant(ButtonVariant::Ghost),
+                    &self.states[1],
+                    window,
+                    |_, _, _| {},
+                )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .w(px(120.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("edge-btn-peer", "Very long sibling action label")
+                            .variant(ButtonVariant::Secondary),
+                        &self.states[2],
+                        window,
+                        |_, _, _| {},
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::icon_only("edge-btn-icon-sq", UiIcon::Plus)
+                            .accessibility_label("Add")
+                            .variant(ButtonVariant::Secondary),
+                        &self.states[3],
+                        window,
+                        |_, _, _| {},
+                    )),
+            )
+            .child(div().w(px(110.0)).child(skra_button(
+                &self.theme,
+                ButtonProps::labeled("edge-btn-success-narrow", "Save").status(
+                    ButtonStatus::Success {
+                        label: Some(SharedString::from("Saved all pending changes successfully")),
+                    },
+                ),
+                &self.states[4],
+                window,
+                |_, _, _| {},
+            )))
+    }
+
+    fn render_locked_cases(&self, window: &Window) -> impl IntoElement {
+        let blocked_a = Arc::clone(&self.blocked_hits);
+        let blocked_b = Arc::clone(&self.blocked_hits);
+        let blocked_c = Arc::clone(&self.blocked_hits);
+        let parent_hits = Arc::clone(&self.parent_hits);
+
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                parent_hits.fetch_add(1, Ordering::SeqCst);
+            })
+            .child(skra_button(
+                &self.theme,
+                ButtonProps::labeled("edge-btn-disabled", "Locked").disabled(true),
+                &self.states[5],
+                window,
+                move |_, _, _| {
+                    blocked_a.fetch_add(1, Ordering::SeqCst);
+                },
+            ))
+            .child(skra_button(
+                &self.theme,
+                ButtonProps::labeled("edge-btn-loading", "Saving").status(ButtonStatus::Loading),
+                &self.states[6],
+                window,
+                move |_, _, _| {
+                    blocked_b.fetch_add(1, Ordering::SeqCst);
+                },
+            ))
+            .child(close_button(
+                &self.theme,
+                CloseButtonProps::new(
+                    "edge-close-disabled",
+                    CloseButtonVariant::Soft,
+                    CloseButtonSize::Md,
+                )
+                .disabled(true),
+                &self.states[7],
+                window,
+                move |_, _, _| {
+                    blocked_c.fetch_add(1, Ordering::SeqCst);
+                },
+            ))
+    }
+}
+
+impl Render for ButtonEdgeCaseHarness {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let hits = Arc::clone(&self.hits);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(16.0))
+            .child(self.render_truncation_cases(window))
+            .child(self.render_locked_cases(window))
+            .child(close_button(
+                &self.theme,
+                CloseButtonProps::new(
+                    "edge-close-active",
+                    CloseButtonVariant::Soft,
+                    CloseButtonSize::Md,
+                ),
+                &self.states[8],
+                window,
+                move |_, _, _| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                },
+            ))
+    }
+}
+
+#[gpui_kit::test]
+fn button_truncation_disabled_and_close_button_smoke(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        assert!(register_bundled_fonts(cx).is_ok());
+        gpui_kit::init(cx);
+    });
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let blocked_hits = Arc::new(AtomicUsize::new(0));
+    let parent_hits = Arc::new(AtomicUsize::new(0));
+    let h_c = Arc::clone(&hits);
+    let b_c = Arc::clone(&blocked_hits);
+    let p_c = Arc::clone(&parent_hits);
+
+    let (_view, visual_cx) =
+        cx.add_window_view(move |_, _| ButtonEdgeCaseHarness::new(h_c, b_c, p_c));
+
+    visual_cx.update(|window, cx| {
+        window.render_frame(cx);
+
+        // 1. Primary & Ghost narrow buttons truncate on a single 36 px line without overflowing.
+        let primary_b = window.find("edge-btn-trunc-primary").bounds().size;
+        assert!(
+            f32::from(primary_b.width) <= 120.5,
+            "primary button overflowed 120 px container: {primary_b:?}"
+        );
+        assert!(
+            (f32::from(primary_b.height) - 36.0).abs() < 1.0,
+            "primary button wrapped vertically: {primary_b:?}"
+        );
+
+        let ghost_b = window.find("edge-btn-trunc-ghost").bounds().size;
+        assert!(
+            f32::from(ghost_b.width) <= 120.5,
+            "ghost button overflowed 120 px container: {ghost_b:?}"
+        );
+        assert!(
+            (f32::from(ghost_b.height) - 36.0).abs() < 1.0,
+            "ghost button wrapped vertically: {ghost_b:?}"
+        );
+
+        // 2. Icon-only button in a crowded horizontal row stays exact square (36x36 px).
+        let icon_b = window.find("edge-btn-icon-sq").bounds().size;
+        assert!(
+            (f32::from(icon_b.width) - 36.0).abs() < 1.0
+                && (f32::from(icon_b.height) - 36.0).abs() < 1.0,
+            "icon-only button squished out of square: {icon_b:?}"
+        );
+
+        // 3. Narrow button showing a longer Success label stays bounded to container width.
+        let ok_b = window.find("edge-btn-success-narrow").bounds().size;
+        assert!(
+            f32::from(ok_b.width) <= 110.5 && (f32::from(ok_b.height) - 36.0).abs() < 1.0,
+            "success overlay expanded narrow button bounds: {ok_b:?}"
+        );
+
+        // 4. Disabled, Loading, and Disabled CloseButton absorb pointer clicks without bubbling.
+        window.click("edge-btn-disabled", cx);
+        window.click("edge-btn-loading", cx);
+        window.click("edge-close-disabled", cx);
+        assert_eq!(blocked_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 0);
+
+        // 5. Active CloseButton still triggers normally.
+        window.click("edge-close-active", cx);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     });
 }

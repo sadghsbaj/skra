@@ -943,9 +943,8 @@ impl GalleryFoundationView {
 
     fn render_close_buttons_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
-        let mk_close = |id, var, sz, fh: &FocusHandle| CloseButtonProps {
-            focus_handle: Some(fh.clone()),
-            ..CloseButtonProps::new(id, var, sz)
+        let mk_close = |id, var, sz, fh: &FocusHandle| {
+            CloseButtonProps::new(id, var, sz).focus_handle(fh.clone())
         };
         self.level1_card(20.0)
             .w_full()
