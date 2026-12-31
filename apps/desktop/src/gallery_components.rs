@@ -87,8 +87,11 @@ pub struct LabComponentsState {
 
     // Checkmark tab
     pub chk_state: CheckmarkState,
+    pub chk_motion: crate::ui::checkmark::CheckmarkMotion,
     pub chk_state_seg: SegmentedMeasureState,
     pub chk_state_focus: FocusHandle,
+    pub chk_motion_seg: SegmentedMeasureState,
+    pub chk_motion_focus: FocusHandle,
     pub chk_replay_btn: ButtonInteractionState,
     pub chk_replay_focus: FocusHandle,
     pub chk_replay_hidden: [bool; 2],
@@ -175,8 +178,11 @@ impl LabComponentsState {
             dropdown_actions,
             last_menu_action: "None".into(),
             chk_state: CheckmarkState::Checked,
+            chk_motion: crate::ui::checkmark::CheckmarkMotion::DrawPath,
             chk_state_seg: SegmentedMeasureState::new(),
             chk_state_focus: cx.focus_handle().tab_stop(true),
+            chk_motion_seg: SegmentedMeasureState::new(),
+            chk_motion_focus: cx.focus_handle().tab_stop(true),
             chk_replay_btn: ButtonInteractionState::new(),
             chk_replay_focus: cx.focus_handle().tab_stop(true),
             chk_replay_hidden: [false; 2],

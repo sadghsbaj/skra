@@ -25,6 +25,19 @@ use crate::theme::palette::generated::SpringToken;
 use crate::theme::squircle::scale_alpha;
 use crate::ui::{IconStroke, rounded_stroke};
 
+/// Entrance & exit motion style for [`checkmark`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckmarkMotion {
+    /// Progressive calligraphic path drawing along the polyline (`0% -> 100%`).
+    /// Default for `Checkbox` and standalone confirmation reveals.
+    #[default]
+    DrawPath,
+    /// Full glyph is immediately intact and scales cleanly around its optical center
+    /// (`0.56 -> 1.00`, smoothstep opacity) — ideal inside cycling status transitions
+    /// (e.g. `SkraButton::Success`) where path-drawing competes with vertical slot motion.
+    ScalePop,
+}
+
 /// Visibility & shape state of a [`checkmark`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CheckmarkState {
@@ -109,6 +122,17 @@ pub(crate) fn checkmark_draw_spring() -> SpringConfig {
         stiffness: 440.0,
         damping_ratio: 0.90,
         duration_ms_fallback: 190,
+    })
+}
+
+/// Crisp tactile scale-in spring for [`CheckmarkMotion::ScalePop`] (`k = 460, ζ = 0.78`,
+/// ~175 ms with a subtle ~2% micro-settle).
+#[must_use]
+pub(crate) fn checkmark_scale_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 460.0,
+        damping_ratio: 0.78,
+        duration_ms_fallback: 175,
     })
 }
 
@@ -210,6 +234,48 @@ pub fn sample_checkmark_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f3
     Some(pts[..len].to_vec())
 }
 
+#[must_use]
+fn smoothstep(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Resolved per-frame `(draw_t, scale, alpha, stroke_px)` for [`CheckmarkMotion`].
+#[must_use]
+fn resolve_checkmark_frame(
+    motion: CheckmarkMotion,
+    raw_t: f32,
+    base_stroke_px: f32,
+    ext_scale: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if !raw_t.is_finite() || !base_stroke_px.is_finite() || !ext_scale.is_finite() {
+        return None;
+    }
+    let ext = ext_scale.clamp(0.5, 1.25);
+    match motion {
+        CheckmarkMotion::DrawPath => {
+            let shaped = shape_checkmark_draw(raw_t);
+            if shaped <= 0.015 {
+                return None;
+            }
+            let alpha = (shaped * 3.5).clamp(0.0, 1.0);
+            let eff_stroke = base_stroke_px * (0.85 + 0.15 * ext);
+            Some((shaped, ext, alpha, eff_stroke))
+        }
+        CheckmarkMotion::ScalePop => {
+            if raw_t <= 0.015 {
+                return None;
+            }
+            let t_scale = raw_t.clamp(0.0, 1.12);
+            let pop_scale = 0.56 + 0.44 * t_scale;
+            let final_scale = (pop_scale * ext).clamp(0.35, 1.35);
+            let alpha = smoothstep(raw_t / 0.45);
+            let eff_stroke = base_stroke_px * (0.82 + 0.18 * final_scale.clamp(0.5, 1.15));
+            Some((1.0, final_scale, alpha, eff_stroke))
+        }
+    }
+}
+
 /// Paints a single frame of the canonical Skra checkmark/indeterminate glyph at `(morph_t, draw_t)`.
 ///
 /// Zero heap allocations per frame: skips canvas creation when hidden and uses stack-allocated
@@ -231,7 +297,54 @@ pub fn paint_checkmark_frame(
         return div().w(box_sz).h(box_sz).flex_shrink_0().into_any_element();
     }
     let alpha = (clamped_draw * 3.5).clamp(0.0, 1.0);
-    let paint_color = scale_alpha(color, alpha);
+    paint_checkmark_transformed(CheckmarkPaintSpec {
+        box_sz,
+        stroke_px,
+        color,
+        morph_t,
+        draw_t: clamped_draw,
+        scale: 1.0,
+        y_offset_px: 0.0,
+        alpha,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct CheckmarkPaintSpec {
+    box_sz: Pixels,
+    stroke_px: f32,
+    color: Hsla,
+    morph_t: f32,
+    draw_t: f32,
+    scale: f32,
+    y_offset_px: f32,
+    alpha: f32,
+}
+
+#[must_use]
+fn paint_checkmark_transformed(spec: CheckmarkPaintSpec) -> AnyElement {
+    let CheckmarkPaintSpec {
+        box_sz,
+        stroke_px,
+        color,
+        morph_t,
+        draw_t,
+        scale,
+        y_offset_px,
+        alpha,
+    } = spec;
+    if !draw_t.is_finite()
+        || !morph_t.is_finite()
+        || !stroke_px.is_finite()
+        || !scale.is_finite()
+        || !y_offset_px.is_finite()
+        || !alpha.is_finite()
+        || alpha <= 0.004
+    {
+        return div().w(box_sz).h(box_sz).flex_shrink_0().into_any_element();
+    }
+    let paint_color = scale_alpha(color, alpha.clamp(0.0, 1.0));
+    let y_off = y_offset_px.clamp(-64.0, 64.0);
 
     canvas(
         |_, _, _| (),
@@ -241,14 +354,16 @@ pub fn paint_checkmark_frame(
             if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
                 return;
             }
-            let Some((pts, len)) = sample_checkmark_points(morph_t, clamped_draw) else {
+            let Some((pts, len)) = sample_checkmark_points(morph_t, draw_t) else {
                 return;
             };
             let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
+            let oy = f32::from(bounds.origin.y) + y_off;
             let mut pb = rounded_stroke(stroke_px);
             for (idx, &(nx, ny)) in pts[..len].iter().enumerate() {
-                let p_xy = point(px(ox + nx * w), px(oy + ny * h));
+                let sx = 0.5 + (nx - 0.5) * scale;
+                let sy = 0.5 + (ny - 0.5) * scale;
+                let p_xy = point(px(ox + sx * w), px(oy + sy * h));
                 if idx == 0 {
                     pb.move_to(p_xy);
                 } else {
@@ -388,30 +503,46 @@ pub struct CheckmarkProps {
     pub id: ElementId,
     /// Current state (`Hidden`, `Checked`, or `Indeterminate`).
     pub state: CheckmarkState,
+    /// Entrance & exit motion style (`DrawPath` default, `ScalePop` for intact scale-in).
+    pub motion: CheckmarkMotion,
     /// Optical size tier (default [`CheckmarkSize::Md`] = `16 px`).
     pub size: CheckmarkSize,
     /// Optional explicit stroke weight (defaults to size-proportional width).
     pub stroke: Option<IconStroke>,
     /// Optional explicit stroke color (defaults to `theme.palette.on_surface`).
     pub color: Option<Hsla>,
-    /// When `true` and initially mounted in `Checked`/`Indeterminate`, draws in from `0 -> 1`
+    /// When `true` and initially mounted in `Checked`/`Indeterminate`, animates in from `0 -> 1`
     /// immediately (use for dynamic confirmations like `ButtonStatus::Success`; leave `false`
     /// for already-selected menu items or initial checkbox states).
     pub animate_on_mount: bool,
+    /// Internal external scale multiplier (`0.5..=1.25`) for parent slot-roll exit contraction.
+    pub(crate) scale: f32,
+    /// Internal subpixel vertical offset (in scaled pixels) for GPU-smooth slot rolls.
+    pub(crate) y_offset_px: f32,
 }
 
 impl CheckmarkProps {
-    /// Creates a [`CheckmarkProps`] with sensible defaults (`Md`, `animate_on_mount: false`).
+    /// Creates a [`CheckmarkProps`] with sensible defaults (`DrawPath`, `Md`, `animate_on_mount: false`).
     #[must_use]
     pub fn new(id: impl Into<ElementId>, state: CheckmarkState) -> Self {
         Self {
             id: id.into(),
             state,
+            motion: CheckmarkMotion::DrawPath,
             size: CheckmarkSize::Md,
             stroke: None,
             color: None,
             animate_on_mount: false,
+            scale: 1.0,
+            y_offset_px: 0.0,
         }
+    }
+
+    /// Selects the entrance & exit motion style (`DrawPath` or `ScalePop`).
+    #[must_use]
+    pub const fn motion(mut self, motion: CheckmarkMotion) -> Self {
+        self.motion = motion;
+        self
     }
 
     /// Sets the optical size tier.
@@ -441,6 +572,28 @@ impl CheckmarkProps {
         self.animate_on_mount = animate;
         self
     }
+
+    /// Sets an external optical scale multiplier (`0.5..=1.25`) for slot-roll choreography.
+    #[must_use]
+    pub(crate) fn scale(mut self, scale: f32) -> Self {
+        self.scale = if scale.is_finite() {
+            scale.clamp(0.5, 1.25)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Sets an internal subpixel vertical offset (scaled pixels) for GPU-smooth slot rolls.
+    #[must_use]
+    pub(crate) fn y_offset_px(mut self, y_offset_px: f32) -> Self {
+        self.y_offset_px = if y_offset_px.is_finite() {
+            y_offset_px.clamp(-64.0, 64.0)
+        } else {
+            0.0
+        };
+        self
+    }
 }
 
 /// Renders Skra's standalone animated GPU checkmark / indeterminate glyph.
@@ -459,6 +612,9 @@ pub fn checkmark(
         ),
     );
     let color = props.color.unwrap_or(theme.palette.on_surface);
+    let motion = props.motion;
+    let ext_scale = props.scale;
+    let y_off = props.y_offset_px;
     let plan = state.reconcile(props.state, props.animate_on_mount);
 
     let snap = theme.reduced_motion || theme.is_high_contrast;
@@ -474,7 +630,10 @@ pub fn checkmark(
     };
 
     let draw_cfg = if plan.entering {
-        checkmark_draw_spring()
+        match motion {
+            CheckmarkMotion::DrawPath => checkmark_draw_spring(),
+            CheckmarkMotion::ScalePop => checkmark_scale_spring(),
+        }
     } else {
         checkmark_retract_spring()
     };
@@ -500,20 +659,27 @@ pub fn checkmark(
         .child(div().w(box_sz).h(box_sz).flex_shrink_0().with_spring(
             SharedString::new_static("chk-draw"),
             draw_anim,
-            move |el, raw_draw: f32| {
-                st_draw.record_draw_frame(raw_draw);
-                let shaped_draw = shape_checkmark_draw(raw_draw);
+            move |el, raw_t: f32| {
+                st_draw.record_draw_frame(raw_t);
                 el.child(div().w(box_sz).h(box_sz).with_spring(
                     SharedString::new_static("chk-morph"),
                     morph_anim.clone(),
                     move |m_el, morph_t: f32| {
-                        m_el.child(paint_checkmark_frame(
+                        let Some((draw_t, scale, alpha, eff_stroke)) =
+                            resolve_checkmark_frame(motion, raw_t, stroke_px, ext_scale)
+                        else {
+                            return m_el.child(div().w(box_sz).h(box_sz).flex_shrink_0());
+                        };
+                        m_el.child(paint_checkmark_transformed(CheckmarkPaintSpec {
                             box_sz,
-                            stroke_px,
+                            stroke_px: eff_stroke,
                             color,
                             morph_t,
-                            shaped_draw,
-                        ))
+                            draw_t,
+                            scale,
+                            y_offset_px: y_off,
+                            alpha,
+                        }))
                     },
                 ))
             },
@@ -589,5 +755,33 @@ mod tests {
         let p_full = st.reconcile(CheckmarkState::Indeterminate, true);
         assert!(p_full.morph_snap);
         assert!(p_full.morph_target.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn scale_pop_keeps_full_path_intact_and_scales_cleanly_around_center() {
+        assert!(resolve_checkmark_frame(CheckmarkMotion::ScalePop, 0.0, 2.25, 1.0).is_none());
+        assert!(resolve_checkmark_frame(CheckmarkMotion::ScalePop, f32::NAN, 2.25, 1.0).is_none());
+
+        // Mid-pop: full path is intact (`draw_t == 1.0`), scale starts compact and grows smoothly.
+        let early = resolve_checkmark_frame(CheckmarkMotion::ScalePop, 0.25, 2.25, 1.0);
+        assert!(early.is_some());
+        let Some((draw_early, scale_early, alpha_early, stroke_early)) = early else {
+            return;
+        };
+        assert!((draw_early - 1.0).abs() < f32::EPSILON);
+        assert!((0.60..0.75).contains(&scale_early));
+        assert!((0.40..0.75).contains(&alpha_early));
+        assert!(stroke_early < 2.25);
+
+        // Rest (`raw_t = 1.0`): full size, full alpha, exact base stroke.
+        let rest = resolve_checkmark_frame(CheckmarkMotion::ScalePop, 1.0, 2.25, 1.0);
+        assert!(rest.is_some());
+        let Some((draw_rest, scale_rest, alpha_rest, stroke_rest)) = rest else {
+            return;
+        };
+        assert!((draw_rest - 1.0).abs() < f32::EPSILON);
+        assert!((scale_rest - 1.0).abs() < f32::EPSILON);
+        assert!((alpha_rest - 1.0).abs() < f32::EPSILON);
+        assert!((stroke_rest - 2.25).abs() < 0.001);
     }
 }

@@ -58,10 +58,13 @@ Only founder-approved components belong here. Pixel sizes, colors, and spring co
 
 ## Checkmark (`Checkmark`)
 
-<!-- component-meta: module=checkmark source=apps/desktop/src/ui/checkmark.rs symbols=checkmark,CheckmarkProps,CheckmarkState,CheckmarkSize,CheckmarkMotionState,paint_checkmark_frame,sample_checkmark_polyline,size,stroke,color,animate_on_mount -->
+<!-- component-meta: module=checkmark source=apps/desktop/src/ui/checkmark.rs symbols=checkmark,CheckmarkProps,CheckmarkState,CheckmarkMotion,CheckmarkSize,CheckmarkMotionState,paint_checkmark_frame,sample_checkmark_polyline,motion,size,stroke,color,animate_on_mount -->
 
-- **API:** `checkmark(theme, &CheckmarkProps::new(id, state).size(...).stroke(...).color(...).animate_on_mount(bool), &motion_state)`. Keep one persistent `CheckmarkMotionState` per instance.
-- **States:** `CheckmarkState::{Hidden, Checked, Indeterminate}` with canonical draw-in, crisp retract, symmetric center-outward `Indeterminate` reveal, and continuous `Checked <-> Indeterminate` morphing.
+- **API:** `checkmark(theme, &CheckmarkProps::new(id, state).motion(...).size(...).stroke(...).color(...).animate_on_mount(bool), &motion_state)`. Keep one persistent `CheckmarkMotionState` per instance.
+- **States:** `CheckmarkState::{Hidden, Checked, Indeterminate}` with crisp retract, symmetric center-outward `Indeterminate` reveal, and continuous `Checked <-> Indeterminate` morphing.
+- **Motion modes (`CheckmarkMotion`):**
+  - `DrawPath` (default): progressive calligraphic stroke draw (`0% -> 100%`) — use in `Checkbox` and standalone deliberate confirmations.
+  - `ScalePop`: full glyph intact from frame 1, scaling cleanly around its optical center (`0.56 -> 1.00`) — use inside cycling status transitions (`ButtonStatus::Success`) and compact indicators where path-drawing competes with vertical slot motion.
 - **Low-level helper:** `paint_checkmark_frame(...)` and `sample_checkmark_polyline(...)` for composite controls (e.g. `Checkbox`) that synchronize fill and vector glyph on the same frame.
 - **Strict UX rules:**
   - Always reuse `checkmark` (never draw ad-hoc check SVGs or custom check animations) so buttons, checkboxes, menus, and copy confirmations share one consistent glyph and timing.

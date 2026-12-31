@@ -16,7 +16,9 @@ use crate::ui::button::{
     CloseButtonVariant, close_button, skra_button,
 };
 use crate::ui::checkbox::{CheckboxProps, CheckboxState, checkbox};
-use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark};
+use crate::ui::checkmark::{
+    CheckmarkMotion, CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark,
+};
 use crate::ui::segmented::{SegmentedItem, SegmentedProps, SegmentedSize, segmented_control};
 use crate::ui::{ControlSize, UiIcon};
 
@@ -589,6 +591,43 @@ impl GalleryFoundationView {
             .detach();
     }
 
+    fn render_checkmark_motion_toggle(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let weak_motion = cx.entity().downgrade();
+        let motion_items = [
+            SegmentedItem::new("lab-chk-motion-draw", "Draw"),
+            SegmentedItem::new("lab-chk-motion-scale", "Scale"),
+        ];
+        let motion_idx = usize::from(self.lab.chk_motion == CheckmarkMotion::ScalePop);
+        segmented_control(
+            &self.theme,
+            SegmentedProps {
+                id_prefix: "lab-chk-motion",
+                size: SegmentedSize::Sm,
+                items: &motion_items,
+                selected: motion_idx,
+                focus_handle: Some(self.lab.chk_motion_focus.clone()),
+            },
+            &self.lab.chk_motion_seg,
+            window,
+            move |idx, window, cx| {
+                let next = if idx == 1 {
+                    CheckmarkMotion::ScalePop
+                } else {
+                    CheckmarkMotion::DrawPath
+                };
+                let _ = weak_motion.update(cx, |this, cx| {
+                    this.lab.chk_motion = next;
+                    cx.notify();
+                });
+                Self::trigger_checkmark_replay(weak_motion.clone(), &[0, 1], window, cx);
+            },
+        )
+    }
+
     fn render_checkmark_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let weak_seg = cx.entity().downgrade();
         let weak_replay = cx.entity().downgrade();
@@ -608,34 +647,41 @@ impl GalleryFoundationView {
             .items_center()
             .justify_between()
             .gap(self.theme.scaled(12.0))
-            .child(segmented_control(
-                &self.theme,
-                SegmentedProps {
-                    id_prefix: "lab-chk-state",
-                    size: SegmentedSize::Sm,
-                    items: &seg_items,
-                    selected: seg_idx,
-                    focus_handle: Some(self.lab.chk_state_focus.clone()),
-                },
-                &self.lab.chk_state_seg,
-                window,
-                move |idx, _w, cx| {
-                    let next = match idx {
-                        0 => CheckmarkState::Hidden,
-                        2 => CheckmarkState::Indeterminate,
-                        _ => CheckmarkState::Checked,
-                    };
-                    let _ = weak_seg.update(cx, |this, cx| {
-                        this.lab.chk_state = next;
-                        this.lab.chk_replay_next_epoch =
-                            this.lab.chk_replay_next_epoch.wrapping_add(1);
-                        let ep = this.lab.chk_replay_next_epoch;
-                        this.lab.chk_replay_hidden = [false; 2];
-                        this.lab.chk_replay_epochs = [ep; 2];
-                        cx.notify();
-                    });
-                },
-            ))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(10.0))
+                    .child(segmented_control(
+                        &self.theme,
+                        SegmentedProps {
+                            id_prefix: "lab-chk-state",
+                            size: SegmentedSize::Sm,
+                            items: &seg_items,
+                            selected: seg_idx,
+                            focus_handle: Some(self.lab.chk_state_focus.clone()),
+                        },
+                        &self.lab.chk_state_seg,
+                        window,
+                        move |idx, _w, cx| {
+                            let next = match idx {
+                                0 => CheckmarkState::Hidden,
+                                2 => CheckmarkState::Indeterminate,
+                                _ => CheckmarkState::Checked,
+                            };
+                            let _ = weak_seg.update(cx, |this, cx| {
+                                this.lab.chk_state = next;
+                                this.lab.chk_replay_next_epoch =
+                                    this.lab.chk_replay_next_epoch.wrapping_add(1);
+                                let ep = this.lab.chk_replay_next_epoch;
+                                this.lab.chk_replay_hidden = [false; 2];
+                                this.lab.chk_replay_epochs = [ep; 2];
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(self.render_checkmark_motion_toggle(window, cx)),
+            )
             .child(skra_button(
                 &self.theme,
                 ButtonProps::labeled("lab-chk-replay", "Replay")
@@ -667,7 +713,9 @@ impl GalleryFoundationView {
         let mut row = h_flex().items_end().gap(self.theme.scaled(28.0));
         for (s_idx, (sz, sz_lbl)) in sizes.iter().enumerate() {
             let id = format!("lab-chk-size-{s_idx}");
-            let props = CheckmarkProps::new(id, effective_state).size(*sz);
+            let props = CheckmarkProps::new(id, effective_state)
+                .motion(self.lab.chk_motion)
+                .size(*sz);
             row = row.child(
                 v_flex()
                     .items_center()
@@ -725,6 +773,7 @@ impl GalleryFoundationView {
         };
         let mk_tone = |id: &'static str, color: Hsla, idx: usize| {
             let props = CheckmarkProps::new(id, effective_state)
+                .motion(self.lab.chk_motion)
                 .size(CheckmarkSize::Lg)
                 .color(color);
             div()

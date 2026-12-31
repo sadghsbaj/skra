@@ -10,7 +10,9 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::motion::spring_from_token;
 use crate::theme::palette::generated::SpringToken;
-use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, checkmark};
+use crate::ui::checkmark::{
+    CheckmarkMotion, CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark,
+};
 use crate::ui::spinner::{SpinnerProps, SpinnerSize, SpinnerVariant, spinner};
 use crate::ui::{ControlSize, IconStroke};
 
@@ -182,8 +184,7 @@ fn build_success_layer(
     let st_ok = state.clone();
     let ok_chk_state = state.ok_check_state();
     let theme_ok = theme.clone();
-    let snap_immediate = reduced || theme.is_high_contrast;
-    let trigger_at: f32 = if label.is_some() { 0.56 } else { 0.28 };
+    let animate_check = state.should_animate_ok_check();
     let seed = spec.seed_from_idle.then_some(0.0);
 
     div()
@@ -204,14 +205,26 @@ fn build_success_layer(
                     }
                     return el;
                 }
-                // Delay the checkmark stroke until the `Success` row is crisp and nearly landed
-                // (while reserving the icon box from frame 1 so `"Saved"` never shifts laterally).
-                let chk_state =
-                    st_ok.step_ok_check_state(entering, ok_t >= trigger_at, snap_immediate);
-                let chk_props = CheckmarkProps::new("btn-ok-chk", chk_state)
+                // Inside cycling button states, the intact checkmark scales cleanly into place
+                // (`ScalePop`: 0.56 -> 1.00) in rhythm with the rising row, and gently contracts
+                // (`f.vector_scale`: 1.00 -> 0.86) on upward exit.
+                let ext_scale = if entering { 1.0 } else { f.vector_scale };
+                let mut chk_props = CheckmarkProps::new("btn-ok-chk", CheckmarkState::Checked)
+                    .motion(CheckmarkMotion::ScalePop)
                     .size(CheckmarkSize::Custom(icon_px))
                     .stroke(check_stroke)
-                    .color(check_color);
+                    .color(check_color)
+                    .animate_on_mount(animate_check)
+                    .scale(ext_scale);
+                if label.is_none() {
+                    // Icon-only Success glides subpixel-smoothly inside the GPU canvas (like Spinner).
+                    chk_props = chk_props.y_offset_px(f.y_px);
+                    return el.opacity(f.alpha).child(checkmark(
+                        &theme_ok,
+                        &chk_props,
+                        &ok_chk_state,
+                    ));
+                }
                 let mut row = h_flex()
                     .relative()
                     .top(px(f.y_px))
