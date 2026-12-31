@@ -9,7 +9,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
@@ -22,6 +22,7 @@ use skra_desktop::data::{DEFAULT_SPIKE_ROWS, SpikeStore};
 use skra_desktop::gallery::{GalleryFoundationView, LabSection};
 use skra_desktop::prefs::os::OsSignals;
 use skra_desktop::prefs::{AppPreferences, AppearancePref, ContrastPref, UiScale};
+use skra_desktop::ui::button::ButtonStatus;
 
 fn poll_ready<T: 'static>(task: gpui_kit::Task<T>) -> Result<T, String> {
     use std::future::Future as _;
@@ -218,7 +219,7 @@ fn render_gallery_png(spec: &GallerySceneSpec, out_path: &PathBuf) -> Result<(),
         GallerySetup::MenuOpen | GallerySetup::MenuMorph | GallerySetup::FeedbackOpen
     ) {
         // Advance GPUI's simulated scheduler clock so entrance animations & springs settle cleanly.
-        cx.advance_clock(std::time::Duration::from_millis(320));
+        cx.advance_clock(Duration::from_millis(320));
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -492,8 +493,163 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
     },
 ];
 
+fn capture_motion_frames(
+    cx: &mut HeadlessAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    out_dir: &std::path::Path,
+    frame_idx: &mut usize,
+    count: usize,
+) -> Result<(), String> {
+    let step = Duration::from_micros(16_667);
+    for _ in 0..count {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .map_err(|e| format!("motion render_frame failed: {e}"))?;
+        let image = cx
+            .capture_screenshot(handle)
+            .map_err(|e| format!("motion capture_screenshot failed: {e}"))?;
+        let path = out_dir.join(format!("frame_{:04}.png", *frame_idx));
+        image
+            .save(&path)
+            .map_err(|e| format!("failed saving {}: {e}", path.display()))?;
+        *frame_idx += 1;
+        cx.advance_clock(step);
+        cx.run_until_parked();
+    }
+    Ok(())
+}
+
+fn open_buttons_motion_window(
+    cx: &mut HeadlessAppContext,
+) -> Result<
+    (
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<GalleryFoundationView>,
+    ),
+    String,
+> {
+    cx.update(|cx| {
+        if let Err(err) = register_bundled_fonts(cx) {
+            eprintln!("Warning: failed to register bundled fonts: {err}");
+        }
+        gpui_kit::init(cx);
+    });
+    let prefs = AppPreferences {
+        appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        ui_scale: UiScale::Pct100,
+        ..AppPreferences::default()
+    };
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: gpui_kit::Point::default(),
+                    size: size(px(1080.0), px(840.0)),
+                })),
+                focus: false,
+                show: false,
+                ..WindowOptions::default()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut view =
+                        GalleryFoundationView::new(prefs, OsSignals::default(), None, window, cx);
+                    view.set_section(LabSection::Buttons, cx);
+                    view
+                })
+            },
+        )
+    });
+    cx.run_until_parked();
+    let (handle, view_entity) =
+        poll_ready(opening)?.map_err(|e| format!("failed opening motion window: {e}"))?;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .map_err(|e| format!("motion warmup frame failed: {e}"))?;
+    cx.advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    Ok((handle, view_entity))
+}
+
+fn render_button_motion_sequence(out_dir: &std::path::Path) -> Result<(), String> {
+    let start = Instant::now();
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed creating {}: {e}", out_dir.display()))?;
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(SkraAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    let (handle, view_entity) = open_buttons_motion_window(&mut cx)?;
+
+    let mut frame_idx = 0;
+    // Phase 0: Idle (100 ms)
+    capture_motion_frames(&mut cx, handle, out_dir, &mut frame_idx, 6)?;
+
+    // Phase 1: Idle -> Loading across all 4 demo buttons (600 ms)
+    cx.update_window(handle, |_, _, cx| {
+        view_entity.update(cx, |view, cx| {
+            for slot in 0..4 {
+                view.set_button_loading_status(slot, ButtonStatus::Loading, cx);
+            }
+        });
+    })
+    .map_err(|e| format!("phase 1 status update failed: {e}"))?;
+    capture_motion_frames(&mut cx, handle, out_dir, &mut frame_idx, 36)?;
+
+    // Phase 2: Loading -> Success (slots 0 & 3) and Loading -> Idle (slots 1 & 2) (800 ms)
+    cx.update_window(handle, |_, _, cx| {
+        view_entity.update(cx, |view, cx| {
+            view.set_button_loading_status(
+                0,
+                ButtonStatus::Success {
+                    label: Some("Saved".into()),
+                },
+                cx,
+            );
+            view.set_button_loading_status(1, ButtonStatus::Idle, cx);
+            view.set_button_loading_status(2, ButtonStatus::Idle, cx);
+            view.set_button_loading_status(3, ButtonStatus::Success { label: None }, cx);
+        });
+    })
+    .map_err(|e| format!("phase 2 status update failed: {e}"))?;
+    capture_motion_frames(&mut cx, handle, out_dir, &mut frame_idx, 48)?;
+
+    // Phase 3: Success -> Idle (slots 0 & 3) (500 ms)
+    cx.update_window(handle, |_, _, cx| {
+        view_entity.update(cx, |view, cx| {
+            view.set_button_loading_status(0, ButtonStatus::Idle, cx);
+            view.set_button_loading_status(3, ButtonStatus::Idle, cx);
+        });
+    })
+    .map_err(|e| format!("phase 3 status update failed: {e}"))?;
+    capture_motion_frames(&mut cx, handle, out_dir, &mut frame_idx, 30)?;
+
+    println!(
+        "Rendered {frame_idx} button-motion frames to {} in {} ms",
+        out_dir.display(),
+        start.elapsed().as_millis()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--button-motion") {
+        let out_dir = args
+            .get(1)
+            .map_or_else(|| PathBuf::from("button-motion"), PathBuf::from);
+        if let Err(err) = render_button_motion_sequence(&out_dir) {
+            eprintln!("Button motion capture failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let out_dir = args
         .first()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);

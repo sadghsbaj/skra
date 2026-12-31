@@ -309,6 +309,20 @@ impl GalleryFoundationView {
         cx.notify();
     }
 
+    /// Sets a Loading-demo button slot status directly for deterministic headless motion captures.
+    pub fn set_button_loading_status(
+        &mut self,
+        slot: usize,
+        status: crate::ui::button::ButtonStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = LabSection::Buttons;
+        if let Some(st) = self.lab.btn_loading_statuses.get_mut(slot) {
+            *st = status;
+            cx.notify();
+        }
+    }
+
     /// Switches the active Design Lab tab.
     pub fn set_section(&mut self, section: LabSection, cx: &mut Context<Self>) {
         if self.active_section != section {

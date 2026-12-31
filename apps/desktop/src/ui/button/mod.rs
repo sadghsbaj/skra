@@ -125,10 +125,17 @@ pub(super) enum LayerRollState {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum OkCheckMount {
+pub(super) enum OkCheckPhase {
+    /// Has not yet mounted a priming `Hidden` frame for `Checkmark`.
     #[default]
-    Animate,
-    Snap,
+    Armed,
+    /// Rendered at least one `Hidden` frame so GPUI seeded `progress = 0.0`; waiting for
+    /// `ok_t >= trigger_at` to latch `Triggered` for a frame-rate-independent `0 -> 1` draw.
+    Primed,
+    /// Checkmark has been triggered (stays `Checked` through rest & upward exit).
+    Triggered,
+    /// Mounted directly in `ButtonStatus::Success` — renders immediately settled at `Checked`.
+    SnapMounted,
 }
 
 #[derive(Debug, Default)]
@@ -145,9 +152,8 @@ struct ButtonStateInner {
     layer_rolls: [LayerRollState; 3],
     /// Transition memory for the canonical `Checkmark` inside `ButtonStatus::Success`.
     ok_check_state: CheckmarkMotionState,
-    /// `Snap` only when initially mounted directly in `ButtonStatus::Success` (so the checkmark
-    /// snaps visible alongside the snapped label); `Animate` on every runtime transition.
-    ok_check_mount: OkCheckMount,
+    /// Delayed-draw lifecycle phase for the `Success` checkmark.
+    ok_check_phase: OkCheckPhase,
 }
 
 /// Consolidated single-allocation interactive state tracked per button instance.
@@ -174,6 +180,7 @@ impl ButtonInteractionState {
         s.impulse_epoch = s.impulse_epoch.wrapping_add(1);
         s.last_success_label = None;
         s.ok_check_state.reset();
+        s.ok_check_phase = OkCheckPhase::Armed;
     }
 
     pub(in crate::ui) fn hovered(&self) -> bool {
@@ -309,18 +316,18 @@ impl ButtonInteractionState {
         }
         let first_morph_from_idle = s.morph_phase == StatusMorphPhase::IdleStatic;
         if s.morph_phase == StatusMorphPhase::Unseen {
-            s.ok_check_mount = if status.is_success() {
-                OkCheckMount::Snap
+            s.ok_check_phase = if status.is_success() {
+                OkCheckPhase::SnapMounted
             } else {
-                OkCheckMount::Animate
+                OkCheckPhase::Armed
             };
             if status.is_success() {
                 s.layer_rolls[2] = LayerRollState::Settled;
             } else {
                 s.layer_rolls[1] = LayerRollState::Settled;
             }
-        } else if !status.is_success() {
-            s.ok_check_mount = OkCheckMount::Animate;
+        } else if !status.is_success() && s.ok_check_phase == OkCheckPhase::SnapMounted {
+            s.ok_check_phase = OkCheckPhase::Triggered;
         }
         s.morph_phase = StatusMorphPhase::Armed;
         if first_morph_from_idle {
@@ -351,9 +358,9 @@ impl ButtonInteractionState {
                 }
             }
             LayerRollState::ExitingUp => {
-                // Only hand back to `Entering` at `t <= 0.40` where BOTH curves have `alpha == 0.0`
+                // Only hand back to `Entering` at `t <= 0.24` where BOTH curves have `alpha == 0.0`
                 // so crossing the exit tail never causes a phantom opacity flash below center.
-                if t <= 0.40 {
+                if t <= 0.24 {
                     LayerRollState::Entering
                 } else if entering && t >= 0.995 {
                     LayerRollState::Settled
@@ -370,14 +377,45 @@ impl ButtonInteractionState {
         self.inner.borrow().ok_check_state.clone()
     }
 
-    pub(super) fn ok_check_animates(&self) -> bool {
-        self.inner.borrow().ok_check_mount == OkCheckMount::Animate
+    /// Advances the delayed-draw `Checkmark` state machine while the `Success` layer is visible.
+    ///
+    /// Guarantees at least one `Hidden` priming frame before transitioning to `Checked` (unless
+    /// `snap_immediate` or `SnapMounted`), so `Checkmark` always draws `0 -> 1` smoothly even
+    /// across frame drops or low refresh rates.
+    pub(super) fn step_ok_check_state(
+        &self,
+        entering: bool,
+        ready_to_draw: bool,
+        snap_immediate: bool,
+    ) -> crate::ui::checkmark::CheckmarkState {
+        use crate::ui::checkmark::CheckmarkState;
+        let mut s = self.inner.borrow_mut();
+        match s.ok_check_phase {
+            OkCheckPhase::SnapMounted | OkCheckPhase::Triggered => CheckmarkState::Checked,
+            OkCheckPhase::Armed => {
+                if entering && snap_immediate {
+                    s.ok_check_phase = OkCheckPhase::Triggered;
+                    CheckmarkState::Checked
+                } else {
+                    s.ok_check_phase = OkCheckPhase::Primed;
+                    CheckmarkState::Hidden
+                }
+            }
+            OkCheckPhase::Primed => {
+                if entering && (snap_immediate || ready_to_draw) {
+                    s.ok_check_phase = OkCheckPhase::Triggered;
+                    CheckmarkState::Checked
+                } else {
+                    CheckmarkState::Hidden
+                }
+            }
+        }
     }
 
     pub(super) fn reset_ok_check_state(&self) {
         let mut s = self.inner.borrow_mut();
         s.ok_check_state.reset();
-        s.ok_check_mount = OkCheckMount::Animate;
+        s.ok_check_phase = OkCheckPhase::Armed;
     }
 }
 
@@ -792,19 +830,51 @@ mod tests {
         assert_eq!(st.arm_status_morph(&ButtonStatus::Loading), (true, true));
         assert_eq!(st.arm_status_morph(&ButtonStatus::Idle), (true, false));
 
-        // Initially mounted in Success skips seeding from Idle AND keeps Snap across double render.
+        // Initially mounted in Success skips seeding from Idle AND keeps SnapMounted across double render.
         let fresh = ButtonInteractionState::new();
         assert_eq!(
             fresh.arm_status_morph(&ButtonStatus::Success { label: None }),
             (true, false)
         );
-        assert!(!fresh.ok_check_animates());
+        assert_eq!(
+            fresh.inner.borrow().ok_check_phase,
+            OkCheckPhase::SnapMounted
+        );
         assert_eq!(
             fresh.arm_status_morph(&ButtonStatus::Success { label: None }),
             (true, false)
         );
-        assert!(!fresh.ok_check_animates());
+        assert_eq!(
+            fresh.inner.borrow().ok_check_phase,
+            OkCheckPhase::SnapMounted
+        );
+        assert_eq!(
+            fresh.step_ok_check_state(true, false, false),
+            crate::ui::checkmark::CheckmarkState::Checked
+        );
         let _ = fresh.arm_status_morph(&ButtonStatus::Loading);
-        assert!(fresh.ok_check_animates());
+        assert_eq!(fresh.inner.borrow().ok_check_phase, OkCheckPhase::Triggered);
+        fresh.reset_ok_check_state();
+        assert_eq!(fresh.inner.borrow().ok_check_phase, OkCheckPhase::Armed);
+
+        // Armed always emits one Hidden priming frame even if `ready_to_draw` is already true
+        // (e.g. after a frame drop), then triggers `Checked` on the next ready frame.
+        assert_eq!(
+            fresh.step_ok_check_state(true, true, false),
+            crate::ui::checkmark::CheckmarkState::Hidden
+        );
+        assert_eq!(fresh.inner.borrow().ok_check_phase, OkCheckPhase::Primed);
+        assert_eq!(
+            fresh.step_ok_check_state(true, true, false),
+            crate::ui::checkmark::CheckmarkState::Checked
+        );
+        assert_eq!(fresh.inner.borrow().ok_check_phase, OkCheckPhase::Triggered);
+
+        // Reduced Motion / High Contrast snaps directly to Checked without waiting for priming.
+        fresh.reset_ok_check_state();
+        assert_eq!(
+            fresh.step_ok_check_state(true, false, true),
+            crate::ui::checkmark::CheckmarkState::Checked
+        );
     }
 }

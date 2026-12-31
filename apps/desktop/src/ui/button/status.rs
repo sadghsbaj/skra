@@ -10,7 +10,7 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::motion::spring_from_token;
 use crate::theme::palette::generated::SpringToken;
-use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark};
+use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, checkmark};
 use crate::ui::spinner::{SpinnerProps, SpinnerSize, SpinnerVariant, spinner};
 use crate::ui::{ControlSize, IconStroke};
 
@@ -20,60 +20,91 @@ const LAYER_IDLE: usize = 0;
 const LAYER_LOAD: usize = 1;
 const LAYER_OK: usize = 2;
 
-/// Smooth, critically-damped spring for sequenced status slot rolls (`k = 420, ζ = 0.96`,
-/// ~200 ms). Outgoing clears completely in `[1.0..0.62]` (~65 ms) before incoming enters in
-/// `[0.40..0.92]` (~68..200 ms), guaranteeing zero double-exposure overlap (`alpha_out * alpha_in
-/// == 0`) and smooth monotonic pixel deceleration (`15 -> 16 -> 19 -> 23 -> 30 ms`) with zero
-/// late 1-px tail snap.
+/// Crisp, critically-damped lift-out spring (`k = 560, ζ = 1.0`, ~84 ms clear, zero undershoot).
 #[must_use]
-fn button_loading_spring() -> SpringConfig {
+fn slot_exit_spring() -> SpringConfig {
     spring_from_token(SpringToken {
-        stiffness: 420.0,
-        damping_ratio: 0.96,
-        duration_ms_fallback: 200,
+        stiffness: 560.0,
+        damping_ratio: 1.0,
+        duration_ms_fallback: 120,
+    })
+}
+
+/// Silky entrance spring (`k = 350, ζ = 0.92`, ~190 ms glide, monotonically decelerating pixel
+/// steps at 1x DPI with zero late 1-px tail pop).
+#[must_use]
+fn slot_enter_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 350.0,
+        damping_ratio: 0.92,
+        duration_ms_fallback: 190,
     })
 }
 
 #[must_use]
 const fn slot_roll_travel_px(size: ControlSize) -> f32 {
     match size {
-        ControlSize::Sm => 6.0,
-        ControlSize::Md => 7.0,
-        ControlSize::Lg => 8.0,
+        ControlSize::Sm => 9.0,
+        ControlSize::Md => 11.0,
+        ControlSize::Lg => 13.0,
     }
 }
 
-/// Computes `(alpha, y_offset_px)` for a sequenced, zero-overlap precision slot roll with exact
-/// $C^0$ continuity and zero Taffy integer-rounding tail snap:
-/// - `ExitingUp`: glides upward `0 -> -travel_px` and fades out (`(1 - p)^2`) completely by
-///   `t <= 0.62` (~65 ms) so the outgoing label/spinner clears the slot before incoming appears.
-/// - `Entering` / `Settled`: stays invisible until `t >= 0.40` (exact baton pass after outgoing
-///   clears), then glides smoothly `+travel_px -> 0` over `[0.40..0.92]` so `y_px` lands at exact
-///   `0.0` while still in motion.
 #[must_use]
-fn slot_roll_frame(
-    t: f32,
-    roll_state: LayerRollState,
-    travel_px: f32,
-    reduced: bool,
-) -> (f32, f32) {
+fn smoothstep(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Per-frame visual parameters for one slot-roll layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SlotFrame {
+    alpha: f32,
+    y_px: f32,
+    /// Subtle optical depth scale for GPU vector layers (e.g. `Spinner`: `0.84 -> 1.00 -> 0.86`).
+    vector_scale: f32,
+}
+
+/// Computes `(alpha, y_px, vector_scale)` for an asymmetric whisper-handover slot roll:
+/// - `ExitingUp` (`t: 1.0 -> 0.0`, `slot_exit_spring`): clears `0 -> -travel_px` with `smoothstep`
+///   dissolve across `[1.0..0.40]` (~84 ms), contracting vector scale `1.00 -> 0.86`.
+/// - `Entering` / `Settled` (`t: 0.0 -> 1.0`, `slot_enter_spring`): enters across `[0.24..0.94]`
+///   (~50..190 ms) with zero-slope `smoothstep` opacity bloom (no 1-frame pop, <2% handover
+///   product, ~16 px vertical separation at handover, zero empty-button blink), expanding vector
+///   scale `0.84 -> 1.00`.
+#[must_use]
+fn slot_roll_frame(t: f32, roll_state: LayerRollState, travel_px: f32, reduced: bool) -> SlotFrame {
     let clamped = t.clamp(0.0, 1.0);
     if reduced {
-        return (clamped, 0.0);
+        return SlotFrame {
+            alpha: clamped,
+            y_px: 0.0,
+            vector_scale: 1.0,
+        };
     }
     match roll_state {
         LayerRollState::Entering | LayerRollState::Settled => {
-            let in_u = ((clamped - 0.40) / 0.52).clamp(0.0, 1.0);
-            let alpha = in_u.powf(0.75);
+            let in_u = ((clamped - 0.24) / 0.70).clamp(0.0, 1.0);
+            let alpha = smoothstep(in_u / 0.75);
             let y_px = (1.0 - in_u) * travel_px;
-            (alpha, y_px)
+            let vector_scale = 0.84 + 0.16 * smoothstep(in_u);
+            SlotFrame {
+                alpha,
+                y_px,
+                vector_scale,
+            }
         }
         LayerRollState::ExitingUp => {
-            let exit_p = ((1.0 - clamped) / 0.38).clamp(0.0, 1.0);
-            let rem = 1.0 - exit_p;
-            let alpha = rem * rem;
-            let y_px = -exit_p * travel_px;
-            (alpha, y_px)
+            let exit_u = ((1.0 - clamped) / 0.60).clamp(0.0, 1.0);
+            let eased = smoothstep(exit_u);
+            let alpha = 1.0 - eased;
+            let y_px = -exit_u * travel_px;
+            let vector_scale = 1.0 - 0.14 * eased;
+            SlotFrame {
+                alpha,
+                y_px,
+                vector_scale,
+            }
         }
     }
 }
@@ -91,11 +122,17 @@ pub(super) struct StatusMorphSpec {
 }
 
 fn make_layer_spring(
+    entering: bool,
     target: f32,
     seed_from: Option<f32>,
     playback: SpringPlayback,
 ) -> SpringAnimation<f32> {
-    let mut anim = SpringAnimation::new(button_loading_spring())
+    let cfg = if entering {
+        slot_enter_spring()
+    } else {
+        slot_exit_spring()
+    };
+    let mut anim = SpringAnimation::new(cfg)
         .to(target)
         .with_epsilon(0.004)
         .playback(playback);
@@ -144,8 +181,9 @@ fn build_success_layer(
     let text_fg = spec.fg;
     let st_ok = state.clone();
     let ok_chk_state = state.ok_check_state();
-    let animate_ok_check = state.ok_check_animates();
     let theme_ok = theme.clone();
+    let snap_immediate = reduced || theme.is_high_contrast;
+    let trigger_at: f32 = if label.is_some() { 0.56 } else { 0.28 };
     let seed = spec.seed_from_idle.then_some(0.0);
 
     div()
@@ -156,24 +194,27 @@ fn build_success_layer(
         .justify_center()
         .with_spring(
             SharedString::new_static("btn-status-ok"),
-            make_layer_spring(target, seed, spec.playback),
+            make_layer_spring(entering, target, seed, spec.playback),
             move |el, ok_t: f32| {
                 let roll = st_ok.advance_layer_roll(LAYER_OK, ok_t, entering);
-                let (alpha, y_px) = slot_roll_frame(ok_t, roll, travel, reduced);
-                if alpha <= 0.005 {
+                let f = slot_roll_frame(ok_t, roll, travel, reduced);
+                if f.alpha <= 0.005 {
                     if !entering {
                         st_ok.reset_ok_check_state();
                     }
                     return el;
                 }
-                let chk_props = CheckmarkProps::new("btn-ok-chk", CheckmarkState::Checked)
+                // Delay the checkmark stroke until the `Success` row is crisp and nearly landed
+                // (while reserving the icon box from frame 1 so `"Saved"` never shifts laterally).
+                let chk_state =
+                    st_ok.step_ok_check_state(entering, ok_t >= trigger_at, snap_immediate);
+                let chk_props = CheckmarkProps::new("btn-ok-chk", chk_state)
                     .size(CheckmarkSize::Custom(icon_px))
                     .stroke(check_stroke)
-                    .color(check_color)
-                    .animate_on_mount(entering && animate_ok_check);
+                    .color(check_color);
                 let mut row = h_flex()
                     .relative()
-                    .top(px(y_px))
+                    .top(px(f.y_px))
                     .min_w_0()
                     .max_w_full()
                     .pl(pad_l)
@@ -193,7 +234,7 @@ fn build_success_layer(
                             .child(lbl.clone()),
                     );
                 }
-                el.opacity(alpha).child(row)
+                el.opacity(f.alpha).child(row)
             },
         )
         .into_any_element()
@@ -230,14 +271,15 @@ pub(super) fn wrap_status_morph(
         .with_spring(
             SharedString::new_static("btn-status-idle"),
             make_layer_spring(
+                idle_enter,
                 idle_target,
                 spec.seed_from_idle.then_some(1.0),
                 spec.playback,
             ),
             move |el, t: f32| {
                 let roll = st_idle.advance_layer_roll(LAYER_IDLE, t, idle_enter);
-                let (alpha, y_px) = slot_roll_frame(t, roll, travel, reduced);
-                el.top(px(y_px)).opacity(alpha)
+                let f = slot_roll_frame(t, roll, travel, reduced);
+                el.top(px(f.y_px)).opacity(f.alpha)
             },
         );
 
@@ -250,25 +292,26 @@ pub(super) fn wrap_status_morph(
         .with_spring(
             SharedString::new_static("btn-status-load"),
             make_layer_spring(
+                load_enter,
                 load_target,
                 spec.seed_from_idle.then_some(0.0),
                 spec.playback,
             ),
             move |el, t: f32| {
                 let roll = st_load.advance_layer_roll(LAYER_LOAD, t, load_enter);
-                let (alpha, y_px) = slot_roll_frame(t, roll, travel, reduced);
-                if alpha <= 0.005 {
+                let f = slot_roll_frame(t, roll, travel, reduced);
+                if f.alpha <= 0.005 {
                     el
                 } else {
-                    el.opacity(alpha).child(
-                        div().relative().top(px(y_px)).child(spinner(
-                            &theme_cl,
-                            &SpinnerProps::new(SharedString::new_static("btn-load-spin"))
-                                .variant(SpinnerVariant::Comet)
-                                .size(spinner_sz)
-                                .color(spinner_color),
-                        )),
-                    )
+                    el.opacity(f.alpha).child(spinner(
+                        &theme_cl,
+                        &SpinnerProps::new(SharedString::new_static("btn-load-spin"))
+                            .variant(SpinnerVariant::Comet)
+                            .size(spinner_sz)
+                            .color(spinner_color)
+                            .y_offset_px(f.y_px)
+                            .scale(f.vector_scale),
+                    ))
                 }
             },
         );
@@ -299,9 +342,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slot_roll_frame_is_continuous_on_mid_entry_and_mid_exit_reversals() {
+    fn slot_roll_frame_is_continuous_with_whisper_handover_and_zero_tail_pop() {
         let st = ButtonInteractionState::new();
-        let travel = 7.0;
+        let travel = 10.0;
 
         // Mid-entry reversal stays in `Entering` (no vertical/alpha teleport).
         let r_in = st.advance_layer_roll(LAYER_OK, 0.55, true);
@@ -313,24 +356,42 @@ mod tests {
             slot_roll_frame(0.55, r_abort, travel, false)
         );
 
-        // Zero double-exposure overlap: for symmetric outgoing (1 - p) and incoming (p),
-        // at least one layer is always 0.0 opacity.
-        for step in 0_u16..=100 {
-            let p = f32::from(step) / 100.0;
-            let a_out = slot_roll_frame(1.0 - p, LayerRollState::ExitingUp, travel, false).0;
-            let a_in = slot_roll_frame(p, LayerRollState::Entering, travel, false).0;
+        // Whisper handover: across the dual-spring transition, no muddy double exposure
+        // (`a_out * a_in <= 0.03`) and no empty-button blink (`a_out + a_in >= 0.20`).
+        let mut s_out = gpui_kit::SpringState {
+            position: 1.0,
+            velocity: 0.0,
+        };
+        let mut s_in = gpui_kit::SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+        let exit_cfg = slot_exit_spring();
+        let enter_cfg = slot_enter_spring();
+        for _ in 0..30 {
+            s_out = exit_cfg.step(s_out, 0.0, 1.0 / 120.0);
+            s_in = enter_cfg.step(s_in, 1.0, 1.0 / 120.0);
+            let f_out = slot_roll_frame(s_out.position, LayerRollState::ExitingUp, travel, false);
+            let f_in = slot_roll_frame(s_in.position, LayerRollState::Entering, travel, false);
             assert!(
-                a_out * a_in <= f32::EPSILON,
-                "layers overlapped at p={p}: a_out={a_out}, a_in={a_in}"
+                f_out.alpha * f_in.alpha <= 0.03,
+                "muddy overlap: out={}, in={}",
+                f_out.alpha,
+                f_in.alpha
+            );
+            assert!(
+                f_out.alpha + f_in.alpha >= 0.20,
+                "empty blink: out={}, in={}",
+                f_out.alpha,
+                f_in.alpha
             );
         }
 
-        // Lands cleanly at exact y = 0.0 and alpha = 1.0 by t = 0.92 (zero late 1-px tail pop).
-        let (a_land, y_land) = slot_roll_frame(0.92, LayerRollState::Entering, travel, false);
-        assert!((a_land - 1.0).abs() < f32::EPSILON && y_land.abs() < f32::EPSILON);
+        // Lands cleanly at exact y = 0.0 and alpha = 1.0 by t = 0.94 (zero late 1-px tail pop).
+        let f_land = slot_roll_frame(0.94, LayerRollState::Entering, travel, false);
+        assert!((f_land.alpha - 1.0).abs() < f32::EPSILON && f_land.y_px.abs() < f32::EPSILON);
 
-        // Settled layer exits upward; mid-exit re-entry at t = 0.80 stays on the same upward
-        // curve (`ExitingUp`) so reversing before disappearing has zero jump.
+        // Settled layer exits upward; mid-exit re-entry at t = 0.80 stays on `ExitingUp`.
         assert_eq!(
             st.advance_layer_roll(LAYER_OK, 1.0, true),
             LayerRollState::Settled
@@ -339,24 +400,23 @@ mod tests {
         let r_reenter = st.advance_layer_roll(LAYER_OK, 0.80, true);
         assert_eq!(r_exit, LayerRollState::ExitingUp);
         assert_eq!(r_reenter, LayerRollState::ExitingUp);
-        let (a_exit, y_exit) = slot_roll_frame(0.80, r_exit, travel, false);
-        let (a_re, y_re) = slot_roll_frame(0.80, r_reenter, travel, false);
-        assert!(y_exit < 0.0);
-        assert!((y_exit - y_re).abs() < f32::EPSILON);
-        assert!((a_exit - a_re).abs() < f32::EPSILON);
+        let f_exit = slot_roll_frame(0.80, r_exit, travel, false);
+        let f_re = slot_roll_frame(0.80, r_reenter, travel, false);
+        assert!(f_exit.y_px < 0.0);
+        assert_eq!(f_exit, f_re);
 
-        // Across `(0.40, 0.62]`, stays in `ExitingUp` with `alpha == 0.0` (zero phantom flash!),
-        // then hands back to `Entering` at `t <= 0.40` where `Entering` is also `alpha == 0.0`.
-        for t in [0.62_f32, 0.50, 0.41] {
+        // Across `(0.24, 0.40]`, stays in `ExitingUp` with `alpha == 0.0` (zero phantom flash!),
+        // then hands back to `Entering` at `t <= 0.24` where `Entering` is also `alpha == 0.0`.
+        for t in [0.40_f32, 0.30, 0.25] {
             let r = st.advance_layer_roll(LAYER_OK, t, false);
             assert_eq!(r, LayerRollState::ExitingUp);
-            assert_eq!(slot_roll_frame(t, r, travel, false).0, 0.0);
+            assert_eq!(slot_roll_frame(t, r, travel, false).alpha, 0.0);
         }
-        let r_reset = st.advance_layer_roll(LAYER_OK, 0.40, false);
+        let r_reset = st.advance_layer_roll(LAYER_OK, 0.24, false);
         assert_eq!(r_reset, LayerRollState::Entering);
-        assert_eq!(slot_roll_frame(0.40, r_reset, travel, false).0, 0.0);
+        assert_eq!(slot_roll_frame(0.24, r_reset, travel, false).alpha, 0.0);
 
-        let (a_red, y_red) = slot_roll_frame(0.5, LayerRollState::ExitingUp, travel, true);
-        assert!((a_red - 0.5).abs() < f32::EPSILON && y_red.abs() < f32::EPSILON);
+        let f_red = slot_roll_frame(0.5, LayerRollState::ExitingUp, travel, true);
+        assert!((f_red.alpha - 0.5).abs() < f32::EPSILON && f_red.y_px.abs() < f32::EPSILON);
     }
 }

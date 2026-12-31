@@ -98,6 +98,10 @@ pub struct SpinnerProps {
     pub size: SpinnerSize,
     /// Optional explicit foreground color (defaults to `theme.palette.on_surface`).
     pub color: Option<Hsla>,
+    /// Internal subpixel vertical offset (in scaled pixels) for GPU-smooth slot rolls.
+    pub(crate) y_offset_px: f32,
+    /// Internal optical scale multiplier (`0.5..=1.25`) for depth-breathing entrance/exit.
+    pub(crate) scale: f32,
 }
 
 impl SpinnerProps {
@@ -109,6 +113,8 @@ impl SpinnerProps {
             variant: SpinnerVariant::Comet,
             size: SpinnerSize::Md,
             color: None,
+            y_offset_px: 0.0,
+            scale: 1.0,
         }
     }
 
@@ -132,6 +138,28 @@ impl SpinnerProps {
         self.color = Some(color);
         self
     }
+
+    /// Applies a subpixel vertical offset inside the GPU canvas (bypassing Taffy integer snapping).
+    #[must_use]
+    pub(crate) fn y_offset_px(mut self, y_px: f32) -> Self {
+        self.y_offset_px = if y_px.is_finite() {
+            y_px.clamp(-64.0, 64.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Applies an optical scale factor (`0.5..=1.25`) to the painted GPU spinner radius.
+    #[must_use]
+    pub(crate) fn scale(mut self, scale: f32) -> Self {
+        self.scale = if scale.is_finite() {
+            scale.clamp(0.5, 1.25)
+        } else {
+            1.0
+        };
+        self
+    }
 }
 
 /// Renders a smooth, GPU-accelerated Skra `Spinner`.
@@ -144,6 +172,8 @@ pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
     let stroke_w = f32::from(theme.scaled(props.size.stroke_px()));
     let color = props.color.unwrap_or(theme.palette.on_surface);
     let variant = props.variant;
+    let y_off = props.y_offset_px;
+    let scale = props.scale;
 
     if theme.reduced_motion {
         let static_color = if theme.is_high_contrast {
@@ -210,8 +240,9 @@ pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
                                 return;
                             }
                             let cx = f32::from(bounds.origin.x) + w * 0.5;
-                            let cy = f32::from(bounds.origin.y) + h * 0.5;
-                            let radius = ((w.min(h) - stroke_w) * 0.5).max(1.0);
+                            let cy = f32::from(bounds.origin.y) + h * 0.5 + y_off;
+                            let radius = (((w.min(h) - stroke_w) * 0.5) * scale).max(1.0);
+                            let eff_stroke = stroke_w * (0.85 + 0.15 * scale);
                             paint_spinner_frame(
                                 window,
                                 variant,
@@ -219,7 +250,7 @@ pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
                                     cx,
                                     cy,
                                     radius,
-                                    stroke_w,
+                                    stroke_w: eff_stroke,
                                     delta: d,
                                     color,
                                 },
