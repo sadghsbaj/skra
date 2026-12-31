@@ -289,27 +289,44 @@ fn build_slider_track_bar(
     bar
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThumbInteraction {
+    Disabled,
+    Idle,
+    Hovered,
+    Dragging,
+}
+
+impl ThumbInteraction {
+    const fn resolve(disabled: bool, hovered: bool, dragging: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else if dragging {
+            Self::Dragging
+        } else if hovered {
+            Self::Hovered
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ThumbMetrics {
-    hovered: bool,
-    dragging: bool,
+    interaction: ThumbInteraction,
     show_focus: bool,
     dim: f32,
 }
 
-fn thumb_dimensions_px(theme: &SkraTheme, hovered: bool, dragging: bool) -> (f32, f32) {
+fn thumb_dimensions_px(theme: &SkraTheme, interaction: ThumbInteraction) -> (f32, f32) {
     if theme.reduced_motion {
         return (22.0, 16.0);
     }
-    let width_px = if dragging {
-        26.0
-    } else if hovered {
-        24.0
-    } else {
-        22.0
-    };
-    let height_px = if hovered && !dragging { 17.5 } else { 16.0 };
-    (width_px, height_px)
+    match interaction {
+        ThumbInteraction::Dragging => (26.0, 16.0),
+        ThumbInteraction::Hovered => (24.0, 17.5),
+        ThumbInteraction::Idle | ThumbInteraction::Disabled => (22.0, 16.0),
+    }
 }
 
 fn build_animated_thumb(
@@ -318,7 +335,7 @@ fn build_animated_thumb(
     m: ThumbMetrics,
 ) -> gpui_kit::AnyElement {
     let p = theme.palette;
-    let (width_px, height_px) = thumb_dimensions_px(theme, m.hovered, m.dragging);
+    let (width_px, height_px) = thumb_dimensions_px(theme, m.interaction);
     let thumb_w = theme.scaled(width_px);
     let thumb_h = theme.scaled(height_px);
 
@@ -347,20 +364,26 @@ fn build_animated_thumb(
         gpui_kit::Styled::h,
     );
 
-    div()
+    let mut slot = div()
         .id(SharedString::from(format!("{id}-thumb")))
         .flex()
         .items_center()
         .justify_center()
-        .child(inner_h)
-        .with_spring(
-            SharedString::from(format!("{id}-thumb-w")),
-            SpringAnimation::new(spatial_control())
-                .to(thumb_w)
-                .with_epsilon(0.1),
-            gpui_kit::Styled::w,
-        )
-        .into_any_element()
+        .child(inner_h);
+    match m.interaction {
+        ThumbInteraction::Disabled => {}
+        ThumbInteraction::Dragging => slot = slot.cursor_grabbing(),
+        ThumbInteraction::Idle | ThumbInteraction::Hovered => slot = slot.cursor_grab(),
+    }
+
+    slot.with_spring(
+        SharedString::from(format!("{id}-thumb-w")),
+        SpringAnimation::new(spatial_control())
+            .to(thumb_w)
+            .with_epsilon(0.1),
+        gpui_kit::Styled::w,
+    )
+    .into_any_element()
 }
 
 #[derive(Clone, Copy)]
@@ -472,8 +495,7 @@ pub fn slider(
             usable_w,
             base_half_thumb,
             thumb: ThumbMetrics {
-                hovered,
-                dragging,
+                interaction: ThumbInteraction::resolve(props.disabled, hovered, dragging),
                 show_focus,
                 dim,
             },
@@ -491,13 +513,16 @@ pub fn slider(
         .h(theme.scaled(28.0))
         .flex()
         .items_center()
-        .child(synced_track)
-        .on_prepaint(move |b, window, _cx| {
-            if bounds_sink.get() != b {
-                bounds_sink.set(b);
-                window.on_next_frame(|w, _cx| w.refresh());
-            }
-        });
+        .child(synced_track);
+    if dragging {
+        track_hit = track_hit.cursor_grabbing();
+    }
+    track_hit = track_hit.on_prepaint(move |b, window, _cx| {
+        if bounds_sink.get() != b {
+            bounds_sink.set(b);
+            window.on_next_frame(|w, _cx| w.refresh());
+        }
+    });
 
     if !props.disabled {
         track_hit = track_hit.child(build_window_drag_tracker(

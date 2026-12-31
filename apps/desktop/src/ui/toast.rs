@@ -231,18 +231,11 @@ impl ToastQueue {
     }
 
     fn find_visible_dedupe(&self, spec: &ToastSpec) -> Option<usize> {
+        let key = spec.dedupe_key.as_ref()?;
         self.items
             .iter()
             .take(MAX_VISIBLE_TOASTS)
-            .position(|existing| match (&existing.dedupe_key, &spec.dedupe_key) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => {
-                    existing.severity == spec.severity
-                        && existing.title == spec.title
-                        && existing.description == spec.description
-                }
-                _ => false,
-            })
+            .position(|existing| existing.dedupe_key.as_ref() == Some(key))
     }
 
     fn enforce_visible_and_queue_caps(&mut self) -> Option<ToastRecord> {
@@ -545,15 +538,15 @@ impl ToastHost {
 
     fn compute_visible_bottoms(&self, scale: f32) -> HashMap<u64, Pixels> {
         let heights = self.card_heights.borrow();
-        let gap = 10.0 * scale;
+        let gap = 8.0 * scale;
         let mut cursor_y = 0.0_f32;
         let mut out = HashMap::with_capacity(MAX_VISIBLE_TOASTS);
         for rec in self.queue.visible() {
             out.insert(rec.id, px(cursor_y));
             let est_h = if rec.description.is_some() {
-                68.0 * scale
+                60.0 * scale
             } else {
-                48.0 * scale
+                44.0 * scale
             };
             let h = heights.get(&rec.id).map_or(est_h, |p| f32::from(*p));
             cursor_y += h + gap;
@@ -577,8 +570,8 @@ impl ToastHost {
         let mut stack = div()
             .id("skra-toast-stack")
             .relative()
-            .w(theme.scaled(400.0))
-            .h(theme.scaled(320.0));
+            .w(theme.scaled(360.0))
+            .h(theme.scaled(280.0));
 
         // Render exiting ghosts behind active cards so remaining toasts glide smoothly over them.
         for ghost in &self.exiting {
@@ -620,21 +613,22 @@ impl ToastHost {
         };
         let has_desc = ghost.record.description.is_some();
 
-        let card = squircle_box(overlay_panel_style(theme, 15.0))
-            .min_w(theme.scaled(312.0))
-            .max_w(theme.scaled(400.0))
-            .pl(theme.scaled(14.0))
-            .pr(theme.scaled(10.0))
-            .py(theme.scaled(if has_desc { 12.0 } else { 10.0 }))
+        let card = squircle_box(overlay_panel_style(theme, 12.5))
+            .w(theme.scaled(348.0))
+            .flex()
+            .items_center()
+            .pl(theme.scaled(13.0))
+            .pr(theme.scaled(9.0))
+            .py(theme.scaled(if has_desc { 11.0 } else { 10.0 }))
             .child(Self::render_toast_inner_static(
                 theme,
                 &ghost.record,
                 window,
             ));
 
+        // Animate `right(-dx)` ONLY (never both `left` and `right`) so card width stays locked!
         div()
             .absolute()
-            .right_0()
             .bottom(ghost.frozen_bottom)
             .child(card)
             .with_animation(
@@ -642,8 +636,8 @@ impl ToastHost {
                 Animation::new(dur),
                 move |el, delta: f32| {
                     let eased = ease_out_cubic(delta);
-                    let dx = if reduced { 0.0 } else { 24.0 * eased };
-                    el.opacity((1.0 - eased).clamp(0.0, 1.0)).left(px(dx))
+                    let dx = if reduced { 0.0 } else { 28.0 * eased };
+                    el.opacity((1.0 - eased).clamp(0.0, 1.0)).right(px(-dx))
                 },
             )
     }
@@ -666,16 +660,16 @@ impl ToastHost {
         };
         let heights_sink = Rc::clone(&self.card_heights);
 
-        let card = squircle_box(overlay_panel_style(theme, 15.0))
+        let card = squircle_box(overlay_panel_style(theme, 12.5))
             .id(ElementId::from(SharedString::from(format!(
                 "toast-card-{id}"
             ))))
-            .min_w(theme.scaled(312.0))
-            .max_w(theme.scaled(400.0))
-            .min_h(theme.scaled(if has_desc { 58.0 } else { 46.0 }))
-            .pl(theme.scaled(14.0))
-            .pr(theme.scaled(10.0))
-            .py(theme.scaled(if has_desc { 12.0 } else { 10.0 }))
+            .w(theme.scaled(348.0))
+            .flex()
+            .items_center()
+            .pl(theme.scaled(13.0))
+            .pr(theme.scaled(9.0))
+            .py(theme.scaled(if has_desc { 11.0 } else { 10.0 }))
             .occlude()
             .on_prepaint(move |b, window, _cx| {
                 let mut map = heights_sink.borrow_mut();
@@ -693,7 +687,7 @@ impl ToastHost {
                 Animation::new(dur),
                 move |el, delta: f32| {
                     let eased = ease_out_cubic(delta);
-                    let dy = if reduced { 0.0 } else { 16.0 * (1.0 - eased) };
+                    let dy = if reduced { 0.0 } else { 14.0 * (1.0 - eased) };
                     el.opacity(0.15 + 0.85 * eased).top(px(dy))
                 },
             );
@@ -709,24 +703,19 @@ impl ToastHost {
 
     fn render_toast_copy(theme: &SkraTheme, rec: &ToastRecord) -> Div {
         let p = theme.palette;
-        let title_text = if rec.repeat_count > 1 {
-            SharedString::from(format!("{} (×{})", rec.title, rec.repeat_count))
-        } else {
-            rec.title.clone()
-        };
         let mut copy = v_flex().flex_1().min_w_0().gap(theme.scaled(2.0)).child(
             div()
-                .text_size(theme.scaled(14.5))
-                .line_height(theme.scaled(20.0))
+                .text_size(theme.scaled(13.5))
+                .line_height(theme.scaled(18.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.on_surface)
-                .child(title_text),
+                .child(rec.title.clone()),
         );
         if let Some(desc) = &rec.description {
             copy = copy.child(
                 div()
-                    .text_size(theme.scaled(13.0))
-                    .line_height(theme.scaled(18.0))
+                    .text_size(theme.scaled(12.5))
+                    .line_height(theme.scaled(16.5))
                     .text_color(p.on_surface_variant)
                     .child(desc.clone()),
             );
@@ -735,20 +724,17 @@ impl ToastHost {
     }
 
     fn render_toast_inner_static(theme: &SkraTheme, rec: &ToastRecord, window: &Window) -> Div {
-        let has_desc = rec.description.is_some();
-        let icon = div()
-            .mt(theme.scaled(if has_desc { 2.0 } else { 0.0 }))
-            .child(render_icon(
-                rec.severity.icon(),
-                theme.scaled(16.0),
-                1.85,
-                rec.severity.icon_color(theme),
-            ));
+        let icon = render_icon(
+            rec.severity.icon(),
+            theme.scaled(16.0),
+            1.8,
+            rec.severity.icon_color(theme),
+        );
 
         let mut actions = h_flex()
             .flex_shrink_0()
             .items_center()
-            .gap(theme.scaled(4.0));
+            .gap(theme.scaled(6.0));
         if let Some(act) = &rec.action {
             actions = actions.child(skra_button(
                 theme,
@@ -756,7 +742,7 @@ impl ToastHost {
                     SharedString::from(format!("toast-ghost-{}-action", rec.id)),
                     act.label.clone(),
                 )
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Primary)
                 .size(ControlSize::Sm),
                 &rec.action_btn_state,
                 window,
@@ -775,16 +761,13 @@ impl ToastHost {
             |_, _, _| {},
         ));
 
-        let row = if has_desc {
-            h_flex().items_start()
-        } else {
-            h_flex().items_center()
-        };
-        row.w_full()
+        h_flex()
+            .w_full()
+            .items_center()
             .gap(theme.scaled(10.0))
             .child(icon)
             .child(Self::render_toast_copy(theme, rec))
-            .child(div().flex_shrink_0().self_center().child(actions))
+            .child(actions)
     }
 
     fn render_toast_inner(
@@ -794,20 +777,17 @@ impl ToastHost {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = rec.id;
-        let has_desc = rec.description.is_some();
-        let icon = div()
-            .mt(theme.scaled(if has_desc { 2.0 } else { 0.0 }))
-            .child(render_icon(
-                rec.severity.icon(),
-                theme.scaled(16.0),
-                1.85,
-                rec.severity.icon_color(theme),
-            ));
+        let icon = render_icon(
+            rec.severity.icon(),
+            theme.scaled(16.0),
+            1.8,
+            rec.severity.icon_color(theme),
+        );
 
         let mut actions = h_flex()
             .flex_shrink_0()
             .items_center()
-            .gap(theme.scaled(4.0));
+            .gap(theme.scaled(6.0));
         if let Some(act) = &rec.action {
             let dismiss_handle = cx.entity().downgrade();
             actions = actions.child(skra_button(
@@ -816,7 +796,7 @@ impl ToastHost {
                     SharedString::from(format!("toast-{id}-action")),
                     act.label.clone(),
                 )
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Primary)
                 .size(ControlSize::Sm),
                 &rec.action_btn_state,
                 window,
@@ -847,16 +827,13 @@ impl ToastHost {
             },
         ));
 
-        let row = if has_desc {
-            h_flex().items_start()
-        } else {
-            h_flex().items_center()
-        };
-        row.w_full()
+        h_flex()
+            .w_full()
+            .items_center()
             .gap(theme.scaled(10.0))
             .child(icon)
             .child(Self::render_toast_copy(theme, rec))
-            .child(div().flex_shrink_0().self_center().child(actions))
+            .child(actions)
     }
 }
 
@@ -890,22 +867,25 @@ mod tests {
         assert_eq!(out1.id, out2.id);
         assert_eq!(q.visible()[0].repeat_count, 2);
 
-        // Push 3 more transient toasts: newest is ALWAYS visible at index 0, and oldest transient
-        // toast is evicted cleanly once > MAX_VISIBLE_TOASTS.
-        let _ = q.push(ToastSpec {
-            title: "Second".into(),
+        // Identical toasts with `dedupe_key: None` MUST stack independently (never auto-deduped).
+        let a = q.push(ToastSpec {
+            title: "Same Title".into(),
             description: None,
             severity: ToastSeverity::Info,
             dedupe_key: None,
             action: None,
         });
-        let _ = q.push(ToastSpec {
-            title: "Third".into(),
+        let b = q.push(ToastSpec {
+            title: "Same Title".into(),
             description: None,
             severity: ToastSeverity::Info,
             dedupe_key: None,
             action: None,
         });
+        assert_ne!(a.id, b.id);
+        assert_eq!(q.visible().len(), MAX_VISIBLE_TOASTS);
+
+        // Pushing a 4th transient toast evicts the oldest transient toast (`Saved`).
         let out4 = q.push(ToastSpec {
             title: "Fourth".into(),
             description: None,

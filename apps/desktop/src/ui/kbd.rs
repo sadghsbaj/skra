@@ -13,8 +13,9 @@ use gpui_kit::{
     Div, FontWeight, Hsla, ParentElement as _, SharedString, Styled as _, div, hsla, px,
 };
 
-use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_box};
+use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_box};
 use crate::theme::{SkraTheme, tabular_nums};
+use crate::ui::{UiIcon, render_icon};
 
 /// Compact modifier bitmask for [`Shortcut`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -265,39 +266,17 @@ fn render_menu_shortcut(
     let fg = if theme.is_high_contrast {
         scale_alpha(p.on_surface, if disabled { 0.50 } else { 1.0 })
     } else {
-        scale_alpha(p.on_surface_variant, if disabled { 0.38 } else { 0.72 })
+        scale_alpha(p.on_surface_variant, if disabled { 0.36 } else { 0.64 })
     };
-    let plus_fg = scale_alpha(fg, 0.68);
-    let tokens = shortcut.primary_tokens(platform);
 
-    let mut row = h_flex()
+    div()
         .flex_shrink_0()
-        .items_center()
-        .gap(theme.scaled(if platform == ShortcutPlatform::MacOs {
-            1.5
-        } else {
-            1.0
-        }))
+        .whitespace_nowrap()
         .font_features(tabular_nums())
-        .text_size(theme.scaled(12.0))
+        .text_size(theme.scaled(11.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(fg);
-
-    for (idx, tok) in tokens.into_iter().enumerate() {
-        if idx > 0 && platform == ShortcutPlatform::Standard {
-            row = row.child(div().whitespace_nowrap().text_color(plus_fg).child("+"));
-        }
-        row = row.child(div().whitespace_nowrap().child(tok));
-    }
-    if let Some(next) = &shortcut.chord_next {
-        row = row.child(
-            div()
-                .pl(theme.scaled(4.0))
-                .whitespace_nowrap()
-                .child(next.label(platform)),
-        );
-    }
-    row
+        .text_color(fg)
+        .child(shortcut.format(platform))
 }
 
 fn render_tooltip_caps(
@@ -310,14 +289,14 @@ fn render_tooltip_caps(
     let fill = if hc {
         scale_alpha(tooltip_fg, 0.18)
     } else {
-        hsla(0.0, 0.0, 1.0, 0.12)
+        hsla(0.0, 0.0, 1.0, 0.14)
     };
     let text_color = if hc {
         tooltip_fg
     } else {
-        scale_alpha(tooltip_fg, 0.86)
+        scale_alpha(tooltip_fg, 0.88)
     };
-    let mut style = SquircleStyle::filled(theme.scaled(4.5), fill);
+    let mut style = SquircleStyle::filled(theme.scaled(5.0), fill).with_exponent(3.2);
     if hc {
         style = style.with_border(tooltip_fg, px(1.0));
     }
@@ -328,7 +307,7 @@ fn render_tooltip_caps(
         platform,
         style,
         text_color,
-        (18.0, 4.5, 11.0, 3.0),
+        (19.0, 5.5, 11.0, 3.0),
     )
 }
 
@@ -341,29 +320,33 @@ fn render_inline_caps(
     let p = theme.palette;
     let hc = theme.is_high_contrast;
     let dim = if disabled { 0.42 } else { 1.0 };
-    let (bg, border, fg) = if hc {
+    let (style, fg) = if hc {
         (
-            p.surface_container_high,
-            p.outline,
+            SquircleStyle::filled(theme.scaled(6.0), p.surface_container_high)
+                .with_exponent(3.2)
+                .with_border(p.outline, px(1.25)),
             scale_alpha(p.on_surface, dim),
         )
     } else if theme.is_dark {
         (
-            hsla(0.0, 0.0, 1.0, 0.065 * dim),
-            hsla(0.0, 0.0, 1.0, 0.11 * dim),
-            scale_alpha(p.on_surface_variant, dim),
+            SquircleStyle::filled(theme.scaled(6.0), hsla(0.0, 0.0, 1.0, 0.075 * dim))
+                .with_exponent(3.2)
+                .with_top_highlight(
+                    hsla(0.0, 0.0, 1.0, 0.13 * dim),
+                    hsla(0.0, 0.0, 1.0, 0.02 * dim),
+                )
+                .with_elevation_shadow(ShadowElevation::Micro, hsla(0.0, 0.0, 0.0, 0.32 * dim)),
+            scale_alpha(p.on_surface, 0.84 * dim),
         )
     } else {
         (
-            hsla(0.0, 0.0, 0.0, 0.045 * dim),
-            hsla(0.0, 0.0, 0.0, 0.10 * dim),
-            scale_alpha(p.on_surface_variant, dim),
+            SquircleStyle::filled(theme.scaled(6.0), hsla(0.0, 0.0, 0.0, 0.062 * dim))
+                .with_exponent(3.2),
+            scale_alpha(p.on_surface, 0.80 * dim),
         )
     };
-    let style = SquircleStyle::filled(theme.scaled(5.5), bg)
-        .with_border(border, px(if hc { 1.25 } else { 1.0 }));
 
-    render_cap_group(theme, shortcut, platform, style, fg, (20.0, 5.5, 11.5, 3.5))
+    render_cap_group(theme, shortcut, platform, style, fg, (22.0, 6.5, 11.5, 4.0))
 }
 
 fn render_cap_group(
@@ -399,11 +382,14 @@ fn render_cap_group(
         row = row.child(make_cap(tok));
     }
     if let Some(next) = &shortcut.chord_next {
-        row = row.child(
-            div()
-                .pl(theme.scaled(3.0))
-                .child(make_cap(next.label(platform))),
-        );
+        row = row
+            .child(div().px(theme.scaled(1.0)).child(render_icon(
+                UiIcon::ChevronRight,
+                theme.scaled(10.0),
+                1.7,
+                scale_alpha(fg, 0.55),
+            )))
+            .child(make_cap(next.label(platform)));
     }
     row
 }

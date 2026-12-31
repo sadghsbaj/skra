@@ -205,6 +205,8 @@ pub struct MenuController {
     pub(crate) close_anim_task: Option<Task<()>>,
     pub(crate) back_hovered: Rc<Cell<bool>>,
     pub(crate) back_pressed: Rc<Cell<bool>>,
+    /// Currently pressed row `(in_flyout, item_index)` for tactile mouse-down feedback.
+    pub(crate) pressed_item: Rc<Cell<Option<(bool, usize)>>>,
     pub(crate) on_select: Option<MenuSelectCallback>,
 }
 
@@ -245,6 +247,7 @@ impl MenuController {
             close_anim_task: None,
             back_hovered: Rc::new(Cell::new(false)),
             back_pressed: Rc::new(Cell::new(false)),
+            pressed_item: Rc::new(Cell::new(None)),
             on_select: None,
         }
     }
@@ -294,6 +297,7 @@ impl MenuController {
         self.cancel_close_anim();
         self.back_hovered.set(false);
         self.back_pressed.set(false);
+        self.pressed_item.set(None);
         self.gesture = OpenGesture::Latched;
         self.open_epoch = self.open_epoch.wrapping_add(1);
         self.morph_path.clear();
@@ -318,6 +322,7 @@ impl MenuController {
         self.cancel_close_anim();
         self.back_hovered.set(false);
         self.back_pressed.set(false);
+        self.pressed_item.set(None);
         self.gesture = OpenGesture::PressHold {
             origin,
             entered_item: false,
@@ -416,6 +421,7 @@ impl MenuController {
         self.gesture = OpenGesture::Closed;
         self.back_hovered.set(false);
         self.back_pressed.set(false);
+        self.pressed_item.set(None);
         self.clear_flyout();
         self.flyout_row_bounds.borrow_mut().clear();
         self.highlighted = None;

@@ -236,6 +236,14 @@ pub enum UiIcon {
     AlertTriangle,
     /// Circled exclamation (`ToastSeverity::Error`).
     AlertCircle,
+    /// Overlapping sheets duplicate icon (`MenuItem`).
+    Copy,
+    /// Arrow-into-tray export/download icon (`MenuItem`).
+    Download,
+    /// Folder icon (`MenuItem`).
+    Folder,
+    /// Trash bin destructive icon (`MenuItem`).
+    Trash,
 }
 
 /// Renders a GPU-stroked [`UiIcon`] centered inside a square `size` box.
@@ -268,6 +276,31 @@ fn trace_icon(
     pb: &mut PathBuilder,
     icon: UiIcon,
     pt: impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
+) {
+    match icon {
+        UiIcon::Close
+        | UiIcon::Check
+        | UiIcon::ChevronDown
+        | UiIcon::ChevronRight
+        | UiIcon::ChevronLeft
+        | UiIcon::ChevronsUpDown
+        | UiIcon::Plus
+        | UiIcon::Search => trace_navigation_icon(pb, icon, &pt),
+        UiIcon::CheckCircle
+        | UiIcon::InfoCircle
+        | UiIcon::AlertTriangle
+        | UiIcon::AlertCircle
+        | UiIcon::Copy
+        | UiIcon::Download
+        | UiIcon::Folder
+        | UiIcon::Trash => trace_action_icon(pb, icon, &pt),
+    }
+}
+
+fn trace_navigation_icon(
+    pb: &mut PathBuilder,
+    icon: UiIcon,
+    pt: &impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
 ) {
     match icon {
         UiIcon::Close => {
@@ -311,18 +344,28 @@ fn trace_icon(
             pb.line_to(pt(0.80, 0.50));
         }
         UiIcon::Search => {
-            trace_circle(pb, 0.44, 0.44, 0.26, &pt);
+            trace_circle(pb, 0.44, 0.44, 0.26, pt);
             pb.move_to(pt(0.63, 0.63));
             pb.line_to(pt(0.84, 0.84));
         }
+        _ => {}
+    }
+}
+
+fn trace_action_icon(
+    pb: &mut PathBuilder,
+    icon: UiIcon,
+    pt: &impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
+) {
+    match icon {
         UiIcon::CheckCircle => {
-            trace_circle(pb, 0.50, 0.50, 0.39, &pt);
+            trace_circle(pb, 0.50, 0.50, 0.39, pt);
             pb.move_to(pt(0.33, 0.51));
             pb.line_to(pt(0.45, 0.63));
             pb.line_to(pt(0.68, 0.38));
         }
         UiIcon::InfoCircle => {
-            trace_circle(pb, 0.50, 0.50, 0.39, &pt);
+            trace_circle(pb, 0.50, 0.50, 0.39, pt);
             pb.move_to(pt(0.50, 0.46));
             pb.line_to(pt(0.50, 0.68));
             pb.move_to(pt(0.50, 0.32));
@@ -339,12 +382,61 @@ fn trace_icon(
             pb.line_to(pt(0.50, 0.71));
         }
         UiIcon::AlertCircle => {
-            trace_circle(pb, 0.50, 0.50, 0.39, &pt);
+            trace_circle(pb, 0.50, 0.50, 0.39, pt);
             pb.move_to(pt(0.50, 0.31));
             pb.line_to(pt(0.50, 0.54));
             pb.move_to(pt(0.50, 0.67));
             pb.line_to(pt(0.50, 0.68));
         }
+        UiIcon::Copy => {
+            pb.move_to(pt(0.22, 0.62));
+            pb.line_to(pt(0.18, 0.62));
+            pb.line_to(pt(0.18, 0.18));
+            pb.line_to(pt(0.62, 0.18));
+            pb.line_to(pt(0.62, 0.22));
+            pb.move_to(pt(0.38, 0.38));
+            pb.line_to(pt(0.82, 0.38));
+            pb.line_to(pt(0.82, 0.82));
+            pb.line_to(pt(0.38, 0.82));
+            pb.close();
+        }
+        UiIcon::Download => {
+            pb.move_to(pt(0.18, 0.64));
+            pb.line_to(pt(0.18, 0.80));
+            pb.line_to(pt(0.82, 0.80));
+            pb.line_to(pt(0.82, 0.64));
+            pb.move_to(pt(0.50, 0.18));
+            pb.line_to(pt(0.50, 0.60));
+            pb.move_to(pt(0.33, 0.44));
+            pb.line_to(pt(0.50, 0.61));
+            pb.line_to(pt(0.67, 0.44));
+        }
+        UiIcon::Folder => {
+            pb.move_to(pt(0.16, 0.24));
+            pb.line_to(pt(0.40, 0.24));
+            pb.line_to(pt(0.48, 0.34));
+            pb.line_to(pt(0.84, 0.34));
+            pb.line_to(pt(0.84, 0.78));
+            pb.line_to(pt(0.16, 0.78));
+            pb.close();
+        }
+        UiIcon::Trash => {
+            pb.move_to(pt(0.18, 0.28));
+            pb.line_to(pt(0.82, 0.28));
+            pb.move_to(pt(0.38, 0.28));
+            pb.line_to(pt(0.38, 0.18));
+            pb.line_to(pt(0.62, 0.18));
+            pb.line_to(pt(0.62, 0.28));
+            pb.move_to(pt(0.26, 0.28));
+            pb.line_to(pt(0.30, 0.82));
+            pb.line_to(pt(0.70, 0.82));
+            pb.line_to(pt(0.74, 0.28));
+            pb.move_to(pt(0.43, 0.44));
+            pb.line_to(pt(0.44, 0.68));
+            pb.move_to(pt(0.57, 0.44));
+            pb.line_to(pt(0.56, 0.68));
+        }
+        _ => {}
     }
 }
 

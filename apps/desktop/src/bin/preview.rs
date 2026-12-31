@@ -391,6 +391,16 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
         height: 800.0,
     },
     GallerySceneSpec {
+        filename: "gallery-menus-open-light.png",
+        appearance: AppearancePref::Light,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Menus,
+        setup: GallerySetup::MenuOpen,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
         filename: "gallery-menus-morph-light.png",
         appearance: AppearancePref::Light,
         contrast: ContrastPref::Standard,
@@ -403,6 +413,16 @@ const GALLERY_SCENES: &[GallerySceneSpec] = &[
     GallerySceneSpec {
         filename: "gallery-feedback-dark.png",
         appearance: AppearancePref::Dark,
+        contrast: ContrastPref::Standard,
+        scale: UiScale::Pct100,
+        section: LabSection::Feedback,
+        setup: GallerySetup::FeedbackOpen,
+        width: 1240.0,
+        height: 800.0,
+    },
+    GallerySceneSpec {
+        filename: "gallery-feedback-light.png",
+        appearance: AppearancePref::Light,
         contrast: ContrastPref::Standard,
         scale: UiScale::Pct100,
         section: LabSection::Feedback,

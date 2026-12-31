@@ -25,18 +25,26 @@ use crate::ui::menu::{
 };
 use crate::ui::{UiIcon, focus_ring_overlay, overlay_panel_style, render_icon};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowVisualState {
+    Idle,
+    ParentTrail,
+    Active,
+    Pressed,
+}
+
 /// Estimated logical height per row used for smooth `Morph Submenu` height spring targeting.
 #[must_use]
 fn estimate_page_height(items: &[MenuItem], has_back_header: bool) -> f32 {
     let mut h = 10.0_f32; // 5 px top + 5 px bottom outer padding
     if has_back_header {
-        h += 41.0;
+        h += 39.0;
     }
     for item in items {
         h += match item {
-            MenuItem::Action { .. } | MenuItem::Submenu { .. } => 32.0,
+            MenuItem::Action { .. } | MenuItem::Submenu { .. } => 30.0,
             MenuItem::Separator => 11.0,
-            MenuItem::Header(_) => 24.0,
+            MenuItem::Header(_) => 23.0,
         };
     }
     h.min(360.0)
@@ -650,13 +658,13 @@ impl MenuController {
             }
             MenuItem::Header(title) => div()
                 .w_full()
-                .h(theme.scaled(24.0))
-                .px(theme.scaled(10.0))
+                .h(theme.scaled(23.0))
+                .px(theme.scaled(9.0))
                 .pt(theme.scaled(5.0))
                 .whitespace_nowrap()
-                .text_size(theme.scaled(12.0))
+                .text_size(theme.scaled(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.on_surface_variant)
+                .text_color(scale_alpha(p.on_surface_variant, 0.78))
                 .child(title.clone())
                 .into_any_element(),
             MenuItem::Action { .. } => {
@@ -696,29 +704,37 @@ impl MenuController {
         } else {
             self.highlighted == Some(idx)
         } && !*disabled;
+        let pressed = !*disabled && self.pressed_item.get() == Some((in_flyout, idx));
+        let row_state = if pressed {
+            RowVisualState::Pressed
+        } else if active {
+            RowVisualState::Active
+        } else {
+            RowVisualState::Idle
+        };
 
-        let fg = Self::item_fg(theme, *tone, *disabled);
-        let mut row = self.item_row_shell(theme, idx, *tone, active, in_flyout);
+        let (label_fg, icon_fg) = Self::item_colors(theme, *tone, active, *disabled);
+        let mut row = self.item_row_shell(theme, idx, row_state, in_flyout);
         if reserve_leading {
             let lead_icon = if is_selected {
                 Some(UiIcon::Check)
             } else {
                 *icon
             };
-            row = row.child(Self::render_leading_slot(theme, lead_icon, fg));
+            row = row.child(Self::render_leading_slot(theme, lead_icon, icon_fg));
         }
         row = row.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(theme.scaled(14.5))
+                .text_size(theme.scaled(13.5))
                 .font_weight(if is_selected {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(fg)
+                .text_color(label_fg)
                 .child(label.clone()),
         );
         if let Some(sc) = shortcut {
@@ -731,17 +747,32 @@ impl MenuController {
         }
         if !*disabled {
             let action_id = id.clone();
+            let prs_d = Rc::clone(&self.pressed_item);
+            let prs_u = Rc::clone(&self.pressed_item);
+            let prs_o = Rc::clone(&self.pressed_item);
             row = row
                 .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
                     this.on_item_pointer_move(idx, in_flyout, ev.dragging(), None, window, cx);
                 }))
+                .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                    cx.stop_propagation();
+                    prs_d.set(Some((in_flyout, idx)));
+                    window.refresh();
+                })
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, window, cx| {
+                        prs_u.set(None);
                         cx.stop_propagation();
                         this.commit_action(&action_id, false, window, cx);
                     }),
-                );
+                )
+                .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
+                    if prs_o.get() == Some((in_flyout, idx)) {
+                        prs_o.set(None);
+                        window.refresh();
+                    }
+                });
         }
         row.into_any_element()
     }
@@ -765,15 +796,35 @@ impl MenuController {
         else {
             return div().into_any_element();
         };
+        let is_flyout_parent = !in_flyout && self.flyout_idx == Some(idx);
+        let flyout_has_focus = is_flyout_parent && self.flyout_highlighted.is_some();
         let active = if in_flyout {
             self.flyout_highlighted == Some(idx)
         } else {
-            self.highlighted == Some(idx) || self.flyout_idx == Some(idx)
+            self.highlighted == Some(idx) && !flyout_has_focus
         } && !*disabled;
-        let fg = Self::item_fg(theme, MenuItemTone::Default, *disabled);
-        let mut row = self.item_row_shell(theme, idx, MenuItemTone::Default, active, in_flyout);
+        // Subtle parent trail ONLY when pointer/keyboard is actively inside this row's flyout.
+        let parent_trail = flyout_has_focus && self.highlighted == Some(idx) && !*disabled;
+        let pressed = !*disabled && self.pressed_item.get() == Some((in_flyout, idx));
+        let row_state = if pressed {
+            RowVisualState::Pressed
+        } else if active {
+            RowVisualState::Active
+        } else if parent_trail {
+            RowVisualState::ParentTrail
+        } else {
+            RowVisualState::Idle
+        };
+
+        let (label_fg, icon_fg) = Self::item_colors(
+            theme,
+            MenuItemTone::Default,
+            active || parent_trail,
+            *disabled,
+        );
+        let mut row = self.item_row_shell(theme, idx, row_state, in_flyout);
         if reserve_leading {
-            row = row.child(Self::render_leading_slot(theme, *icon, fg));
+            row = row.child(Self::render_leading_slot(theme, *icon, icon_fg));
         }
         row = row
             .child(
@@ -782,70 +833,115 @@ impl MenuController {
                     .min_w_0()
                     .truncate()
                     .pr(theme.scaled(12.0))
-                    .text_size(theme.scaled(14.5))
-                    .text_color(fg)
+                    .text_size(theme.scaled(13.5))
+                    .text_color(label_fg)
                     .child(label.clone()),
             )
             .child(render_icon(
                 UiIcon::ChevronRight,
-                theme.scaled(14.0),
-                1.75,
-                theme.palette.on_surface_variant,
+                theme.scaled(13.5),
+                1.65,
+                if active || parent_trail {
+                    theme.palette.on_surface
+                } else {
+                    scale_alpha(theme.palette.on_surface_variant, 0.78)
+                },
             ));
 
         if !*disabled && !in_flyout {
-            let sub_mode = *mode;
-            let sink = Rc::clone(&self.flyout_row_bounds);
-            let is_this_flyout_open =
-                sub_mode == SubmenuMode::Flyout && self.flyout_idx == Some(idx);
-            row = row
-                .on_prepaint(move |b, window, _cx| {
-                    if sub_mode == SubmenuMode::Flyout {
-                        let mut map = sink.borrow_mut();
-                        let prev = map.insert(idx, b);
-                        if is_this_flyout_open && prev != Some(b) {
-                            window.on_next_frame(|w, _cx| w.refresh());
-                        }
-                    }
-                })
-                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
-                    this.on_item_pointer_move(
-                        idx,
-                        false,
-                        ev.dragging(),
-                        Some(sub_mode),
-                        window,
-                        cx,
-                    );
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.latch_if_press_hold();
-                        match sub_mode {
-                            SubmenuMode::Morph => {
-                                this.push_morph(idx, cx);
-                            }
-                            SubmenuMode::Flyout => {
-                                this.open_flyout(idx, cx);
-                            }
-                        }
-                    }),
-                );
+            row = self.attach_submenu_pointer(row, idx, *mode, cx);
         }
         row.into_any_element()
     }
 
-    fn item_fg(theme: &SkraTheme, tone: MenuItemTone, disabled: bool) -> gpui_kit::Hsla {
-        let base = match tone {
-            MenuItemTone::Default => theme.palette.on_surface,
-            MenuItemTone::Destructive => theme.palette.error,
+    fn attach_submenu_pointer(
+        &self,
+        row: Stateful<Div>,
+        idx: usize,
+        sub_mode: SubmenuMode,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let sink = Rc::clone(&self.flyout_row_bounds);
+        let is_this_flyout_open = sub_mode == SubmenuMode::Flyout && self.flyout_idx == Some(idx);
+        let prs_d = Rc::clone(&self.pressed_item);
+        let prs_u = Rc::clone(&self.pressed_item);
+        let prs_o = Rc::clone(&self.pressed_item);
+
+        row.on_prepaint(move |b, window, _cx| {
+            if sub_mode == SubmenuMode::Flyout {
+                let mut map = sink.borrow_mut();
+                let prev = map.insert(idx, b);
+                if is_this_flyout_open && prev != Some(b) {
+                    window.on_next_frame(|w, _cx| w.refresh());
+                }
+            }
+        })
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+            this.on_item_pointer_move(idx, false, ev.dragging(), Some(sub_mode), window, cx);
+        }))
+        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+            cx.stop_propagation();
+            prs_d.set(Some((false, idx)));
+            window.refresh();
+        })
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, _window, cx| {
+                prs_u.set(None);
+                cx.stop_propagation();
+                this.latch_if_press_hold();
+                match sub_mode {
+                    SubmenuMode::Morph => {
+                        this.push_morph(idx, cx);
+                    }
+                    SubmenuMode::Flyout => {
+                        this.open_flyout(idx, cx);
+                    }
+                }
+            }),
+        )
+        .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
+            if prs_o.get() == Some((false, idx)) {
+                prs_o.set(None);
+                window.refresh();
+            }
+        })
+    }
+
+    /// Resolves `(label_color, icon_color)` for a menu item.
+    ///
+    /// Destructive items avoid tinted red soft-backgrounds: idle shows a crisp red icon with
+    /// calm neutral text, and hovering promotes both label and icon to full `error` red over a
+    /// standard neutral hover surface.
+    fn item_colors(
+        theme: &SkraTheme,
+        tone: MenuItemTone,
+        active: bool,
+        disabled: bool,
+    ) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+        let p = theme.palette;
+        let (label, icon) = match tone {
+            MenuItemTone::Default => (
+                p.on_surface,
+                if active {
+                    p.on_surface
+                } else {
+                    p.on_surface_variant
+                },
+            ),
+            MenuItemTone::Destructive => {
+                if active {
+                    (p.error, p.error)
+                } else {
+                    (p.on_surface, scale_alpha(p.error, 0.88))
+                }
+            }
         };
         if disabled {
-            scale_alpha(base, if theme.is_high_contrast { 0.55 } else { 0.42 })
+            let dim = if theme.is_high_contrast { 0.55 } else { 0.42 };
+            (scale_alpha(label, dim), scale_alpha(icon, dim))
         } else {
-            base
+            (label, icon)
         }
     }
 
@@ -853,30 +949,40 @@ impl MenuController {
         &self,
         theme: &SkraTheme,
         idx: usize,
-        tone: MenuItemTone,
-        active: bool,
+        state: RowVisualState,
         in_flyout: bool,
     ) -> Stateful<Div> {
         let p = theme.palette;
-        let bg = if !active {
+        let bg = if state == RowVisualState::Idle {
             hsla(0.0, 0.0, 0.0, 0.0)
         } else if theme.is_high_contrast {
             p.surface_container_highest
-        } else if tone == MenuItemTone::Destructive {
-            if theme.is_dark {
-                scale_alpha(p.error, 0.14)
-            } else {
-                scale_alpha(p.error, 0.10)
-            }
         } else if theme.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.092)
+            let alpha = match state {
+                RowVisualState::Pressed => 0.135,
+                RowVisualState::Active => 0.088,
+                RowVisualState::ParentTrail => 0.044,
+                RowVisualState::Idle => 0.0,
+            };
+            hsla(0.0, 0.0, 1.0, alpha)
         } else {
-            hsla(0.0, 0.0, 0.0, 0.062)
+            let alpha = match state {
+                RowVisualState::Pressed => 0.098,
+                RowVisualState::Active => 0.062,
+                RowVisualState::ParentTrail => 0.032,
+                RowVisualState::Idle => 0.0,
+            };
+            hsla(0.0, 0.0, 0.0, alpha)
         };
 
-        let mut style = SquircleStyle::filled(theme.scaled(9.0), bg);
-        if active && theme.is_high_contrast {
+        let mut style = SquircleStyle::filled(theme.scaled(8.0), bg);
+        if matches!(state, RowVisualState::Active | RowVisualState::Pressed)
+            && theme.is_high_contrast
+        {
             style = style.with_border(p.outline, px(1.0));
+        }
+        if state == RowVisualState::Pressed && !theme.is_high_contrast && !theme.reduced_motion {
+            style = style.with_inset(px(0.5));
         }
 
         let item_id = if in_flyout {
@@ -888,8 +994,8 @@ impl MenuController {
         squircle_box(style)
             .id(ElementId::from(SharedString::from(item_id)))
             .w_full()
-            .h(theme.scaled(32.0))
-            .px(theme.scaled(10.0))
+            .h(theme.scaled(30.0))
+            .px(theme.scaled(9.0))
             .flex()
             .flex_row()
             .items_center()
@@ -898,14 +1004,14 @@ impl MenuController {
 
     fn render_leading_slot(theme: &SkraTheme, icon: Option<UiIcon>, color: gpui_kit::Hsla) -> Div {
         let slot = div()
-            .w(theme.scaled(16.0))
-            .h(theme.scaled(16.0))
+            .w(theme.scaled(15.0))
+            .h(theme.scaled(15.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center();
         match icon {
-            Some(ic) => slot.child(render_icon(ic, theme.scaled(14.5), 2.0, color)),
+            Some(ic) => slot.child(render_icon(ic, theme.scaled(14.0), 1.65, color)),
             None => slot,
         }
     }
@@ -930,6 +1036,10 @@ impl MenuController {
         let mut changed = false;
         if in_flyout {
             self.cancel_flyout_close();
+            if self.highlighted != self.flyout_idx {
+                self.highlighted = self.flyout_idx;
+                changed = true;
+            }
             if self.flyout_highlighted != Some(idx) {
                 self.flyout_highlighted = Some(idx);
                 changed = true;
@@ -937,6 +1047,10 @@ impl MenuController {
         } else {
             if self.highlighted != Some(idx) {
                 self.highlighted = Some(idx);
+                changed = true;
+            }
+            if self.flyout_idx != Some(idx) && self.flyout_highlighted.is_some() {
+                self.flyout_highlighted = None;
                 changed = true;
             }
             if submenu_mode == Some(SubmenuMode::Flyout) {
