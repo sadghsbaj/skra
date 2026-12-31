@@ -772,8 +772,10 @@ fn wrap_status_morph(
 
     let success_layer = build_success_layer(theme, id_key, spec, ok_enter);
 
+    let min_slot_w = theme.scaled(spec.size.height_px());
     div()
         .relative()
+        .min_w(min_slot_w)
         .h_full()
         .overflow_hidden()
         .flex()
