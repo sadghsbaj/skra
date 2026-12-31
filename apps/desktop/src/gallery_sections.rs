@@ -3,14 +3,20 @@
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnimationExt as _, Context, Div, FontWeight, Hsla, InteractiveElement as _, ParentElement as _,
-    SpringAnimation, StatefulInteractiveElement as _, Styled as _, div, hsla, px,
+    AnimationExt as _, Context, Div, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
+    ParentElement as _, SpringAnimation, StatefulInteractiveElement as _, Styled as _, Window, div,
+    hsla, px,
 };
 
 use crate::gallery::{GalleryFoundationView, LabSection};
 use crate::theme::motion::spatial_expressive;
 use crate::theme::squircle::{SquircleStyle, squircle_box};
 use crate::theme::tabular_nums;
+use crate::ui::button::{
+    ButtonProps, ButtonVariant, CloseButtonProps, CloseButtonSize, CloseButtonVariant,
+    SquashPreset, close_button, skra_button,
+};
+use crate::ui::{ControlSize, UiIcon};
 
 const CHART_LABELS: [&str; 8] = [
     "Blue", "Indigo", "Emerald", "Amber", "Rose", "Violet", "Cyan", "Slate",
@@ -18,11 +24,7 @@ const CHART_LABELS: [&str; 8] = [
 
 impl GalleryFoundationView {
     /// Renders the currently selected Design Lab section.
-    pub(crate) fn render_active_section(
-        &self,
-        window: &gpui_kit::Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(crate) fn render_active_section(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         match self.active_section {
             LabSection::Surfaces => self.section_surfaces(),
             LabSection::Typography => self.section_typography(),
@@ -664,6 +666,316 @@ impl GalleryFoundationView {
                     .gap(self.theme.scaled(14.0))
                     .child(self.subheading("Environment"))
                     .child(self.render_environment_card()),
+            )
+    }
+
+    pub(crate) fn section_buttons(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .gap(self.theme.scaled(24.0))
+            .child(self.section_title("Buttons"))
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Variants"))
+                    .child(self.render_button_variants_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Sizes"))
+                    .child(self.render_button_sizes_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Close Buttons"))
+                    .child(self.render_close_buttons_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Squash & Stretch"))
+                    .child(self.render_squash_stretch_card(window, cx)),
+            )
+    }
+
+    fn render_button_variants_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(10.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-primary", "Primary")
+                            .variant(ButtonVariant::Primary)
+                            .leading_icon(UiIcon::Plus)
+                            .focus_handle(self.lab.btn_focuses[0].clone()),
+                        &self.lab.btn_states[0],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-secondary", "Secondary")
+                            .variant(ButtonVariant::Secondary)
+                            .focus_handle(self.lab.btn_focuses[1].clone()),
+                        &self.lab.btn_states[1],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-ghost", "Ghost")
+                            .variant(ButtonVariant::Ghost)
+                            .focus_handle(self.lab.btn_focuses[2].clone()),
+                        &self.lab.btn_states[2],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-destructive", "Delete")
+                            .variant(ButtonVariant::Destructive)
+                            .focus_handle(self.lab.btn_focuses[3].clone()),
+                        &self.lab.btn_states[3],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-disabled", "Disabled")
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(true)
+                            .focus_handle(self.lab.btn_focuses[4].clone()),
+                        &self.lab.btn_states[4],
+                        window,
+                        Self::bump_clicks(entity),
+                    )),
+            )
+    }
+
+    fn render_button_sizes_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(12.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-sm", "Small")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Sm)
+                            .focus_handle(self.lab.btn_focuses[5].clone()),
+                        &self.lab.btn_states[5],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-md", "Medium")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Md)
+                            .focus_handle(self.lab.btn_focuses[6].clone()),
+                        &self.lab.btn_states[6],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-lg", "Large")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Lg)
+                            .focus_handle(self.lab.btn_focuses[7].clone()),
+                        &self.lab.btn_states[7],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps {
+                            id: "lab-btn-icon".into(),
+                            label: None,
+                            leading_icon: Some(UiIcon::Search),
+                            trailing_icon: None,
+                            variant: ButtonVariant::Secondary,
+                            size: ControlSize::Md,
+                            disabled: false,
+                            focus_handle: Some(self.lab.btn_focuses[8].clone()),
+                            squash: None,
+                        },
+                        &self.lab.btn_states[8],
+                        window,
+                        Self::bump_clicks(entity),
+                    )),
+            )
+    }
+
+    fn render_close_buttons_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        let mk_close = |id, var, sz, fh: &FocusHandle| CloseButtonProps {
+            focus_handle: Some(fh.clone()),
+            ..CloseButtonProps::new(id, var, sz)
+        };
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(18.0))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-ghost-sm",
+                            CloseButtonVariant::Ghost,
+                            CloseButtonSize::Sm,
+                            &self.lab.btn_focuses[9],
+                        ),
+                        &self.lab.btn_states[9],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-ghost-md",
+                            CloseButtonVariant::Ghost,
+                            CloseButtonSize::Md,
+                            &self.lab.btn_focuses[10],
+                        ),
+                        &self.lab.btn_states[10],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-soft-sm",
+                            CloseButtonVariant::Soft,
+                            CloseButtonSize::Sm,
+                            &self.lab.btn_focuses[11],
+                        ),
+                        &self.lab.btn_states[11],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-soft-md",
+                            CloseButtonVariant::Soft,
+                            CloseButtonSize::Md,
+                            &self.lab.btn_focuses[12],
+                        ),
+                        &self.lab.btn_states[12],
+                        window,
+                        Self::bump_clicks(entity),
+                    ))
+                    .child(
+                        div()
+                            .font_features(tabular_nums())
+                            .text_size(self.theme.scaled(14.0))
+                            .text_color(self.theme.palette.on_surface_variant)
+                            .child(format!("Clicks: {}", self.lab.btn_clicks)),
+                    ),
+            )
+    }
+
+    fn render_squash_stretch_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        let presets = [
+            ("lab-sq-crisp", SquashPreset::CRISP),
+            ("lab-sq-balanced", SquashPreset::BALANCED),
+            ("lab-sq-bouncy", SquashPreset::BOUNCY),
+            ("lab-sq-heavy", SquashPreset::HEAVY),
+        ];
+
+        let mut primary_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(self.theme.scaled(14.0));
+        for (idx, (id, preset)) in presets.into_iter().enumerate() {
+            primary_row = primary_row.child(skra_button(
+                &self.theme,
+                ButtonProps::labeled(id, preset.name)
+                    .variant(ButtonVariant::Primary)
+                    .leading_icon(UiIcon::Plus)
+                    .squash(preset)
+                    .focus_handle(self.lab.squash_focuses[idx].clone()),
+                &self.lab.squash_btns[idx],
+                window,
+                Self::bump_clicks(entity.clone()),
+            ));
+        }
+
+        let secondary_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(self.theme.scaled(14.0))
+            .child(skra_button(
+                &self.theme,
+                ButtonProps::labeled("lab-sq-secondary", "Secondary")
+                    .variant(ButtonVariant::Secondary)
+                    .squash(SquashPreset::BALANCED)
+                    .focus_handle(self.lab.squash_focuses[4].clone()),
+                &self.lab.squash_btns[4],
+                window,
+                Self::bump_clicks(entity.clone()),
+            ))
+            .child(skra_button(
+                &self.theme,
+                ButtonProps::labeled("lab-sq-destructive", "Delete")
+                    .variant(ButtonVariant::Destructive)
+                    .squash(SquashPreset::BALANCED)
+                    .focus_handle(self.lab.squash_focuses[5].clone()),
+                &self.lab.squash_btns[5],
+                window,
+                Self::bump_clicks(entity.clone()),
+            ))
+            .child(skra_button(
+                &self.theme,
+                ButtonProps {
+                    id: "lab-sq-icon-only".into(),
+                    label: None,
+                    leading_icon: Some(UiIcon::Search),
+                    trailing_icon: None,
+                    variant: ButtonVariant::Secondary,
+                    size: ControlSize::Md,
+                    disabled: false,
+                    focus_handle: Some(self.lab.squash_focuses[6].clone()),
+                    // Explicitly passed to prove icon-only buttons stay on uniform scale.
+                    squash: Some(SquashPreset::BALANCED),
+                },
+                &self.lab.squash_btns[6],
+                window,
+                Self::bump_clicks(entity),
+            ));
+
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(self.theme.scaled(14.0))
+                    .child(primary_row)
+                    .child(secondary_row),
             )
     }
 }

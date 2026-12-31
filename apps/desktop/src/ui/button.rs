@@ -9,21 +9,94 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, hsla, px, rgb,
+    AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    ParentElement as _, SharedString, SpringAnimation, SpringConfig,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgb,
 };
 
 use crate::theme::SkraTheme;
+use crate::theme::motion::spring_from_token;
+use crate::theme::palette::generated::SpringToken;
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
 use crate::ui::{
     ControlSize, IconStroke, UiIcon, focus_ring_overlay, focus_ring_overlay_custom,
     inverted_surface_fill, is_focus_visible, render_icon,
 };
+
+/// Minimum squash impulse duration (`55 ms`) so even quick mouse taps reach a clean squash
+/// peak before springing back into the rebound stretch.
+const MIN_SQUASH_TAP_MS: u64 = 55;
+
+/// Optional zero-reflow squash-and-stretch spring tuning for mouse-clicked labeled buttons.
+///
+/// Never applies to icon-only buttons, [`close_button`], keyboard-triggered activations,
+/// `High Contrast`, or `Reduced Motion`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SquashPreset {
+    /// Display name for interactive Lab comparisons.
+    pub name: &'static str,
+    /// Horizontal outward expansion per side in logical px at full press (`t = 1.0`).
+    pub stretch_x_px: f32,
+    /// Vertical inward compression per side in logical px at full press (`t = 1.0`).
+    pub squash_y_px: f32,
+    /// Spring stiffness `k` (higher = snappier).
+    pub stiffness: f32,
+    /// Spring damping ratio `zeta` (`< 1.0` produces a subtle organic rebound stretch on release).
+    pub damping_ratio: f32,
+}
+
+impl SquashPreset {
+    /// Subtle, disciplined Linear-style micro-squash (`+1.8 px` X / `-1.2 px` Y, `k=580, ζ=0.68`).
+    pub const CRISP: Self = Self {
+        name: "Crisp",
+        stretch_x_px: 1.8,
+        squash_y_px: 1.2,
+        stiffness: 580.0,
+        damping_ratio: 0.68,
+    };
+
+    /// Balanced Apple-tactile squash & stretch (`+2.6 px` X / `-1.6 px` Y, `k=460, ζ=0.58`).
+    pub const BALANCED: Self = Self {
+        name: "Balanced",
+        stretch_x_px: 2.6,
+        squash_y_px: 1.6,
+        stiffness: 460.0,
+        damping_ratio: 0.58,
+    };
+
+    /// Lively gel-like spring squash & stretch (`+3.5 px` X / `-2.1 px` Y, `k=390, ζ=0.48`).
+    pub const BOUNCY: Self = Self {
+        name: "Bouncy",
+        stretch_x_px: 3.5,
+        squash_y_px: 2.1,
+        stiffness: 390.0,
+        damping_ratio: 0.48,
+    };
+
+    /// Deeper, heavier mechanical cushion (`+2.8 px` X / `-1.8 px` Y, `k=320, ζ=0.60`).
+    pub const HEAVY: Self = Self {
+        name: "Heavy",
+        stretch_x_px: 2.8,
+        squash_y_px: 1.8,
+        stiffness: 320.0,
+        damping_ratio: 0.60,
+    };
+
+    #[must_use]
+    fn spring_config(self) -> SpringConfig {
+        spring_from_token(SpringToken {
+            stiffness: self.stiffness,
+            damping_ratio: self.damping_ratio,
+            duration_ms_fallback: 220,
+        })
+    }
+}
 
 /// Visual hierarchy variants for [`SkraButton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,6 +171,11 @@ impl CloseButtonSize {
 pub struct ButtonInteractionState {
     hovered: Rc<Cell<bool>>,
     pressed: Rc<Cell<bool>>,
+    /// True ONLY while pressed by pointer (incl. brief tap-impulse hold) so keyboard activation
+    /// (`Enter`/`Space` with focus-visible ring) always stays on uniform press scale.
+    squash_active: Rc<Cell<bool>>,
+    mouse_down_at: Rc<Cell<Option<Instant>>>,
+    squash_epoch: Rc<Cell<u64>>,
 }
 
 impl ButtonInteractionState {
@@ -107,10 +185,14 @@ impl ButtonInteractionState {
         Self::default()
     }
 
-    /// Clears hover and press cells (used when unmounting or disabling an interactive button).
+    /// Clears hover, press, and squash cells (used when unmounting or disabling a button).
     pub fn reset(&self) {
         self.hovered.set(false);
         self.pressed.set(false);
+        self.squash_active.set(false);
+        self.mouse_down_at.set(None);
+        self.squash_epoch
+            .set(self.squash_epoch.get().wrapping_add(1));
     }
 }
 
@@ -294,6 +376,9 @@ pub struct ButtonProps {
     pub disabled: bool,
     /// Optional caller-owned focus handle (enables keyboard tabbing and focus-visible ring).
     pub focus_handle: Option<FocusHandle>,
+    /// Optional mouse-only squash-and-stretch spring preset (auto-disabled for icon-only buttons,
+    /// keyboard activations, `High Contrast`, and `Reduced Motion`).
+    pub squash: Option<SquashPreset>,
 }
 
 impl ButtonProps {
@@ -309,7 +394,15 @@ impl ButtonProps {
             size: ControlSize::Md,
             disabled: false,
             focus_handle: None,
+            squash: None,
         }
+    }
+
+    /// Enables mouse-only zero-reflow squash-and-stretch physics with the given [`SquashPreset`].
+    #[must_use]
+    pub const fn squash(mut self, preset: SquashPreset) -> Self {
+        self.squash = Some(preset);
+        self
     }
 
     /// Sets the [`ButtonVariant`].
@@ -426,7 +519,20 @@ pub fn skra_button(
     if let Some((bc, bw)) = colors.border {
         style = style.with_border(bc, px(bw));
     }
-    if pressed && !theme.is_high_contrast && !theme.reduced_motion {
+
+    // Squash & Stretch applies ONLY to mouse-pressed buttons with a text label under full motion.
+    // Icon-only buttons, keyboard activations (`Enter`/`Space`), High Contrast, and Reduced Motion
+    // strictly use the calm uniform press inset so focus rings stay concentric and square icons
+    // never warp awkwardly.
+    let active_squash = props.squash.filter(|_| {
+        props.label.is_some() && !props.disabled && !theme.is_high_contrast && !theme.reduced_motion
+    });
+    let keyboard_uniform_press = pressed && !state.squash_active.get();
+    if (active_squash.is_none() || keyboard_uniform_press)
+        && pressed
+        && !theme.is_high_contrast
+        && !theme.reduced_motion
+    {
         style = style.with_inset(px(0.6));
     }
 
@@ -437,6 +543,38 @@ pub fn skra_button(
             .is_some_and(|fh| is_focus_visible(fh, window));
     let content = build_button_content(theme, &props, colors.fg);
 
+    let bg_layer = if let Some(preset) = active_squash {
+        let target: f32 = if state.squash_active.get() { 1.0 } else { 0.0 };
+        let stretch_x = f32::from(theme.scaled(preset.stretch_x_px));
+        let squash_y = f32::from(theme.scaled(preset.squash_y_px));
+        let spring_id = SharedString::from(format!("{:?}-squash", props.id));
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .with_spring(
+                spring_id,
+                SpringAnimation::new(preset.spring_config())
+                    .to(target)
+                    .with_epsilon(0.004),
+                move |el, t: f32| {
+                    let s = if t.abs() > 0.002 {
+                        style.with_inset_xy(px(-stretch_x * t), px(squash_y * t))
+                    } else {
+                        style
+                    };
+                    el.child(squircle_canvas(s).absolute().inset_0().size_full())
+                },
+            )
+            .into_any_element()
+    } else {
+        squircle_canvas(style)
+            .absolute()
+            .inset_0()
+            .size_full()
+            .into_any_element()
+    };
+
     let mut root = div()
         .id(props.id)
         .relative()
@@ -444,7 +582,7 @@ pub fn skra_button(
         .flex()
         .items_center()
         .justify_center()
-        .child(squircle_canvas(style).absolute().inset_0().size_full())
+        .child(bg_layer)
         .child(content);
 
     if props.label.is_none() {
@@ -461,30 +599,104 @@ pub fn skra_button(
         root = root.track_focus(&handle.tab_stop(!props.disabled));
     }
     if !props.disabled {
-        let hov = Rc::clone(&state.hovered);
-        let prs_down = Rc::clone(&state.pressed);
-        let prs_up = Rc::clone(&state.pressed);
-        let prs_out = Rc::clone(&state.pressed);
-        root = root
-            .on_hover(move |is_hov, window, _cx| {
-                hov.set(*is_hov);
-                window.refresh();
-            })
-            .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
-                prs_down.set(true);
-                window.refresh();
-            })
-            .on_mouse_up(MouseButton::Left, move |_ev, window, _cx| {
-                prs_up.set(false);
-                window.refresh();
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
-                prs_out.set(false);
-                window.refresh();
-            })
-            .on_click(on_click);
+        root = attach_button_pointer(root, state, active_squash.is_some(), on_click);
     }
     root.test_support()
+}
+
+fn attach_button_pointer(
+    root: gpui_kit::Stateful<gpui_kit::Div>,
+    state: &ButtonInteractionState,
+    use_squash: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hov = Rc::clone(&state.hovered);
+    let prs_down = Rc::clone(&state.pressed);
+    let prs_up = Rc::clone(&state.pressed);
+    let prs_out = Rc::clone(&state.pressed);
+    let sq_down = Rc::clone(&state.squash_active);
+    let sq_up = Rc::clone(&state.squash_active);
+    let sq_out = Rc::clone(&state.squash_active);
+    let down_at_d = Rc::clone(&state.mouse_down_at);
+    let down_at_u = Rc::clone(&state.mouse_down_at);
+    let down_at_o = Rc::clone(&state.mouse_down_at);
+    let epoch_d = Rc::clone(&state.squash_epoch);
+    let epoch_u = Rc::clone(&state.squash_epoch);
+    let epoch_o = Rc::clone(&state.squash_epoch);
+
+    let key_press_down = Rc::clone(&state.pressed);
+    let key_press_up = Rc::clone(&state.pressed);
+
+    root.on_hover(move |is_hov, window, _cx| {
+        hov.set(*is_hov);
+        window.refresh();
+    })
+    .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
+        prs_down.set(true);
+        if use_squash {
+            epoch_d.set(epoch_d.get().wrapping_add(1));
+            down_at_d.set(Some(Instant::now()));
+            sq_down.set(true);
+        }
+        window.refresh();
+    })
+    .on_mouse_up(MouseButton::Left, move |_ev, window, cx| {
+        prs_up.set(false);
+        if use_squash {
+            release_squash_with_tap_impulse(&sq_up, &down_at_u, &epoch_u, window, cx);
+        }
+        window.refresh();
+    })
+    .on_mouse_up_out(MouseButton::Left, move |_ev, window, cx| {
+        prs_out.set(false);
+        if use_squash {
+            release_squash_with_tap_impulse(&sq_out, &down_at_o, &epoch_o, window, cx);
+        }
+        window.refresh();
+    })
+    .on_key_down(move |ev: &KeyDownEvent, window, _cx| {
+        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            key_press_down.set(true);
+            window.refresh();
+        }
+    })
+    .on_key_up(move |ev: &KeyUpEvent, window, _cx| {
+        if matches!(ev.keystroke.key.as_str(), "enter" | "space") && key_press_up.replace(false) {
+            window.refresh();
+        }
+    })
+    .on_click(on_click)
+}
+
+fn release_squash_with_tap_impulse(
+    squash_active: &Rc<Cell<bool>>,
+    mouse_down_at: &Rc<Cell<Option<Instant>>>,
+    squash_epoch: &Rc<Cell<u64>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let min_hold = Duration::from_millis(MIN_SQUASH_TAP_MS);
+    let remaining = mouse_down_at
+        .take()
+        .and_then(|started| min_hold.checked_sub(started.elapsed()));
+    let Some(wait) = remaining else {
+        squash_active.set(false);
+        return;
+    };
+    let expected_epoch = squash_epoch.get();
+    let sq_later = Rc::clone(squash_active);
+    let ep_later = Rc::clone(squash_epoch);
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = cx.update(|window, _cx| {
+                if ep_later.get() == expected_epoch {
+                    sq_later.set(false);
+                    window.refresh();
+                }
+            });
+        })
+        .detach();
 }
 
 /// Configuration for [`close_button`].

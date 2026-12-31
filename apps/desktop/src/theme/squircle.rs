@@ -60,8 +60,12 @@ pub struct SquircleStyle {
     pub shadow_color: Option<Hsla>,
     /// Elevation preset controlling blur/offset/spread when `shadow_color` is set.
     pub shadow_elevation: ShadowElevation,
-    /// Optional inward inset in logical pixels (used for zero-reflow tactile press squeeze).
-    pub extra_inset: Pixels,
+    /// Optional horizontal inset in logical pixels (positive shrinks inward; negative stretches
+    /// symmetrically outward for zero-reflow squash-and-stretch button physics).
+    pub extra_inset_x: Pixels,
+    /// Optional vertical inset in logical pixels (positive squashes inward; negative rebounds
+    /// slightly taller on spring overshoot).
+    pub extra_inset_y: Pixels,
 }
 
 impl SquircleStyle {
@@ -77,7 +81,8 @@ impl SquircleStyle {
             top_highlight: None,
             shadow_color: None,
             shadow_elevation: ShadowElevation::None,
-            extra_inset: px(0.0),
+            extra_inset_x: px(0.0),
+            extra_inset_y: px(0.0),
         }
     }
 
@@ -94,7 +99,8 @@ impl SquircleStyle {
             top_highlight: None,
             shadow_color: None,
             shadow_elevation: ShadowElevation::None,
-            extra_inset: px(0.0),
+            extra_inset_x: px(0.0),
+            extra_inset_y: px(0.0),
         }
     }
 
@@ -133,10 +139,20 @@ impl SquircleStyle {
         self
     }
 
-    /// Insets the painted squircle inward without altering layout metrics (tactile press).
+    /// Insets the painted squircle uniformly inward without altering layout metrics.
     #[must_use]
     pub const fn with_inset(mut self, inset: Pixels) -> Self {
-        self.extra_inset = inset;
+        self.extra_inset_x = inset;
+        self.extra_inset_y = inset;
+        self
+    }
+
+    /// Sets independent horizontal and vertical painted insets without altering layout metrics
+    /// (negative values expand outward for zero-reflow squash-and-stretch spring physics).
+    #[must_use]
+    pub const fn with_inset_xy(mut self, inset_x: Pixels, inset_y: Pixels) -> Self {
+        self.extra_inset_x = inset_x;
+        self.extra_inset_y = inset_y;
         self
     }
 
@@ -191,8 +207,33 @@ fn build_squircle_path_inset(
     extra_inset: Pixels,
     stroke_width: Option<Pixels>,
 ) -> Option<Path> {
-    let (x0, y0, x1, y1, corner_w, corner_h, exp) =
-        resolve_geometry(bounds, radius, exponent, extra_inset, stroke_width)?;
+    build_squircle_path_inset_xy(
+        bounds,
+        radius,
+        exponent,
+        extra_inset,
+        extra_inset,
+        stroke_width,
+    )
+}
+
+#[must_use]
+fn build_squircle_path_inset_xy(
+    bounds: Bounds<Pixels>,
+    radius: Pixels,
+    exponent: f32,
+    extra_inset_x: Pixels,
+    extra_inset_y: Pixels,
+    stroke_width: Option<Pixels>,
+) -> Option<Path> {
+    let (x0, y0, x1, y1, corner_w, corner_h, exp) = resolve_geometry_xy(
+        bounds,
+        radius,
+        exponent,
+        extra_inset_x,
+        extra_inset_y,
+        stroke_width,
+    )?;
 
     let mut pb = match stroke_width {
         Some(sw) => PathBuilder::stroke(sw),
@@ -240,11 +281,12 @@ fn build_squircle_path_inset(
     pb.build().ok()
 }
 
-fn resolve_geometry(
+fn resolve_geometry_xy(
     bounds: Bounds<Pixels>,
     radius: Pixels,
     exponent: f32,
-    extra_inset: Pixels,
+    extra_inset_x: Pixels,
+    extra_inset_y: Pixels,
     stroke_width: Option<Pixels>,
 ) -> Option<(f32, f32, f32, f32, f32, f32, f32)> {
     let w: f32 = bounds.size.width.into();
@@ -263,23 +305,30 @@ fn resolve_geometry(
         }
         None => 0.0,
     };
-    let raw_extra: f32 = extra_inset.into();
-    let extra = if raw_extra.is_finite() && raw_extra > 0.0 {
-        raw_extra
+    let raw_horiz: f32 = extra_inset_x.into();
+    let raw_vert: f32 = extra_inset_y.into();
+    let horiz = if raw_horiz.is_finite() {
+        raw_horiz.clamp(-12.0, w * 0.45)
     } else {
         0.0
     };
-    let inset = stroke_inset + extra;
+    let vert = if raw_vert.is_finite() {
+        raw_vert.clamp(-12.0, h * 0.45)
+    } else {
+        0.0
+    };
+    let inset_x = stroke_inset + horiz;
+    let inset_y = stroke_inset + vert;
 
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
     if !ox.is_finite() || !oy.is_finite() {
         return None;
     }
-    let x0 = ox + inset;
-    let y0 = oy + inset;
-    let iw = (w - inset * 2.0).max(0.0);
-    let ih = (h - inset * 2.0).max(0.0);
+    let x0 = ox + inset_x;
+    let y0 = oy + inset_y;
+    let iw = (w - inset_x * 2.0).max(0.0);
+    let ih = (h - inset_y * 2.0).max(0.0);
     if iw <= 0.0 || ih <= 0.0 {
         return None;
     }
@@ -291,7 +340,7 @@ fn resolve_geometry(
 
     let raw_r: f32 = radius.into();
     let r = if raw_r.is_finite() && raw_r > 0.0 {
-        (raw_r - inset).max(0.0)
+        (raw_r - (stroke_inset + vert.max(0.0))).max(0.0)
     } else {
         0.0
     };
@@ -453,27 +502,26 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
                 }
             }
 
-            let base_inset: f32 = style.extra_inset.into();
-            let extra_px = if base_inset.is_finite() && base_inset > 0.0 {
-                base_inset
+            let raw_horiz: f32 = style.extra_inset_x.into();
+            let raw_vert: f32 = style.extra_inset_y.into();
+            let horiz_px = if raw_horiz.is_finite() {
+                raw_horiz
             } else {
                 0.0
             };
+            let vert_px = if raw_vert.is_finite() { raw_vert } else { 0.0 };
 
             let bw: f32 = style.border_width.into();
             let has_valid_border = style.border_color.is_some() && bw.is_finite() && bw > 0.0;
-            let fill_inset = if has_valid_border {
-                px(extra_px + bw * 0.5)
-            } else {
-                px(extra_px)
-            };
+            let border_pad = if has_valid_border { bw * 0.5 } else { 0.0 };
 
             if let Some(fill) = style.fill
-                && let Some(path) = build_squircle_path_inset(
+                && let Some(path) = build_squircle_path_inset_xy(
                     bounds,
                     style.radius,
                     style.exponent,
-                    fill_inset,
+                    px(horiz_px + border_pad),
+                    px(vert_px + border_pad),
                     None,
                 )
             {
@@ -482,11 +530,12 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
 
             if has_valid_border
                 && let Some(border_color) = style.border_color
-                && let Some(path) = build_squircle_path_inset(
+                && let Some(path) = build_squircle_path_inset_xy(
                     bounds,
                     style.radius,
                     style.exponent,
-                    px(extra_px),
+                    px(horiz_px),
+                    px(vert_px),
                     Some(style.border_width),
                 )
             {
@@ -498,16 +547,13 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
             // smoothly settles into the subtle continuous `base_rim` around the lower sides and
             // bottom so the contour stays cohesive without dying mid-edge.
             if let Some((top_color, base_rim)) = style.top_highlight {
-                let hi_inset = if has_valid_border {
-                    px(extra_px + bw)
-                } else {
-                    px(extra_px)
-                };
-                if let Some(path) = build_squircle_path_inset(
+                let hi_pad = if has_valid_border { bw } else { 0.0 };
+                if let Some(path) = build_squircle_path_inset_xy(
                     bounds,
                     style.radius,
                     style.exponent,
-                    hi_inset,
+                    px(horiz_px + hi_pad),
+                    px(vert_px + hi_pad),
                     Some(px(1.0)),
                 ) {
                     let fade_stop = highlight_fade_stop(bounds);
@@ -563,6 +609,15 @@ mod tests {
         assert!((0.28..=0.65).contains(&stop));
         assert!(build_squircle_path(normal, px(999.0), 5.0, None).is_some());
         assert!(build_squircle_path(normal, px(0.0), 4.0, None).is_some());
+
+        // Anisotropic outward horizontal stretch + vertical squash builds cleanly and clamps safely.
+        assert!(
+            build_squircle_path_inset_xy(normal, px(11.0), 4.0, px(-2.6), px(1.6), None).is_some()
+        );
+        assert!(
+            build_squircle_path_inset_xy(normal, px(11.0), 4.0, px(-999.0), px(999.0), None)
+                .is_some()
+        );
     }
 
     #[test]

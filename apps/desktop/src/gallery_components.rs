@@ -11,13 +11,8 @@ use gpui_kit::{
 };
 
 use crate::gallery::GalleryFoundationView;
-use crate::theme::tabular_nums;
-use crate::ui::ControlSize;
 use crate::ui::UiIcon;
-use crate::ui::button::{
-    ButtonInteractionState, ButtonProps, ButtonVariant, CloseButtonProps, CloseButtonSize,
-    CloseButtonVariant, close_button, skra_button,
-};
+use crate::ui::button::{ButtonInteractionState, ButtonProps, ButtonVariant, skra_button};
 use crate::ui::checkbox::{CheckboxProps, CheckboxState, CheckboxUiState, checkbox};
 use crate::ui::input::{TextInputProps, TextInputUiState, skra_text_input};
 use crate::ui::kbd::{KbdVariant, KeyToken, Shortcut, kbd};
@@ -43,6 +38,8 @@ pub struct LabComponentsState {
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
     pub btn_focuses: [FocusHandle; 13],
+    pub squash_btns: [ButtonInteractionState; 7],
+    pub squash_focuses: [FocusHandle; 7],
 
     // Controls tab
     pub demo_seg_idx: usize,
@@ -121,6 +118,8 @@ impl LabComponentsState {
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            squash_btns: core::array::from_fn(|_| ButtonInteractionState::new()),
+            squash_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             demo_seg_idx: 0,
             demo_seg_sm_idx: 1,
             demo_seg_measure: SegmentedMeasureState::new(),
@@ -299,7 +298,7 @@ fn build_demo_dropdown_items() -> Vec<MenuItem> {
 }
 
 impl GalleryFoundationView {
-    fn bump_clicks(
+    pub(crate) fn bump_clicks(
         weak: gpui_kit::WeakEntity<Self>,
     ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
         move |_ev, _w, cx| {
@@ -308,225 +307,6 @@ impl GalleryFoundationView {
                 cx.notify();
             });
         }
-    }
-
-    pub(crate) fn section_buttons(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        v_flex()
-            .w_full()
-            .gap(self.theme.scaled(24.0))
-            .child(self.section_title("Buttons"))
-            .child(
-                v_flex()
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Variants"))
-                    .child(self.render_button_variants_card(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Sizes"))
-                    .child(self.render_button_sizes_card(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Close Buttons"))
-                    .child(self.render_close_buttons_card(window, cx)),
-            )
-    }
-
-    fn render_button_variants_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let entity = cx.entity().downgrade();
-        self.level1_card(20.0)
-            .w_full()
-            .p(self.theme.scaled(22.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(self.theme.scaled(10.0))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-primary", "Primary")
-                            .variant(ButtonVariant::Primary)
-                            .leading_icon(UiIcon::Plus)
-                            .focus_handle(self.lab.btn_focuses[0].clone()),
-                        &self.lab.btn_states[0],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-secondary", "Secondary")
-                            .variant(ButtonVariant::Secondary)
-                            .focus_handle(self.lab.btn_focuses[1].clone()),
-                        &self.lab.btn_states[1],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-ghost", "Ghost")
-                            .variant(ButtonVariant::Ghost)
-                            .focus_handle(self.lab.btn_focuses[2].clone()),
-                        &self.lab.btn_states[2],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-destructive", "Delete")
-                            .variant(ButtonVariant::Destructive)
-                            .focus_handle(self.lab.btn_focuses[3].clone()),
-                        &self.lab.btn_states[3],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-disabled", "Disabled")
-                            .variant(ButtonVariant::Secondary)
-                            .disabled(true)
-                            .focus_handle(self.lab.btn_focuses[4].clone()),
-                        &self.lab.btn_states[4],
-                        window,
-                        Self::bump_clicks(entity),
-                    )),
-            )
-    }
-
-    fn render_button_sizes_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let entity = cx.entity().downgrade();
-        self.level1_card(20.0)
-            .w_full()
-            .p(self.theme.scaled(22.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(self.theme.scaled(12.0))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-sm", "Small")
-                            .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Sm)
-                            .focus_handle(self.lab.btn_focuses[5].clone()),
-                        &self.lab.btn_states[5],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-md", "Medium")
-                            .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Md)
-                            .focus_handle(self.lab.btn_focuses[6].clone()),
-                        &self.lab.btn_states[6],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled("lab-btn-lg", "Large")
-                            .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Lg)
-                            .focus_handle(self.lab.btn_focuses[7].clone()),
-                        &self.lab.btn_states[7],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps {
-                            id: "lab-btn-icon".into(),
-                            label: None,
-                            leading_icon: Some(UiIcon::Search),
-                            trailing_icon: None,
-                            variant: ButtonVariant::Secondary,
-                            size: ControlSize::Md,
-                            disabled: false,
-                            focus_handle: Some(self.lab.btn_focuses[8].clone()),
-                        },
-                        &self.lab.btn_states[8],
-                        window,
-                        Self::bump_clicks(entity),
-                    )),
-            )
-    }
-
-    fn render_close_buttons_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let entity = cx.entity().downgrade();
-        let mk_close = |id, var, sz, fh: &FocusHandle| CloseButtonProps {
-            focus_handle: Some(fh.clone()),
-            ..CloseButtonProps::new(id, var, sz)
-        };
-        self.level1_card(20.0)
-            .w_full()
-            .p(self.theme.scaled(22.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(self.theme.scaled(18.0))
-                    .child(close_button(
-                        &self.theme,
-                        mk_close(
-                            "lab-close-ghost-sm",
-                            CloseButtonVariant::Ghost,
-                            CloseButtonSize::Sm,
-                            &self.lab.btn_focuses[9],
-                        ),
-                        &self.lab.btn_states[9],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(close_button(
-                        &self.theme,
-                        mk_close(
-                            "lab-close-ghost-md",
-                            CloseButtonVariant::Ghost,
-                            CloseButtonSize::Md,
-                            &self.lab.btn_focuses[10],
-                        ),
-                        &self.lab.btn_states[10],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(close_button(
-                        &self.theme,
-                        mk_close(
-                            "lab-close-soft-sm",
-                            CloseButtonVariant::Soft,
-                            CloseButtonSize::Sm,
-                            &self.lab.btn_focuses[11],
-                        ),
-                        &self.lab.btn_states[11],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    ))
-                    .child(close_button(
-                        &self.theme,
-                        mk_close(
-                            "lab-close-soft-md",
-                            CloseButtonVariant::Soft,
-                            CloseButtonSize::Md,
-                            &self.lab.btn_focuses[12],
-                        ),
-                        &self.lab.btn_states[12],
-                        window,
-                        Self::bump_clicks(entity),
-                    ))
-                    .child(
-                        div()
-                            .font_features(tabular_nums())
-                            .text_size(self.theme.scaled(14.0))
-                            .text_color(self.theme.palette.on_surface_variant)
-                            .child(format!("Clicks: {}", self.lab.btn_clicks)),
-                    ),
-            )
     }
 
     pub(crate) fn section_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
