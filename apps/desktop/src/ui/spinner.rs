@@ -1,8 +1,8 @@
-//! Skra Desktop GPU-rendered `Spinner` primitive with 4 refined, non-Bootstrap variants
-//! (`Comet`, `BreathingArc`, `Petal`, `Orbit`) and calm `Reduced Motion` pulsing fallback.
+//! Skra Desktop GPU-rendered `Spinner` primitive (`Comet`, `CometFluid`, `Orbit`) with a calm
+//! `Reduced Motion` opacity-pulse fallback.
 //!
-//! Designed to compose cleanly standalone (queries, sync status, empty states) or inside
-//! `SkraButton` (`loading: true`, zero width jump).
+//! Designed as a standalone, composable indicator that can be placed anywhere (loading states,
+//! sync indicators, overlays, or inline surfaces).
 
 use std::f32::consts::{PI, TAU};
 use std::time::Duration;
@@ -19,16 +19,14 @@ use crate::theme::squircle::scale_alpha;
 /// Curated visual style options for [`spinner`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpinnerVariant {
-    /// Tapered ghost-veil comet arc fading smoothly from `0%` tail to `100%` head over a
-    /// faint spatial guide ring.
+    /// Open tapered ghost-veil comet arc (~270° sweep, 90° open gap, zero closed track ring)
+    /// gliding smoothly from a 0% ghost tail into a crisp 100% rounded head.
     #[default]
     Comet,
-    /// Dynamic rounded arc whose sweep angle breathes smoothly between `48°` and `250°`
-    /// while rotating.
-    BreathingArc,
-    /// Eight crisp rounded radial spokes driven by a continuous liquid-smooth opacity wave.
-    Petal,
-    /// Three harmonic dots orbiting with subtle lead/lag phase compression and tapered alpha.
+    /// Open ghost-veil comet arc whose tail organically stretches and gathers with subtle
+    /// rotational momentum while always keeping an open gap.
+    CometFluid,
+    /// Four harmonic dots orbiting with subtle phase compression and tapered opacity.
     Orbit,
 }
 
@@ -38,21 +36,19 @@ impl SpinnerVariant {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Comet => "Comet",
-            Self::BreathingArc => "Breathing Arc",
-            Self::Petal => "Petal",
+            Self::CometFluid => "Comet Fluid",
             Self::Orbit => "Orbit",
         }
     }
 
     /// Exhaustive list of all curated variants.
-    pub const ALL: [Self; 4] = [Self::Comet, Self::BreathingArc, Self::Petal, Self::Orbit];
+    pub const ALL: [Self; 3] = [Self::Comet, Self::CometFluid, Self::Orbit];
 
     #[must_use]
     const fn cycle_duration(self) -> Duration {
         match self {
-            Self::Comet => Duration::from_millis(900),
-            Self::BreathingArc => Duration::from_millis(1350),
-            Self::Petal => Duration::from_millis(850),
+            Self::Comet => Duration::from_millis(860),
+            Self::CometFluid => Duration::from_millis(1120),
             Self::Orbit => Duration::from_millis(1150),
         }
     }
@@ -234,9 +230,8 @@ struct ArcSpec {
 
 fn paint_spinner_frame(window: &mut gpui_kit::Window, variant: SpinnerVariant, f: SpinnerFrame) {
     match variant {
-        SpinnerVariant::Comet => paint_comet(window, f),
-        SpinnerVariant::BreathingArc => paint_breathing_arc(window, f),
-        SpinnerVariant::Petal => paint_petals(window, f),
+        SpinnerVariant::Comet => paint_comet(window, f, TAU * 0.74, f.delta * TAU - PI * 0.5),
+        SpinnerVariant::CometFluid => paint_comet_fluid(window, f),
         SpinnerVariant::Orbit => paint_orbit(window, f),
     }
 }
@@ -272,111 +267,67 @@ fn paint_arc(window: &mut gpui_kit::Window, arc: ArcSpec) {
     }
 }
 
-/// Variant 1: Tapered ghost-veil comet arc (subtle `11%` guide ring + 24 alpha-ramped segments).
-fn paint_comet(window: &mut gpui_kit::Window, f: SpinnerFrame) {
-    // Faint spatial anchor ring so the spinner feels grounded without heavy contrast.
-    paint_arc(
-        window,
-        ArcSpec {
-            cx: f.cx,
-            cy: f.cy,
-            radius: f.radius,
-            start_rad: 0.0,
-            sweep_rad: TAU,
-            steps: 28,
-            stroke_w: f.stroke_w,
-            color: scale_alpha(f.color, 0.11),
-        },
-    );
+/// Open ghost-veil comet arc with zero closed track ring.
+///
+/// Uses concentric layered arcs all terminating at `head_rad` with monotonically increasing
+/// opacity and slight width taper (`0.72x -> 1.0x`), producing a completely seamless, pearl-free
+/// conic gradient fade from a faint 2% ghost tail into a crisp 100% rounded head with a clean
+/// open gap behind it.
+fn paint_comet(window: &mut gpui_kit::Window, f: SpinnerFrame, total_sweep: f32, head_rad: f32) {
+    const LAYERS: usize = 26;
+    const LAYERS_F: f32 = 25.0;
 
-    let head = f.delta * TAU - PI * 0.5;
-    let total_sweep = TAU * 0.78;
-    let segs: usize = 24;
-    let segs_f = 24.0_f32;
-    let seg_sweep = total_sweep / segs_f;
+    for i in 0..LAYERS {
+        let u = f32::from(u16::try_from(i).unwrap_or(0)) / LAYERS_F; // 0.0 = longest tail, 1.0 = head
+        let sweep = total_sweep * (1.0 - 0.94 * u);
+        let start = head_rad - sweep;
+        // Progressive layer alpha builds a silky exponential glow into a fully opaque head.
+        let alpha = (0.018 + 0.145 * u * u.sqrt()).clamp(0.0, 1.0);
+        let width = f.stroke_w * (0.72 + 0.28 * u);
+        let step_count = 3 + ((LAYERS - 1 - i) * 26) / LAYERS;
 
-    for i in 0..segs {
-        let idx_f = f32::from(u16::try_from(i).unwrap_or(0));
-        let u = (idx_f + 1.0) / segs_f;
-        // Smooth power ramp creates a silky ghost tail brightening into a crisp head.
-        let alpha = (u * u * u.sqrt()).clamp(0.0, 1.0);
-        let a0 = head - total_sweep + seg_sweep * idx_f;
-        // Slight overlap (1.18x) prevents subpixel seams between adjacent rounded segments.
         paint_arc(
             window,
             ArcSpec {
                 cx: f.cx,
                 cy: f.cy,
                 radius: f.radius,
-                start_rad: a0,
-                sweep_rad: seg_sweep * 1.18,
-                steps: 2,
-                stroke_w: f.stroke_w * (0.72 + 0.28 * u),
+                start_rad: start,
+                sweep_rad: sweep,
+                steps: step_count,
+                stroke_w: width,
                 color: scale_alpha(f.color, alpha),
             },
         );
     }
-}
 
-/// Variant 2: Dynamic breathing arc whose sweep expands and contracts organically while rotating.
-fn paint_breathing_arc(window: &mut gpui_kit::Window, f: SpinnerFrame) {
+    // Crisp opaque rounded head cap guarantees 100% solid contrast at the leading tip.
+    let head_sweep = (total_sweep * 0.05).max(0.08);
     paint_arc(
         window,
         ArcSpec {
             cx: f.cx,
             cy: f.cy,
             radius: f.radius,
-            start_rad: 0.0,
-            sweep_rad: TAU,
-            steps: 28,
-            stroke_w: f.stroke_w,
-            color: scale_alpha(f.color, 0.12),
-        },
-    );
-
-    let wave = 0.5 - 0.5 * (f.delta * TAU).cos();
-    let sweep = (0.28 + 1.12 * wave) * PI; // ~50° .. ~252°
-    let phase_lead = 0.35 * (f.delta * TAU).sin();
-    let start = f.delta * TAU * 1.5 - PI * 0.5 + phase_lead - sweep * 0.5;
-    paint_arc(
-        window,
-        ArcSpec {
-            cx: f.cx,
-            cy: f.cy,
-            radius: f.radius,
-            start_rad: start,
-            sweep_rad: sweep,
-            steps: 28,
+            start_rad: head_rad - head_sweep,
+            sweep_rad: head_sweep,
+            steps: 3,
             stroke_w: f.stroke_w,
             color: f.color,
         },
     );
 }
 
-/// Variant 3: Eight crisp rounded radial petals with a continuous liquid-smooth traveling wave.
-fn paint_petals(window: &mut gpui_kit::Window, f: SpinnerFrame) {
-    let count: usize = 8;
-    let count_f = 8.0_f32;
-    let inner_r = f.radius * 0.48;
-    let outer_r = f.radius * 0.98;
-    let spoke_w = (f.stroke_w * 0.88).max(1.35);
-
-    for i in 0..count {
-        let idx_f = f32::from(u16::try_from(i).unwrap_or(0));
-        let angle = (idx_f / count_f) * TAU - PI * 0.5;
-        // Continuous fractional distance behind the wave crest in [0, 1).
-        let dist = (f.delta - idx_f / count_f).rem_euclid(1.0);
-        let intensity = (1.0 - dist).powf(2.2);
-        let alpha = 0.15 + 0.85 * intensity;
-
-        let (s, c) = angle.sin_cos();
-        let mut pb = round_stroke(spoke_w);
-        pb.move_to(point(px(f.cx + inner_r * c), px(f.cy + inner_r * s)));
-        pb.line_to(point(px(f.cx + outer_r * c), px(f.cy + outer_r * s)));
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, scale_alpha(f.color, alpha));
-        }
-    }
+/// Variant 2: Open ghost-veil comet with subtle rotational momentum — the tail stretches slightly
+/// as the head pulls forward and gathers smoothly without ever closing the ring.
+fn paint_comet_fluid(window: &mut gpui_kit::Window, f: SpinnerFrame) {
+    let phase = f.delta * TAU;
+    let warped = f.delta + 0.095 * phase.sin();
+    let head_rad = warped * TAU - PI * 0.5;
+    // Sweep breathes between ~205° and ~285° (leaving a 75°..155° open gap at all times).
+    let velocity = 0.5 + 0.5 * phase.cos();
+    let sweep = TAU * (0.57 + 0.22 * velocity);
+    paint_comet(window, f, sweep, head_rad);
 }
 
 /// Variant 4: Four harmonic dots orbiting with subtle phase compression and tapered opacity.
@@ -413,7 +364,7 @@ mod tests {
 
     #[test]
     fn spinner_variants_and_sizes_have_valid_metrics() {
-        assert_eq!(SpinnerVariant::ALL.len(), 4);
+        assert_eq!(SpinnerVariant::ALL.len(), 3);
         for variant in SpinnerVariant::ALL {
             assert_ne!(variant.label(), "");
             assert!(variant.cycle_duration().as_millis() >= 600);

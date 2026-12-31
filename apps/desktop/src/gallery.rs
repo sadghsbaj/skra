@@ -57,7 +57,7 @@ pub enum LabSection {
     Inputs,
     /// `DropdownMenu`, Select, Flyout Submenu, and Morph Submenu.
     Menus,
-    /// Standalone GPU `Spinner` variants (`Comet`, `Breathing Arc`, `Petal`, `Orbit`).
+    /// Standalone GPU `Spinner` variants (`Comet`, `Comet Fluid`, `Orbit`).
     Spinners,
     /// Warm-group Tooltips and calm bottom-right Toast queue.
     Feedback,

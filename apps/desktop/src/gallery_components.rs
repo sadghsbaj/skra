@@ -834,8 +834,7 @@ impl GalleryFoundationView {
         for variant in SpinnerVariant::ALL {
             let id_base = match variant {
                 SpinnerVariant::Comet => "comet",
-                SpinnerVariant::BreathingArc => "breathing",
-                SpinnerVariant::Petal => "petal",
+                SpinnerVariant::CometFluid => "comet-fluid",
                 SpinnerVariant::Orbit => "orbit",
             };
             let tile = v_flex()
@@ -893,8 +892,7 @@ impl GalleryFoundationView {
         for variant in SpinnerVariant::ALL {
             let id_base = match variant {
                 SpinnerVariant::Comet => "comet",
-                SpinnerVariant::BreathingArc => "breathing",
-                SpinnerVariant::Petal => "petal",
+                SpinnerVariant::CometFluid => "comet-fluid",
                 SpinnerVariant::Orbit => "orbit",
             };
             let pill = squircle_box(SquircleStyle::filled(self.theme.scaled(12.0), p.primary))
