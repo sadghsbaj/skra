@@ -14,14 +14,18 @@ use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
-    SpringAnimation, SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, canvas,
-    div, hsla, point, px,
+    SpringAnimation, SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, div,
+    hsla, px,
 };
 
 use crate::theme::SkraTheme;
-use crate::theme::motion::{effects_transition, spatial_control, spatial_exit};
+use crate::theme::motion::effects_transition;
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
-use crate::ui::{focus_ring_overlay, inverted_surface_fill, is_focus_visible, rounded_stroke};
+use crate::ui::checkmark::{
+    checkmark_draw_spring, checkmark_morph_spring, checkmark_retract_spring, paint_checkmark_frame,
+    sample_checkmark_polyline, shape_checkmark_draw,
+};
+use crate::ui::{focus_ring_overlay, inverted_surface_fill, is_focus_visible};
 
 /// Tri-state value for [`checkbox`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,72 +86,11 @@ impl CheckboxUiState {
     }
 }
 
-/// Normalized 3-vertex glyph geometry inside a `20 × 20` box:
-/// - `Checked` (`morph = 1.0`): `(5.2, 10.5) -> (8.7, 13.9) -> (14.9, 6.9)`
-/// - `Indeterminate` (`morph = 0.0`): `(5.2, 10.0) -> (10.0, 10.0) -> (14.8, 10.0)`
-const CHECK_PTS: [(f32, f32); 3] = [
-    (5.2 / 20.0, 10.5 / 20.0),
-    (8.7 / 20.0, 13.9 / 20.0),
-    (14.9 / 20.0, 6.9 / 20.0),
-];
-const INDET_PTS: [(f32, f32); 3] = [
-    (5.2 / 20.0, 10.0 / 20.0),
-    (10.0 / 20.0, 10.0 / 20.0),
-    (14.8 / 20.0, 10.0 / 20.0),
-];
-
-#[must_use]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// Interpolates the 3-vertex glyph between Indeterminate (`morph = 0`) and Checkmark (`morph = 1`),
-/// then trims the polyline arc length to `draw_t` in `0.0..=1.0`.
+/// Delegates to [`sample_checkmark_polyline`] so `Checkbox` and standalone `Checkmark` share
+/// identical canonical geometry across the entire desktop app.
 #[must_use]
 pub fn sample_checkbox_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f32)>> {
-    if !morph.is_finite() || !draw_t.is_finite() {
-        return None;
-    }
-    let m = morph.clamp(0.0, 1.0);
-    let d = draw_t.clamp(0.0, 1.0);
-    if d <= 0.02 {
-        return None;
-    }
-
-    let p0 = (
-        lerp(INDET_PTS[0].0, CHECK_PTS[0].0, m),
-        lerp(INDET_PTS[0].1, CHECK_PTS[0].1, m),
-    );
-    let p1 = (
-        lerp(INDET_PTS[1].0, CHECK_PTS[1].0, m),
-        lerp(INDET_PTS[1].1, CHECK_PTS[1].1, m),
-    );
-    let p2 = (
-        lerp(INDET_PTS[2].0, CHECK_PTS[2].0, m),
-        lerp(INDET_PTS[2].1, CHECK_PTS[2].1, m),
-    );
-
-    // When purely indeterminate (`m <= 0.02`), expand/collapse symmetrically from the center.
-    if m <= 0.02 {
-        let left = (lerp(p1.0, p0.0, d), p1.1);
-        let right = (lerp(p1.0, p2.0, d), p1.1);
-        return Some(vec![left, right]);
-    }
-
-    let len1 = (p1.0 - p0.0).hypot(p1.1 - p0.1);
-    let len2 = (p2.0 - p1.0).hypot(p2.1 - p1.1);
-    let total = len1 + len2;
-    if total <= f32::EPSILON {
-        return None;
-    }
-    let target = total * d;
-    if target <= len1 {
-        let u = (target / len1).clamp(0.0, 1.0);
-        Some(vec![p0, (lerp(p0.0, p1.0, u), lerp(p0.1, p1.1, u))])
-    } else {
-        let u = ((target - len1) / len2).clamp(0.0, 1.0);
-        Some(vec![p0, p1, (lerp(p1.0, p2.0, u), lerp(p1.1, p2.1, u))])
-    }
+    sample_checkmark_polyline(morph, draw_t)
 }
 
 #[derive(Clone, Copy)]
@@ -195,50 +138,26 @@ fn paint_checkbox_box(theme: &SkraTheme, f: CheckboxPaintFrame) -> gpui_kit::Div
         style = style.with_border(bc, px(1.5));
     }
 
-    let glyph_alpha = (f.draw_t * 1.65).clamp(0.0, 1.0);
-    let glyph_color = scale_alpha(p.on_primary, dim * glyph_alpha);
+    let glyph_color = scale_alpha(p.on_primary, dim);
     let stroke_w = f32::from(theme.scaled(2.45));
-    let draw_t = f.draw_t;
-    let morph_t = f.morph_t;
+    let glyph_sz = theme.scaled(16.0);
 
     div()
         .relative()
         .w(box_sz)
         .h(box_sz)
         .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
         .child(squircle_canvas(style).absolute().inset_0().size_full())
-        .child(
-            canvas(
-                move |_bounds, _window, _cx| (),
-                move |bounds, (), window, _cx| {
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
-                    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
-                        return;
-                    }
-                    let Some(pts) = sample_checkbox_polyline(morph_t, draw_t) else {
-                        return;
-                    };
-                    let x0 = f32::from(bounds.origin.x);
-                    let y0 = f32::from(bounds.origin.y);
-                    let mut pb = rounded_stroke(stroke_w);
-                    for (idx, &(nx, ny)) in pts.iter().enumerate() {
-                        let p_xy = point(px(x0 + nx * w), px(y0 + ny * h));
-                        if idx == 0 {
-                            pb.move_to(p_xy);
-                        } else {
-                            pb.line_to(p_xy);
-                        }
-                    }
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, glyph_color);
-                    }
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        )
+        .child(paint_checkmark_frame(
+            glyph_sz,
+            stroke_w,
+            glyph_color,
+            f.morph_t,
+            f.draw_t,
+        ))
 }
 
 /// Configuration for [`checkbox`].
@@ -327,10 +246,11 @@ fn build_animated_checkbox_box(
         }
         CheckboxState::Unchecked => ui_state.last_filled_morph.get(),
     };
-    let draw_spring = if props.state.is_filled() {
-        spatial_control()
+    let entering = props.state.is_filled();
+    let draw_spring = if entering {
+        checkmark_draw_spring()
     } else {
-        spatial_exit()
+        checkmark_retract_spring()
     };
     let morph_playback = if ui_state.snap_morph.get() {
         SpringPlayback::Completed
@@ -361,16 +281,21 @@ fn build_animated_checkbox_box(
             draw_id,
             SpringAnimation::new(draw_spring)
                 .to(draw_target)
-                .with_epsilon(0.01),
+                .with_epsilon(0.004),
             move |el, draw_v: f32| {
+                let shaped_draw = if entering {
+                    shape_checkmark_draw(draw_v)
+                } else {
+                    draw_v.clamp(0.0, 1.0)
+                };
                 let fx_m = fx_spec.clone();
                 let snap_m = Rc::clone(&snap_clear);
                 el.child(
                     div().size_full().with_spring(
                         morph_id.clone(),
-                        SpringAnimation::new(spatial_control())
+                        SpringAnimation::new(checkmark_morph_spring())
                             .to(morph_target)
-                            .with_epsilon(0.01)
+                            .with_epsilon(0.004)
                             .playback(morph_playback),
                         move |inner, morph_v: f32| {
                             if (morph_v - morph_target).abs() <= 0.01 {
@@ -378,7 +303,7 @@ fn build_animated_checkbox_box(
                             }
                             inner.child(build_checkbox_fx_layer(
                                 &fx_m,
-                                draw_v.clamp(0.0, 1.0),
+                                shaped_draw,
                                 morph_v.clamp(0.0, 1.0),
                             ))
                         },

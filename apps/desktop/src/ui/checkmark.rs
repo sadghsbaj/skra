@@ -1,9 +1,13 @@
 //! Skra Desktop standalone animated GPU `Checkmark` primitive.
 //!
-//! Provides one canonical, optically balanced 3-vertex checkmark/indeterminate vector glyph with
-//! rounded stroke caps & joins, continuous `Checked <-> Indeterminate` vertex morphing,
-//! center-outward `Indeterminate` reveal, progressive arc-length drawing, and `Reduced Motion`
-//! snap support. Reusable across `Checkbox`, `SkraButton` (`Success`), `Menu`, and inline feedback.
+//! Single source of truth for checkmark & indeterminate vector geometry and motion across
+//! `Checkbox`, `SkraButton` (`Success`), `Menu`, and inline feedback:
+//! - Optically balanced 3-vertex geometry with rounded caps & joins.
+//! - Canonical draw-in spring (`k = 440, ζ = 0.90`, ~190 ms with subtle elbow acceleration),
+//!   crisp retract spring (`k = 720, ζ = 0.98`, ~115 ms), and smooth `Checked <-> Indeterminate`
+//!   vertex morph (`k = 440, ζ = 0.88`, ~190 ms).
+//! - Symmetric center-outward reveal/retract when `Indeterminate`.
+//! - Instant high-clarity snap under `Reduced Motion`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -55,10 +59,10 @@ impl CheckmarkState {
 pub enum CheckmarkSize {
     /// `14 px` — compact menus, inline badges, small buttons.
     Sm,
-    /// `16 px` — default desktop buttons, menus, toasts.
+    /// `16 px` — default desktop buttons, menus, checkboxes, toasts.
     #[default]
     Md,
-    /// `20 px` — checkboxes and prominent inline confirmations.
+    /// `20 px` — prominent inline confirmations.
     Lg,
     /// `28 px` — large empty-state or hero confirmation display.
     Xl,
@@ -79,7 +83,7 @@ impl CheckmarkSize {
         }
     }
 
-    /// Default proportional stroke width in logical pixels when no explicit `IconStroke` is set.
+    /// Default proportional stroke width in logical pixels when no explicit [`IconStroke`] is set.
     #[must_use]
     pub fn default_stroke_px(self) -> f32 {
         match self {
@@ -92,80 +96,19 @@ impl CheckmarkSize {
     }
 }
 
-/// Draw-in motion feel presets (for Design Lab evaluation before locking a single Skra default).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CheckmarkCurve {
-    /// Snappy, decisive draw (~165 ms, zero overshoot) — immediate utility feel.
-    Crisp,
-    /// Calligraphic sweep (~225 ms) — accelerates smoothly through the elbow and glides to rest.
-    #[default]
-    Fluid,
-    /// Crisp draw (~195 ms) paired with a subtle ~4% micro-scale settle as the tip finishes.
-    Tactile,
-}
-
-impl CheckmarkCurve {
-    /// All motion curves offered for Design Lab comparison.
-    pub const ALL: [Self; 3] = [Self::Crisp, Self::Fluid, Self::Tactile];
-
-    /// Display label.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Crisp => "Crisp",
-            Self::Fluid => "Fluid",
-            Self::Tactile => "Tactile",
-        }
-    }
-
-    /// Stable lowercase key for element IDs.
-    #[must_use]
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Crisp => "crisp",
-            Self::Fluid => "fluid",
-            Self::Tactile => "tactile",
-        }
-    }
-
-    #[must_use]
-    fn draw_spring(self) -> SpringConfig {
-        let token = match self {
-            Self::Crisp => SpringToken {
-                stiffness: 560.0,
-                damping_ratio: 0.94,
-                duration_ms_fallback: 165,
-            },
-            Self::Fluid => SpringToken {
-                stiffness: 350.0,
-                damping_ratio: 0.92,
-                duration_ms_fallback: 225,
-            },
-            Self::Tactile => SpringToken {
-                stiffness: 460.0,
-                damping_ratio: 0.90,
-                duration_ms_fallback: 195,
-            },
-        };
-        spring_from_token(token)
-    }
-
-    #[must_use]
-    fn shape_progress(self, raw_t: f32) -> f32 {
-        let t = raw_t.clamp(0.0, 1.0);
-        match self {
-            Self::Fluid => {
-                // Blend linear with smoothstep (42%) for a calligraphic elbow acceleration.
-                let smooth = t * t * (3.0 - 2.0 * t);
-                t + (smooth - t) * 0.42
-            }
-            Self::Crisp | Self::Tactile => t,
-        }
-    }
-}
-
+/// Canonical draw-in spring shared by [`checkmark`] and `Checkbox` (`k = 440, ζ = 0.90`, ~190 ms).
 #[must_use]
-fn retract_spring() -> SpringConfig {
+pub(crate) fn checkmark_draw_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 440.0,
+        damping_ratio: 0.90,
+        duration_ms_fallback: 190,
+    })
+}
+
+/// Crisp retract spring for `Checked / Indeterminate -> Hidden` (`k = 720, ζ = 0.98`, ~115 ms).
+#[must_use]
+pub(crate) fn checkmark_retract_spring() -> SpringConfig {
     spring_from_token(SpringToken {
         stiffness: 720.0,
         damping_ratio: 0.98,
@@ -173,8 +116,9 @@ fn retract_spring() -> SpringConfig {
     })
 }
 
+/// Smooth vertex-morph spring for `Checked <-> Indeterminate` (`k = 440, ζ = 0.88`, ~190 ms).
 #[must_use]
-fn morph_spring() -> SpringConfig {
+pub(crate) fn checkmark_morph_spring() -> SpringConfig {
     spring_from_token(SpringToken {
         stiffness: 440.0,
         damping_ratio: 0.88,
@@ -182,13 +126,12 @@ fn morph_spring() -> SpringConfig {
     })
 }
 
+/// Applies Skra's subtle calligraphic elbow shaping (`30%` smoothstep blend) to draw-in progress.
 #[must_use]
-fn tactile_pop_spring() -> SpringConfig {
-    spring_from_token(SpringToken {
-        stiffness: 480.0,
-        damping_ratio: 0.68,
-        duration_ms_fallback: 215,
-    })
+pub(crate) fn shape_checkmark_draw(raw_t: f32) -> f32 {
+    let t = raw_t.clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    t + (smooth - t) * 0.30
 }
 
 /// Normalized 3-vertex geometry inside a `0..1 × 0..1` square box:
@@ -254,8 +197,7 @@ pub fn sample_checkmark_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f3
     }
 }
 
-/// Paints a single frame of the canonical Skra checkmark/indeterminate glyph at `(morph_t, draw_t)`
-/// with optional center-anchored `scale` (e.g. `0.90..=1.04`).
+/// Paints a single frame of the canonical Skra checkmark/indeterminate glyph at `(morph_t, draw_t)`.
 ///
 /// Exposed for tight composite primitives (like `Checkbox`) that synchronize a background fill
 /// and glyph draw on the exact same frame.
@@ -266,14 +208,8 @@ pub fn paint_checkmark_frame(
     color: Hsla,
     morph_t: f32,
     draw_t: f32,
-    scale: f32,
 ) -> AnyElement {
     let clamped_draw = draw_t.clamp(0.0, 1.0);
-    let clamped_scale = if scale.is_finite() {
-        scale.clamp(0.5, 1.3)
-    } else {
-        1.0
-    };
     let alpha = (clamped_draw * 3.5).clamp(0.0, 1.0);
     let paint_color = scale_alpha(color, alpha);
 
@@ -298,9 +234,7 @@ pub fn paint_checkmark_frame(
                     let oy = f32::from(bounds.origin.y);
                     let mut pb = rounded_stroke(stroke_px);
                     for (idx, &(nx, ny)) in pts.iter().enumerate() {
-                        let sx = 0.5 + (nx - 0.5) * clamped_scale;
-                        let sy = 0.5 + (ny - 0.5) * clamped_scale;
-                        let p_xy = point(px(ox + sx * w), px(oy + sy * h));
+                        let p_xy = point(px(ox + nx * w), px(oy + ny * h));
                         if idx == 0 {
                             pb.move_to(p_xy);
                         } else {
@@ -361,6 +295,11 @@ impl CheckmarkMotionState {
         Self::default()
     }
 
+    /// Resets transition memory so the next visible render behaves like a fresh mount.
+    pub fn reset(&self) {
+        *self.inner.borrow_mut() = CheckmarkStateInner::default();
+    }
+
     fn reconcile(&self, state: CheckmarkState, animate_on_mount: bool) -> TransitionPlan {
         let mut s = self.inner.borrow_mut();
         let prev = s.prev_state;
@@ -409,8 +348,6 @@ pub struct CheckmarkProps {
     pub stroke: Option<IconStroke>,
     /// Optional explicit stroke color (defaults to `theme.palette.on_surface`).
     pub color: Option<Hsla>,
-    /// Motion feel preset (default [`CheckmarkCurve::Fluid`]).
-    pub curve: CheckmarkCurve,
     /// When `true` and initially mounted in `Checked`/`Indeterminate`, draws in from `0 -> 1`
     /// immediately (use for dynamic confirmations like `ButtonStatus::Success`; leave `false`
     /// for already-selected menu items or initial checkbox states).
@@ -418,7 +355,7 @@ pub struct CheckmarkProps {
 }
 
 impl CheckmarkProps {
-    /// Creates a [`CheckmarkProps`] with sensible defaults (`Md`, `Fluid`, `animate_on_mount: false`).
+    /// Creates a [`CheckmarkProps`] with sensible defaults (`Md`, `animate_on_mount: false`).
     #[must_use]
     pub fn new(id: impl Into<ElementId>, state: CheckmarkState) -> Self {
         Self {
@@ -427,7 +364,6 @@ impl CheckmarkProps {
             size: CheckmarkSize::Md,
             stroke: None,
             color: None,
-            curve: CheckmarkCurve::Fluid,
             animate_on_mount: false,
         }
     }
@@ -453,13 +389,6 @@ impl CheckmarkProps {
         self
     }
 
-    /// Sets the draw-in motion curve preset.
-    #[must_use]
-    pub const fn curve(mut self, curve: CheckmarkCurve) -> Self {
-        self.curve = curve;
-        self
-    }
-
     /// Animates from `0 -> 1` on initial mount when mounted directly in a visible state.
     #[must_use]
     pub const fn animate_on_mount(mut self, animate: bool) -> Self {
@@ -472,13 +401,12 @@ fn build_checkmark_springs(
     box_sz: Pixels,
     stroke_px: f32,
     color: Hsla,
-    curve: CheckmarkCurve,
     plan: TransitionPlan,
 ) -> AnyElement {
     let draw_cfg = if plan.entering {
-        curve.draw_spring()
+        checkmark_draw_spring()
     } else {
-        retract_spring()
+        checkmark_retract_spring()
     };
     let mut draw_anim = SpringAnimation::new(draw_cfg)
         .to(plan.draw_target)
@@ -486,7 +414,7 @@ fn build_checkmark_springs(
     if let Some(seed) = plan.draw_seed {
         draw_anim = draw_anim.from(seed);
     }
-    let morph_anim = SpringAnimation::new(morph_spring())
+    let morph_anim = SpringAnimation::new(checkmark_morph_spring())
         .to(plan.morph_target)
         .with_epsilon(0.004)
         .playback(if plan.morph_snap {
@@ -494,9 +422,6 @@ fn build_checkmark_springs(
         } else {
             SpringPlayback::Running
         });
-    let use_tactile_pop = curve == CheckmarkCurve::Tactile;
-    let pop_target = if plan.entering { 1.0_f32 } else { 0.88_f32 };
-    let pop_seed = plan.draw_seed.map(|_| 0.88_f32);
 
     div()
         .w(box_sz)
@@ -507,7 +432,7 @@ fn build_checkmark_springs(
             draw_anim,
             move |el, raw_draw: f32| {
                 let shaped_draw = if plan.entering {
-                    curve.shape_progress(raw_draw)
+                    shape_checkmark_draw(raw_draw)
                 } else {
                     raw_draw.clamp(0.0, 1.0)
                 };
@@ -515,35 +440,12 @@ fn build_checkmark_springs(
                     SharedString::new_static("chk-morph"),
                     morph_anim.clone(),
                     move |m_el, morph_t: f32| {
-                        if !use_tactile_pop {
-                            return m_el.child(paint_checkmark_frame(
-                                box_sz,
-                                stroke_px,
-                                color,
-                                morph_t,
-                                shaped_draw,
-                                1.0,
-                            ));
-                        }
-                        let mut pop_anim = SpringAnimation::new(tactile_pop_spring())
-                            .to(pop_target)
-                            .with_epsilon(0.003);
-                        if let Some(seed) = pop_seed {
-                            pop_anim = pop_anim.from(seed);
-                        }
-                        m_el.child(div().w(box_sz).h(box_sz).with_spring(
-                            SharedString::new_static("chk-pop"),
-                            pop_anim,
-                            move |p_el, scale: f32| {
-                                p_el.child(paint_checkmark_frame(
-                                    box_sz,
-                                    stroke_px,
-                                    color,
-                                    morph_t,
-                                    shaped_draw,
-                                    scale,
-                                ))
-                            },
+                        m_el.child(paint_checkmark_frame(
+                            box_sz,
+                            stroke_px,
+                            color,
+                            morph_t,
+                            shaped_draw,
                         ))
                     },
                 ))
@@ -577,10 +479,9 @@ pub fn checkmark(
             color,
             plan.morph_target,
             plan.draw_target,
-            1.0,
         )
     } else {
-        build_checkmark_springs(box_sz, stroke_px, color, props.curve, plan)
+        build_checkmark_springs(box_sz, stroke_px, color, plan)
     };
 
     div()

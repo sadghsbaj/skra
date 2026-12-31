@@ -5,7 +5,7 @@ Only founder-approved components belong here. Pixel sizes, colors, and spring co
 
 > **Anti-drift:** `xtask desktop-check` parses every `<!-- component-meta: ... -->` tag and `<!-- ui-modules-pending: ... -->` below. It fails CI if a listed `source` or public `symbol` no longer exists, or if a module in `apps/desktop/src/ui/` is neither documented nor explicitly marked pending.
 
-<!-- ui-modules-pending: checkbox,checkmark,input,kbd,menu,segmented,slider,switch,toast,tooltip -->
+<!-- ui-modules-pending: checkbox,input,kbd,menu,segmented,slider,switch,toast,tooltip -->
 
 ---
 
@@ -53,3 +53,16 @@ Only founder-approved components belong here. Pixel sizes, colors, and spring co
 - **Strict UX rules:**
   - Inside buttons, use `ButtonStatus::Loading` instead of manually swapping button children for `spinner(...)`.
   - Do not flash a spinner for operations expected to complete under ~150 ms.
+
+---
+
+## Checkmark (`Checkmark`)
+
+<!-- component-meta: module=checkmark source=apps/desktop/src/ui/checkmark.rs symbols=checkmark,CheckmarkProps,CheckmarkState,CheckmarkSize,CheckmarkMotionState,paint_checkmark_frame,sample_checkmark_polyline,size,stroke,color,animate_on_mount -->
+
+- **API:** `checkmark(theme, &CheckmarkProps::new(id, state).size(...).stroke(...).color(...).animate_on_mount(bool), &motion_state)`. Keep one persistent `CheckmarkMotionState` per instance.
+- **States:** `CheckmarkState::{Hidden, Checked, Indeterminate}` with canonical draw-in, crisp retract, symmetric center-outward `Indeterminate` reveal, and continuous `Checked <-> Indeterminate` morphing.
+- **Low-level helper:** `paint_checkmark_frame(...)` and `sample_checkmark_polyline(...)` for composite controls (e.g. `Checkbox`) that synchronize fill and vector glyph on the same frame.
+- **Strict UX rules:**
+  - Always reuse `checkmark` (never draw ad-hoc check SVGs or custom check animations) so buttons, checkboxes, menus, and copy confirmations share one consistent glyph and timing.
+  - Set `.animate_on_mount(true)` only for dynamic confirmations (`ButtonStatus::Success`, copy feedback); leave `false` for already-selected states (opening menus, initial checkbox renders).

@@ -15,9 +15,7 @@ use crate::ui::button::{
     ButtonProps, ButtonStatus, ButtonVariant, CloseButtonProps, CloseButtonSize,
     CloseButtonVariant, close_button, skra_button,
 };
-use crate::ui::checkmark::{
-    CheckmarkCurve, CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark,
-};
+use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark};
 use crate::ui::segmented::{SegmentedItem, SegmentedProps, SegmentedSize, segmented_control};
 use crate::ui::{ControlSize, UiIcon};
 
@@ -387,8 +385,8 @@ impl GalleryFoundationView {
             .child(
                 v_flex()
                     .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Curves"))
-                    .child(self.render_checkmark_curves_card(window, cx)),
+                    .child(self.subheading("Sizes"))
+                    .child(self.render_checkmark_sizes_card(window, cx)),
             )
             .child(
                 v_flex()
@@ -478,7 +476,7 @@ impl GalleryFoundationView {
                     size: SegmentedSize::Sm,
                     items: &seg_items,
                     selected: seg_idx,
-                    focus_handle: None,
+                    focus_handle: Some(self.lab.chk_state_focus.clone()),
                 },
                 &self.lab.chk_state_seg,
                 window,
@@ -493,8 +491,8 @@ impl GalleryFoundationView {
                         this.lab.chk_replay_next_epoch =
                             this.lab.chk_replay_next_epoch.wrapping_add(1);
                         let ep = this.lab.chk_replay_next_epoch;
-                        this.lab.chk_replay_hidden = [false; 4];
-                        this.lab.chk_replay_epochs = [ep; 4];
+                        this.lab.chk_replay_hidden = [false; 2];
+                        this.lab.chk_replay_epochs = [ep; 2];
                         cx.notify();
                     });
                 },
@@ -508,21 +506,15 @@ impl GalleryFoundationView {
                 &self.lab.chk_replay_btn,
                 window,
                 move |_, window, cx| {
-                    Self::trigger_checkmark_replay(weak_replay.clone(), &[0, 1, 2, 3], window, cx);
+                    Self::trigger_checkmark_replay(weak_replay.clone(), &[0, 1], window, cx);
                 },
             ))
     }
 
-    fn render_checkmark_curve_tile(
-        &self,
-        c_idx: usize,
-        curve: CheckmarkCurve,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        const TILE_SLOTS: [&[usize]; 3] = [&[0], &[1], &[2]];
+    fn render_checkmark_sizes_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let weak_tile = cx.entity().downgrade();
-        let effective_state = if self.lab.chk_replay_hidden[c_idx] {
+        let effective_state = if self.lab.chk_replay_hidden[0] {
             CheckmarkState::Hidden
         } else {
             self.lab.chk_state
@@ -533,12 +525,10 @@ impl GalleryFoundationView {
             (CheckmarkSize::Lg, "Lg"),
             (CheckmarkSize::Xl, "Xl"),
         ];
-        let mut row = h_flex().items_end().gap(self.theme.scaled(16.0));
+        let mut row = h_flex().items_end().gap(self.theme.scaled(28.0));
         for (s_idx, (sz, sz_lbl)) in sizes.iter().enumerate() {
-            let id = format!("lab-chk-{}-{s_idx}", curve.key());
-            let props = CheckmarkProps::new(id, effective_state)
-                .size(*sz)
-                .curve(curve);
+            let id = format!("lab-chk-size-{s_idx}");
+            let props = CheckmarkProps::new(id, effective_state).size(*sz);
             row = row.child(
                 v_flex()
                     .items_center()
@@ -553,7 +543,7 @@ impl GalleryFoundationView {
                             .child(checkmark(
                                 &self.theme,
                                 &props,
-                                &self.lab.chk_curve_states[c_idx][s_idx],
+                                &self.lab.chk_size_states[s_idx],
                             )),
                     )
                     .child(
@@ -564,38 +554,16 @@ impl GalleryFoundationView {
                     ),
             );
         }
-        let slots = TILE_SLOTS[c_idx];
         let tile = div()
-            .id(format!("lab-chk-tile-{}", curve.key()))
+            .id("lab-chk-sizes-tile")
             .relative()
             .w_full()
-            .p(self.theme.scaled(18.0))
+            .p(self.theme.scaled(20.0))
             .on_click(move |_, window, cx| {
-                Self::trigger_checkmark_replay(weak_tile.clone(), slots, window, cx);
+                Self::trigger_checkmark_replay(weak_tile.clone(), &[0], window, cx);
             })
-            .child(
-                v_flex()
-                    .gap(self.theme.scaled(14.0))
-                    .child(
-                        div()
-                            .text_size(self.theme.scaled(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.on_surface)
-                            .child(curve.label()),
-                    )
-                    .child(row),
-            );
-        self.level2_surface(14.0)
-            .flex_1()
-            .min_w(self.theme.scaled(210.0))
-            .child(tile)
-    }
+            .child(row);
 
-    fn render_checkmark_curves_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let mut grid = h_flex().w_full().flex_wrap().gap(self.theme.scaled(14.0));
-        for (c_idx, curve) in CheckmarkCurve::ALL.into_iter().enumerate() {
-            grid = grid.child(self.render_checkmark_curve_tile(c_idx, curve, cx));
-        }
         self.level1_card(20.0)
             .w_full()
             .p(self.theme.scaled(20.0))
@@ -604,14 +572,14 @@ impl GalleryFoundationView {
                     .w_full()
                     .gap(self.theme.scaled(18.0))
                     .child(self.render_checkmark_controls(window, cx))
-                    .child(grid),
+                    .child(self.level2_surface(14.0).w_full().child(tile)),
             )
     }
 
     fn render_checkmark_tones_card(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
         let weak_tones = cx.entity().downgrade();
-        let effective_state = if self.lab.chk_replay_hidden[3] {
+        let effective_state = if self.lab.chk_replay_hidden[1] {
             CheckmarkState::Hidden
         } else {
             self.lab.chk_state
@@ -680,7 +648,7 @@ impl GalleryFoundationView {
                     .relative()
                     .w_full()
                     .on_click(move |_, window, cx| {
-                        Self::trigger_checkmark_replay(weak_tones.clone(), &[3], window, cx);
+                        Self::trigger_checkmark_replay(weak_tones.clone(), &[1], window, cx);
                     })
                     .child(
                         h_flex()

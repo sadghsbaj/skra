@@ -3,16 +3,16 @@
 
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    AnimationExt as _, AnyElement, FontWeight, Hsla, IntoElement as _, LineCap, LineJoin,
-    ParentElement as _, PathBuilder, PathStyle, SharedString, SpringAnimation, SpringConfig,
-    SpringPlayback, StrokeOptions, Styled as _, canvas, div, point, px,
+    AnimationExt as _, AnyElement, FontWeight, Hsla, IntoElement as _, ParentElement as _,
+    SharedString, SpringAnimation, SpringConfig, SpringPlayback, Styled as _, div, px,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::spring_from_token;
 use crate::theme::palette::generated::SpringToken;
-use crate::ui::ControlSize;
+use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark};
 use crate::ui::spinner::{SpinnerProps, SpinnerSize, SpinnerVariant, spinner};
+use crate::ui::{ControlSize, IconStroke};
 
 use super::{ButtonInteractionState, ButtonStatus, ButtonVariant};
 
@@ -71,67 +71,6 @@ fn slot_roll_frame(
     }
 }
 
-/// Paints a crisp rounded checkmark drawn progressively along `draw_t` in `[0.0, 1.0]`.
-fn paint_animated_check(
-    box_sz: gpui_kit::Pixels,
-    stroke_px: f32,
-    color: Hsla,
-    draw_t: f32,
-) -> AnyElement {
-    let p_draw = draw_t.clamp(0.0, 1.0);
-    div()
-        .w(box_sz)
-        .h(box_sz)
-        .flex_shrink_0()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _cx| {
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
-                    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 || p_draw <= 0.01 {
-                        return;
-                    }
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
-                    let p0 = (ox + w * 0.19, oy + h * 0.53);
-                    let p1 = (ox + w * 0.41, oy + h * 0.75);
-                    let p2 = (ox + w * 0.82, oy + h * 0.28);
-
-                    // Split path length ~34% first leg, ~66% second leg for constant tip velocity.
-                    let mut pb = PathBuilder::stroke(px(stroke_px)).with_style(PathStyle::Stroke(
-                        StrokeOptions {
-                            line_width: stroke_px,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Default::default()
-                        },
-                    ));
-                    pb.move_to(point(px(p0.0), px(p0.1)));
-                    if p_draw <= 0.34 {
-                        let u = p_draw / 0.34;
-                        pb.line_to(point(
-                            px(p0.0 + (p1.0 - p0.0) * u),
-                            px(p0.1 + (p1.1 - p0.1) * u),
-                        ));
-                    } else {
-                        let u = ((p_draw - 0.34) / 0.66).clamp(0.0, 1.0);
-                        pb.line_to(point(px(p1.0), px(p1.1)));
-                        pb.line_to(point(
-                            px(p1.0 + (p2.0 - p1.0) * u),
-                            px(p1.1 + (p2.1 - p1.1) * u),
-                        ));
-                    }
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, color);
-                    }
-                },
-            )
-            .size_full(),
-        )
-        .into_any_element()
-}
-
 pub(super) struct StatusMorphSpec {
     pub status: ButtonStatus,
     pub last_success_label: Option<SharedString>,
@@ -177,15 +116,12 @@ fn build_success_layer(
         ButtonVariant::Primary | ButtonVariant::Destructive => FontWeight::SEMIBOLD,
         ButtonVariant::Secondary | ButtonVariant::Ghost => FontWeight::MEDIUM,
     };
-    let check_stroke = f32::from(theme.scaled(match weight {
-        FontWeight::SEMIBOLD => 2.5,
-        _ => 2.25,
-    }));
+    let check_stroke = IconStroke::for_font_weight(weight);
     let check_color = match spec.variant {
         ButtonVariant::Primary | ButtonVariant::Destructive => spec.fg,
         ButtonVariant::Secondary | ButtonVariant::Ghost => theme.palette.success,
     };
-    let icon_sz = theme.scaled(spec.size.icon_px());
+    let icon_px = spec.size.icon_px();
     let font_sz = theme.scaled(spec.size.font_size_px());
     let gap = theme.scaled(spec.size.gap_px());
     let pad_l = if label.is_some() {
@@ -200,6 +136,8 @@ fn build_success_layer(
     };
     let text_fg = spec.fg;
     let st_ok = state.clone();
+    let ok_chk_state = state.ok_check_state();
+    let theme_ok = theme.clone();
     let seed = spec.seed_from_idle.then_some(0.0);
 
     div()
@@ -216,13 +154,16 @@ fn build_success_layer(
                 let exit_up = st_ok.layer_settled(LAYER_OK);
                 let (alpha, y_px) = slot_roll_frame(ok_t, entering, exit_up, travel, reduced);
                 if alpha <= 0.005 {
+                    if !entering {
+                        st_ok.reset_ok_check_state();
+                    }
                     return el;
                 }
-                let draw_t = if reduced || !entering {
-                    1.0
-                } else {
-                    ((ok_t.clamp(0.0, 1.0) - 0.26) / 0.74).clamp(0.0, 1.0)
-                };
+                let chk_props = CheckmarkProps::new("btn-ok-chk", CheckmarkState::Checked)
+                    .size(CheckmarkSize::Custom(icon_px))
+                    .stroke(check_stroke)
+                    .color(check_color)
+                    .animate_on_mount(entering);
                 let mut row = h_flex()
                     .relative()
                     .top(px(y_px))
@@ -233,12 +174,7 @@ fn build_success_layer(
                     .items_center()
                     .justify_center()
                     .gap(gap)
-                    .child(paint_animated_check(
-                        icon_sz,
-                        check_stroke,
-                        check_color,
-                        draw_t,
-                    ));
+                    .child(checkmark(&theme_ok, &chk_props, &ok_chk_state));
                 if let Some(lbl) = &label {
                     row = row.child(
                         div()

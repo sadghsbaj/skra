@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 
 use crate::theme::SkraTheme;
+use crate::ui::checkmark::CheckmarkMotionState;
 pub use crate::ui::close_button::{
     CloseButtonProps, CloseButtonSize, CloseButtonVariant, close_button,
 };
@@ -127,6 +128,8 @@ struct ButtonStateInner {
     morph_phase: StatusMorphPhase,
     /// Per-layer `[idle, load, ok]` settled visibility flags preventing mid-flight roll teleports.
     settled_layers: [bool; 3],
+    /// Transition memory for the canonical `Checkmark` inside `ButtonStatus::Success`.
+    ok_check_state: CheckmarkMotionState,
 }
 
 /// Consolidated single-allocation interactive state tracked per button instance.
@@ -152,6 +155,7 @@ impl ButtonInteractionState {
         s.down_at = None;
         s.impulse_epoch = s.impulse_epoch.wrapping_add(1);
         s.last_success_label = None;
+        s.ok_check_state.reset();
     }
 
     pub(in crate::ui) fn hovered(&self) -> bool {
@@ -299,6 +303,14 @@ impl ButtonInteractionState {
         } else if t <= 0.02 {
             s.settled_layers[idx] = false;
         }
+    }
+
+    pub(super) fn ok_check_state(&self) -> CheckmarkMotionState {
+        self.inner.borrow().ok_check_state.clone()
+    }
+
+    pub(super) fn reset_ok_check_state(&self) {
+        self.inner.borrow().ok_check_state.reset();
     }
 }
 

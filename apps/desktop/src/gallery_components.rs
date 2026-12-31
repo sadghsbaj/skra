@@ -85,12 +85,13 @@ pub struct LabComponentsState {
     // Checkmark tab
     pub chk_state: CheckmarkState,
     pub chk_state_seg: SegmentedMeasureState,
+    pub chk_state_focus: FocusHandle,
     pub chk_replay_btn: ButtonInteractionState,
     pub chk_replay_focus: FocusHandle,
-    pub chk_replay_hidden: [bool; 4],
-    pub chk_replay_epochs: [u64; 4],
+    pub chk_replay_hidden: [bool; 2],
+    pub chk_replay_epochs: [u64; 2],
     pub chk_replay_next_epoch: u64,
-    pub chk_curve_states: [[CheckmarkMotionState; 4]; 3],
+    pub chk_size_states: [CheckmarkMotionState; 4],
     pub chk_tone_states: [CheckmarkMotionState; 3],
 
     // Feedback tab
@@ -171,14 +172,13 @@ impl LabComponentsState {
             last_menu_action: "None".into(),
             chk_state: CheckmarkState::Checked,
             chk_state_seg: SegmentedMeasureState::new(),
+            chk_state_focus: cx.focus_handle().tab_stop(true),
             chk_replay_btn: ButtonInteractionState::new(),
             chk_replay_focus: cx.focus_handle().tab_stop(true),
-            chk_replay_hidden: [false; 4],
-            chk_replay_epochs: [0; 4],
+            chk_replay_hidden: [false; 2],
+            chk_replay_epochs: [0; 2],
             chk_replay_next_epoch: 0,
-            chk_curve_states: core::array::from_fn(|_| {
-                core::array::from_fn(|_| CheckmarkMotionState::new())
-            }),
+            chk_size_states: core::array::from_fn(|_| CheckmarkMotionState::new()),
             chk_tone_states: core::array::from_fn(|_| CheckmarkMotionState::new()),
             tooltips,
             tooltip_btns: core::array::from_fn(|_| ButtonInteractionState::new()),
