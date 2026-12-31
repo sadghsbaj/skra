@@ -936,8 +936,23 @@ impl GalleryFoundationView {
                             .focus_handle(self.lab.btn_focuses[8].clone()),
                         &self.lab.btn_states[8],
                         window,
-                        Self::bump_clicks(entity),
-                    )),
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(
+                        div().w(self.theme.scaled(164.0)).child(skra_button(
+                            &self.theme,
+                            ButtonProps::labeled(
+                                "lab-btn-truncated",
+                                "Export Relational Workspace",
+                            )
+                            .variant(ButtonVariant::Secondary)
+                            .leading_icon(UiIcon::Download)
+                            .focus_handle(self.lab.btn_focuses[13].clone()),
+                            &self.lab.btn_states[13],
+                            window,
+                            Self::bump_clicks(entity),
+                        )),
+                    ),
             )
     }
 

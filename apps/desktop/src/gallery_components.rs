@@ -40,7 +40,7 @@ pub struct LabComponentsState {
     // Buttons tab
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
-    pub btn_focuses: [FocusHandle; 13],
+    pub btn_focuses: [FocusHandle; 14],
     pub btn_loading_statuses: [ButtonStatus; 4],
     pub btn_loading_epochs: [u64; 4],
     pub btn_loading_next_epoch: u64,
