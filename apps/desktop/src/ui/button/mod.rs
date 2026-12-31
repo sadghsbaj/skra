@@ -116,6 +116,21 @@ enum StatusMorphPhase {
     Armed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LayerRollState {
+    #[default]
+    Entering,
+    Settled,
+    ExitingUp,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OkCheckMount {
+    #[default]
+    Animate,
+    Snap,
+}
+
 #[derive(Debug, Default)]
 struct ButtonStateInner {
     hovered: bool,
@@ -126,10 +141,13 @@ struct ButtonStateInner {
     impulse_epoch: u64,
     last_success_label: Option<SharedString>,
     morph_phase: StatusMorphPhase,
-    /// Per-layer `[idle, load, ok]` settled visibility flags preventing mid-flight roll teleports.
-    settled_layers: [bool; 3],
+    /// Per-layer `[idle, load, ok]` roll states guaranteeing C0 continuity on mid-exit reversals.
+    layer_rolls: [LayerRollState; 3],
     /// Transition memory for the canonical `Checkmark` inside `ButtonStatus::Success`.
     ok_check_state: CheckmarkMotionState,
+    /// `Snap` only when initially mounted directly in `ButtonStatus::Success` (so the checkmark
+    /// snaps visible alongside the snapped label); `Animate` on every runtime transition.
+    ok_check_mount: OkCheckMount,
 }
 
 /// Consolidated single-allocation interactive state tracked per button instance.
@@ -274,43 +292,92 @@ impl ButtonInteractionState {
         self.inner.borrow().last_success_label.clone()
     }
 
-    fn arm_status_morph(&self, is_idle: bool) -> (bool, bool) {
+    fn arm_status_morph(&self, status: &ButtonStatus) -> (bool, bool) {
+        let is_idle = status.is_idle();
         let mut s = self.inner.borrow_mut();
         if is_idle {
             if s.morph_phase == StatusMorphPhase::Armed {
                 return (true, false);
             }
             s.morph_phase = StatusMorphPhase::IdleStatic;
-            s.settled_layers = [true, false, false];
+            s.layer_rolls = [
+                LayerRollState::Settled,
+                LayerRollState::Entering,
+                LayerRollState::Entering,
+            ];
             return (false, false);
         }
         let first_morph_from_idle = s.morph_phase == StatusMorphPhase::IdleStatic;
+        if s.morph_phase == StatusMorphPhase::Unseen {
+            s.ok_check_mount = if status.is_success() {
+                OkCheckMount::Snap
+            } else {
+                OkCheckMount::Animate
+            };
+            if status.is_success() {
+                s.layer_rolls[2] = LayerRollState::Settled;
+            } else {
+                s.layer_rolls[1] = LayerRollState::Settled;
+            }
+        } else if !status.is_success() {
+            s.ok_check_mount = OkCheckMount::Animate;
+        }
         s.morph_phase = StatusMorphPhase::Armed;
         if first_morph_from_idle {
-            s.settled_layers = [true, false, false];
+            s.layer_rolls = [
+                LayerRollState::Settled,
+                LayerRollState::Entering,
+                LayerRollState::Entering,
+            ];
         }
         (true, first_morph_from_idle)
     }
 
-    pub(super) fn layer_settled(&self, idx: usize) -> bool {
-        self.inner.borrow().settled_layers[idx]
-    }
-
-    pub(super) fn mark_layer_progress(&self, idx: usize, t: f32) {
+    pub(super) fn advance_layer_roll(&self, idx: usize, t: f32, entering: bool) -> LayerRollState {
         let mut s = self.inner.borrow_mut();
-        if t >= 0.92 {
-            s.settled_layers[idx] = true;
-        } else if t <= 0.02 {
-            s.settled_layers[idx] = false;
-        }
+        let next = match s.layer_rolls[idx] {
+            LayerRollState::Entering => {
+                if entering && t >= 0.995 {
+                    LayerRollState::Settled
+                } else {
+                    LayerRollState::Entering
+                }
+            }
+            LayerRollState::Settled => {
+                if entering {
+                    LayerRollState::Settled
+                } else {
+                    LayerRollState::ExitingUp
+                }
+            }
+            LayerRollState::ExitingUp => {
+                // Only hand back to `Entering` at `t <= 0.24` where BOTH curves have `alpha == 0.0`
+                // so crossing the exit tail never causes a phantom opacity flash below center.
+                if t <= 0.24 {
+                    LayerRollState::Entering
+                } else if entering && t >= 0.995 {
+                    LayerRollState::Settled
+                } else {
+                    LayerRollState::ExitingUp
+                }
+            }
+        };
+        s.layer_rolls[idx] = next;
+        next
     }
 
     pub(super) fn ok_check_state(&self) -> CheckmarkMotionState {
         self.inner.borrow().ok_check_state.clone()
     }
 
+    pub(super) fn ok_check_animates(&self) -> bool {
+        self.inner.borrow().ok_check_mount == OkCheckMount::Animate
+    }
+
     pub(super) fn reset_ok_check_state(&self) {
-        self.inner.borrow().ok_check_state.reset();
+        let mut s = self.inner.borrow_mut();
+        s.ok_check_state.reset();
+        s.ok_check_mount = OkCheckMount::Animate;
     }
 }
 
@@ -503,7 +570,7 @@ fn build_button_body(
     } else {
         props.status.clone()
     };
-    let (morph_armed, seed_from_idle) = state.arm_status_morph(effective_status.is_idle());
+    let (morph_armed, seed_from_idle) = state.arm_status_morph(&effective_status);
     if morph_armed {
         wrap_status_morph(
             theme,
@@ -721,12 +788,23 @@ mod tests {
     #[test]
     fn status_morph_arms_only_after_leaving_idle_and_seeds_first_transition() {
         let st = ButtonInteractionState::new();
-        assert_eq!(st.arm_status_morph(true), (false, false));
-        assert_eq!(st.arm_status_morph(false), (true, true));
-        assert_eq!(st.arm_status_morph(true), (true, false));
+        assert_eq!(st.arm_status_morph(&ButtonStatus::Idle), (false, false));
+        assert_eq!(st.arm_status_morph(&ButtonStatus::Loading), (true, true));
+        assert_eq!(st.arm_status_morph(&ButtonStatus::Idle), (true, false));
 
-        // Initially mounted in Loading skips seeding from Idle so it snaps cleanly.
+        // Initially mounted in Success skips seeding from Idle AND keeps Snap across double render.
         let fresh = ButtonInteractionState::new();
-        assert_eq!(fresh.arm_status_morph(false), (true, false));
+        assert_eq!(
+            fresh.arm_status_morph(&ButtonStatus::Success { label: None }),
+            (true, false)
+        );
+        assert!(!fresh.ok_check_animates());
+        assert_eq!(
+            fresh.arm_status_morph(&ButtonStatus::Success { label: None }),
+            (true, false)
+        );
+        assert!(!fresh.ok_check_animates());
+        let _ = fresh.arm_status_morph(&ButtonStatus::Loading);
+        assert!(fresh.ok_check_animates());
     }
 }

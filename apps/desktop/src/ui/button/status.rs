@@ -14,7 +14,7 @@ use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, CheckmarkState, checkm
 use crate::ui::spinner::{SpinnerProps, SpinnerSize, SpinnerVariant, spinner};
 use crate::ui::{ControlSize, IconStroke};
 
-use super::{ButtonInteractionState, ButtonStatus, ButtonVariant};
+use super::{ButtonInteractionState, ButtonStatus, ButtonVariant, LayerRollState};
 
 const LAYER_IDLE: usize = 0;
 const LAYER_LOAD: usize = 1;
@@ -40,18 +40,16 @@ const fn slot_roll_travel_px(size: ControlSize) -> f32 {
     }
 }
 
-/// Computes `(alpha, y_offset_px)` for a continuous precision slot roll:
-/// - Entering (`t: 0 -> 1`): glides smoothly from `+travel_px` below into `0`, fading in over
-///   `[0.24..0.88]` so the last `~12%` of travel settles at full opacity.
-/// - Exiting after reaching settled visibility (`exit_upward == true`, `t: 1 -> 0`): glides
-///   upward from `0` to `-travel_px`, fading out rapidly over the first `52%` of travel.
-/// - Interrupted mid-entry (`exit_upward == false`): smoothly retracts along the entry curve
-///   (`+travel_px`) with zero vertical teleport or alpha jump.
+/// Computes `(alpha, y_offset_px)` for a continuous precision slot roll with exact $C^0$
+/// continuity across every mid-entry and mid-exit interruption:
+/// - `Entering` / `Settled`: glides smoothly along `+travel_px -> 0`, fading over `[0.24..0.88]`.
+/// - `ExitingUp`: glides along `0 -> -travel_px`, fading over the first `52%` of travel; if
+///   re-entered before disappearing (`t > 0.48`), reverses smoothly back down to `0` on the same
+///   upward curve with zero vertical or alpha teleport.
 #[must_use]
 fn slot_roll_frame(
     t: f32,
-    entering: bool,
-    exit_upward: bool,
+    roll_state: LayerRollState,
     travel_px: f32,
     reduced: bool,
 ) -> (f32, f32) {
@@ -59,15 +57,18 @@ fn slot_roll_frame(
     if reduced {
         return (clamped, 0.0);
     }
-    if entering || !exit_upward {
-        let alpha = ((clamped - 0.24) / 0.64).clamp(0.0, 1.0);
-        let y_px = (1.0 - clamped) * travel_px;
-        (alpha, y_px)
-    } else {
-        let exit_p = 1.0 - clamped;
-        let alpha = (1.0 - exit_p / 0.52).clamp(0.0, 1.0);
-        let y_px = -exit_p * travel_px;
-        (alpha, y_px)
+    match roll_state {
+        LayerRollState::Entering | LayerRollState::Settled => {
+            let alpha = ((clamped - 0.24) / 0.64).clamp(0.0, 1.0);
+            let y_px = (1.0 - clamped) * travel_px;
+            (alpha, y_px)
+        }
+        LayerRollState::ExitingUp => {
+            let exit_p = 1.0 - clamped;
+            let alpha = (1.0 - exit_p / 0.52).clamp(0.0, 1.0);
+            let y_px = -exit_p * travel_px;
+            (alpha, y_px)
+        }
     }
 }
 
@@ -137,6 +138,7 @@ fn build_success_layer(
     let text_fg = spec.fg;
     let st_ok = state.clone();
     let ok_chk_state = state.ok_check_state();
+    let animate_ok_check = state.ok_check_animates();
     let theme_ok = theme.clone();
     let seed = spec.seed_from_idle.then_some(0.0);
 
@@ -150,9 +152,8 @@ fn build_success_layer(
             SharedString::new_static("btn-status-ok"),
             make_layer_spring(target, seed, spec.playback),
             move |el, ok_t: f32| {
-                st_ok.mark_layer_progress(LAYER_OK, ok_t);
-                let exit_up = st_ok.layer_settled(LAYER_OK);
-                let (alpha, y_px) = slot_roll_frame(ok_t, entering, exit_up, travel, reduced);
+                let roll = st_ok.advance_layer_roll(LAYER_OK, ok_t, entering);
+                let (alpha, y_px) = slot_roll_frame(ok_t, roll, travel, reduced);
                 if alpha <= 0.005 {
                     if !entering {
                         st_ok.reset_ok_check_state();
@@ -163,7 +164,7 @@ fn build_success_layer(
                     .size(CheckmarkSize::Custom(icon_px))
                     .stroke(check_stroke)
                     .color(check_color)
-                    .animate_on_mount(entering);
+                    .animate_on_mount(entering && animate_ok_check);
                 let mut row = h_flex()
                     .relative()
                     .top(px(y_px))
@@ -228,9 +229,8 @@ pub(super) fn wrap_status_morph(
                 spec.playback,
             ),
             move |el, t: f32| {
-                st_idle.mark_layer_progress(LAYER_IDLE, t);
-                let exit_up = st_idle.layer_settled(LAYER_IDLE);
-                let (alpha, y_px) = slot_roll_frame(t, idle_enter, exit_up, travel, reduced);
+                let roll = st_idle.advance_layer_roll(LAYER_IDLE, t, idle_enter);
+                let (alpha, y_px) = slot_roll_frame(t, roll, travel, reduced);
                 el.top(px(y_px)).opacity(alpha)
             },
         );
@@ -249,9 +249,8 @@ pub(super) fn wrap_status_morph(
                 spec.playback,
             ),
             move |el, t: f32| {
-                st_load.mark_layer_progress(LAYER_LOAD, t);
-                let exit_up = st_load.layer_settled(LAYER_LOAD);
-                let (alpha, y_px) = slot_roll_frame(t, load_enter, exit_up, travel, reduced);
+                let roll = st_load.advance_layer_roll(LAYER_LOAD, t, load_enter);
+                let (alpha, y_px) = slot_roll_frame(t, roll, travel, reduced);
                 if alpha <= 0.005 {
                     el
                 } else {
@@ -294,25 +293,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slot_roll_frame_is_continuous_on_mid_flight_interruption() {
+    fn slot_roll_frame_is_continuous_on_mid_entry_and_mid_exit_reversals() {
+        let st = ButtonInteractionState::new();
         let travel = 7.0;
-        let t = 0.55;
-        let (a_enter, y_enter) = slot_roll_frame(t, true, false, travel, false);
-        let (a_abort, y_abort) = slot_roll_frame(t, false, false, travel, false);
-        assert!((a_enter - a_abort).abs() < 1e-6);
-        assert!((y_enter - y_abort).abs() < 1e-6);
-        assert!(y_enter > 0.0);
 
-        // Settled exit moves cleanly upward (-y) and vanishes before top clip.
-        let (a_mid, y_mid) = slot_roll_frame(0.70, false, true, travel, false);
-        assert!(y_mid < 0.0);
-        assert!(a_mid > 0.0 && a_mid < 1.0);
-        let (a_gone, _) = slot_roll_frame(0.45, false, true, travel, false);
-        assert_eq!(a_gone, 0.0);
+        // Mid-entry reversal stays in `Entering` (no vertical/alpha teleport).
+        let r_in = st.advance_layer_roll(LAYER_OK, 0.55, true);
+        let r_abort = st.advance_layer_roll(LAYER_OK, 0.55, false);
+        assert_eq!(r_in, LayerRollState::Entering);
+        assert_eq!(r_abort, LayerRollState::Entering);
+        assert_eq!(
+            slot_roll_frame(0.55, r_in, travel, false),
+            slot_roll_frame(0.55, r_abort, travel, false)
+        );
 
-        // Reduced motion disables vertical travel completely.
-        let (a_red, y_red) = slot_roll_frame(0.5, true, true, travel, true);
-        assert_eq!(a_red, 0.5);
-        assert_eq!(y_red, 0.0);
+        // Settled layer exits upward; mid-exit re-entry at t = 0.65 stays on the same upward
+        // curve (`ExitingUp`) so reversing before disappearing has zero jump.
+        assert_eq!(
+            st.advance_layer_roll(LAYER_OK, 1.0, true),
+            LayerRollState::Settled
+        );
+        let r_exit = st.advance_layer_roll(LAYER_OK, 0.65, false);
+        let r_reenter = st.advance_layer_roll(LAYER_OK, 0.65, true);
+        assert_eq!(r_exit, LayerRollState::ExitingUp);
+        assert_eq!(r_reenter, LayerRollState::ExitingUp);
+        let (a_exit, y_exit) = slot_roll_frame(0.65, r_exit, travel, false);
+        let (a_re, y_re) = slot_roll_frame(0.65, r_reenter, travel, false);
+        assert!(y_exit < 0.0);
+        assert!((y_exit - y_re).abs() < f32::EPSILON);
+        assert!((a_exit - a_re).abs() < f32::EPSILON);
+
+        // Across `(0.24, 0.48]`, stays in `ExitingUp` with `alpha == 0.0` (zero phantom flash!),
+        // then hands back to `Entering` at `t <= 0.24` where `Entering` is also `alpha == 0.0`.
+        for t in [0.48_f32, 0.35, 0.25] {
+            let r = st.advance_layer_roll(LAYER_OK, t, false);
+            assert_eq!(r, LayerRollState::ExitingUp);
+            assert_eq!(slot_roll_frame(t, r, travel, false).0, 0.0);
+        }
+        let r_reset = st.advance_layer_roll(LAYER_OK, 0.24, false);
+        assert_eq!(r_reset, LayerRollState::Entering);
+        assert_eq!(slot_roll_frame(0.24, r_reset, travel, false).0, 0.0);
+
+        let (a_red, y_red) = slot_roll_frame(0.5, LayerRollState::ExitingUp, travel, true);
+        assert!((a_red - 0.5).abs() < f32::EPSILON && y_red.abs() < f32::EPSILON);
     }
 }

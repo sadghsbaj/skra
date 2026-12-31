@@ -15,7 +15,7 @@ use crate::ui::UiIcon;
 use crate::ui::button::{
     ButtonInteractionState, ButtonProps, ButtonStatus, ButtonVariant, skra_button,
 };
-use crate::ui::checkbox::{CheckboxProps, CheckboxState, CheckboxUiState, checkbox};
+use crate::ui::checkbox::{CheckboxState, CheckboxUiState};
 use crate::ui::checkmark::{CheckmarkMotionState, CheckmarkState};
 use crate::ui::input::{TextInputProps, TextInputUiState, skra_text_input};
 use crate::ui::kbd::{KbdVariant, KeyToken, Shortcut, kbd};
@@ -48,17 +48,20 @@ pub struct LabComponentsState {
     pub btn_loading_states: [ButtonInteractionState; 4],
     pub btn_loading_focuses: [FocusHandle; 4],
 
+    // Checkbox tab
+    pub cb_checked: CheckboxState,
+    pub cb_indet: CheckboxState,
+    pub cb_unchecked: CheckboxState,
+    pub cb_trunc: CheckboxState,
+    pub cb_ui: [CheckboxUiState; 6],
+    pub cb_focuses: [FocusHandle; 6],
+
     // Controls tab
     pub demo_seg_idx: usize,
     pub demo_seg_sm_idx: usize,
     pub demo_seg_measure: SegmentedMeasureState,
     pub demo_seg_sm_measure: SegmentedMeasureState,
     pub demo_seg_focuses: [FocusHandle; 2],
-    pub cb_checked: CheckboxState,
-    pub cb_indet: CheckboxState,
-    pub cb_unchecked: CheckboxState,
-    pub cb_ui: [CheckboxUiState; 4],
-    pub cb_focuses: [FocusHandle; 3],
     pub sw_on: bool,
     pub sw_off: bool,
     pub sw_ui: [SwitchUiState; 3],
@@ -150,6 +153,7 @@ impl LabComponentsState {
             cb_checked: CheckboxState::Checked,
             cb_indet: CheckboxState::Indeterminate,
             cb_unchecked: CheckboxState::Unchecked,
+            cb_trunc: CheckboxState::Checked,
             cb_ui: core::array::from_fn(|_| CheckboxUiState::new()),
             cb_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             sw_on: true,
@@ -355,7 +359,7 @@ impl GalleryFoundationView {
             .child(
                 v_flex()
                     .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Checkbox and Switch"))
+                    .child(self.subheading("Switch"))
                     .child(self.render_controls_toggles_card(window, cx)),
             )
             .child(
@@ -431,83 +435,7 @@ impl GalleryFoundationView {
         self.level1_card(20.0)
             .w_full()
             .p(self.theme.scaled(22.0))
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(self.theme.scaled(24.0))
-                    .child(self.render_checkbox_column(window, cx))
-                    .child(self.render_switch_column(window, cx)),
-            )
-    }
-
-    fn render_checkbox_column(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let w1 = cx.entity().downgrade();
-        let w2 = cx.entity().downgrade();
-        let w3 = cx.entity().downgrade();
-        v_flex()
-            .flex_1()
-            .min_w(self.theme.scaled(220.0))
-            .gap(self.theme.scaled(10.0))
-            .child(checkbox(
-                &self.theme,
-                CheckboxProps {
-                    id: "lab-cb-checked",
-                    state: self.lab.cb_checked,
-                    label: Some("Auto-save changes".into()),
-                    disabled: false,
-                    focus_handle: Some(self.lab.cb_focuses[0].clone()),
-                },
-                &self.lab.cb_ui[0],
-                window,
-                move |_, _, cx| {
-                    let _ = w1.update(cx, |this, cx| {
-                        this.lab.cb_checked = this.lab.cb_checked.toggled();
-                        cx.notify();
-                    });
-                },
-            ))
-            .child(checkbox(
-                &self.theme,
-                CheckboxProps {
-                    id: "lab-cb-indet",
-                    state: self.lab.cb_indet,
-                    label: Some("Select all rows (cycle tri-state)".into()),
-                    disabled: false,
-                    focus_handle: Some(self.lab.cb_focuses[1].clone()),
-                },
-                &self.lab.cb_ui[1],
-                window,
-                move |_, _, cx| {
-                    let _ = w2.update(cx, |this, cx| {
-                        this.lab.cb_indet = match this.lab.cb_indet {
-                            CheckboxState::Unchecked => CheckboxState::Indeterminate,
-                            CheckboxState::Indeterminate => CheckboxState::Checked,
-                            CheckboxState::Checked => CheckboxState::Unchecked,
-                        };
-                        cx.notify();
-                    });
-                },
-            ))
-            .child(checkbox(
-                &self.theme,
-                CheckboxProps {
-                    id: "lab-cb-unchecked",
-                    state: self.lab.cb_unchecked,
-                    label: Some("Include archived tables".into()),
-                    disabled: false,
-                    focus_handle: Some(self.lab.cb_focuses[2].clone()),
-                },
-                &self.lab.cb_ui[2],
-                window,
-                move |_, _, cx| {
-                    let _ = w3.update(cx, |this, cx| {
-                        this.lab.cb_unchecked = this.lab.cb_unchecked.toggled();
-                        cx.notify();
-                    });
-                },
-            ))
+            .child(self.render_switch_column(window, cx))
     }
 
     fn render_switch_column(&self, window: &Window, cx: &mut Context<Self>) -> Div {

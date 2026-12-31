@@ -25,6 +25,7 @@ impl GalleryFoundationView {
             LabSection::Colors => self.section_colors(),
             LabSection::Motion => self.section_motion(cx),
             LabSection::Buttons => self.section_buttons(window, cx),
+            LabSection::Checkbox => self.section_checkbox(window, cx),
             LabSection::Controls => self.section_controls(window, cx),
             LabSection::Inputs => self.section_inputs(window, cx),
             LabSection::Menus => self.section_menus(window, cx),

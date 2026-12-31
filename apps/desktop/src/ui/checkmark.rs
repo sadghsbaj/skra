@@ -2,12 +2,12 @@
 //!
 //! Single source of truth for checkmark & indeterminate vector geometry and motion across
 //! `Checkbox`, `SkraButton` (`Success`), `Menu`, and inline feedback:
-//! - Optically balanced 3-vertex geometry with rounded caps & joins.
+//! - Optically balanced 3-vertex geometry with rounded caps & joins (zero per-frame heap allocs).
 //! - Canonical draw-in spring (`k = 440, ζ = 0.90`, ~190 ms with subtle elbow acceleration),
 //!   crisp retract spring (`k = 720, ζ = 0.98`, ~115 ms), and smooth `Checked <-> Indeterminate`
 //!   vertex morph (`k = 440, ζ = 0.88`, ~190 ms).
 //! - Symmetric center-outward reveal/retract when `Indeterminate`.
-//! - Instant high-clarity snap under `Reduced Motion`.
+//! - Instant synchronized snap under `Reduced Motion` or `High Contrast`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -66,20 +66,26 @@ pub enum CheckmarkSize {
     Lg,
     /// `28 px` — large empty-state or hero confirmation display.
     Xl,
-    /// Custom logical pixel square size.
+    /// Custom logical pixel square size (sanitized to finite `4.0..=512.0 px`).
     Custom(f32),
 }
 
 impl CheckmarkSize {
-    /// Logical square box size in pixels at 100% UI scale.
+    /// Sanitized logical square box size in pixels at 100% UI scale.
     #[must_use]
-    pub const fn box_px(self) -> f32 {
+    pub fn box_px(self) -> f32 {
         match self {
             Self::Sm => 14.0,
             Self::Md => 16.0,
             Self::Lg => 20.0,
             Self::Xl => 28.0,
-            Self::Custom(v) => v,
+            Self::Custom(v) => {
+                if v.is_finite() {
+                    v.clamp(4.0, 512.0)
+                } else {
+                    Self::Md.box_px()
+                }
+            }
         }
     }
 
@@ -91,7 +97,7 @@ impl CheckmarkSize {
             Self::Md => 2.25,
             Self::Lg => 2.5,
             Self::Xl => 3.0,
-            Self::Custom(v) => (v * 0.135).clamp(1.75, 4.0),
+            Self::Custom(_) => (self.box_px() * 0.135).clamp(1.75, 4.0),
         }
     }
 }
@@ -126,7 +132,8 @@ pub(crate) fn checkmark_morph_spring() -> SpringConfig {
     })
 }
 
-/// Applies Skra's subtle calligraphic elbow shaping (`30%` smoothstep blend) to draw-in progress.
+/// Applies Skra's subtle calligraphic elbow shaping (`30%` smoothstep blend) symmetrically so
+/// mid-flight draw/retract reversals stay $C^0$-continuous.
 #[must_use]
 pub(crate) fn shape_checkmark_draw(raw_t: f32) -> f32 {
     let t = raw_t.clamp(0.0, 1.0);
@@ -146,13 +153,9 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Interpolates the 3-vertex glyph between `Indeterminate` (`morph = 0.0`) and `Checked`
-/// (`morph = 1.0`), then trims total arc length to `draw_t` in `0.0..=1.0`.
-///
-/// When `morph <= 0.02` (pure `Indeterminate`), the bar expands/retracts symmetrically from its
-/// center outward so it feels balanced rather than sliding from one edge.
+/// Allocation-free stack sampler returning `([(x, y); 3], len)` (`len` in `2..=3`).
 #[must_use]
-pub fn sample_checkmark_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f32)>> {
+fn sample_checkmark_points(morph: f32, draw_t: f32) -> Option<([(f32, f32); 3], usize)> {
     if !morph.is_finite() || !draw_t.is_finite() {
         return None;
     }
@@ -178,7 +181,7 @@ pub fn sample_checkmark_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f3
     if m <= 0.02 {
         let left = (lerp(p1.0, p0.0, d), p1.1);
         let right = (lerp(p1.0, p2.0, d), p1.1);
-        return Some(vec![left, right]);
+        return Some(([left, right, (0.0, 0.0)], 2));
     }
 
     let len1 = (p1.0 - p0.0).hypot(p1.1 - p0.1);
@@ -190,17 +193,28 @@ pub fn sample_checkmark_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f3
     let target = total * d;
     if target <= len1 {
         let u = (target / len1).clamp(0.0, 1.0);
-        Some(vec![p0, (lerp(p0.0, p1.0, u), lerp(p0.1, p1.1, u))])
+        let mid = (lerp(p0.0, p1.0, u), lerp(p0.1, p1.1, u));
+        Some(([p0, mid, (0.0, 0.0)], 2))
     } else {
         let u = ((target - len1) / len2).clamp(0.0, 1.0);
-        Some(vec![p0, p1, (lerp(p1.0, p2.0, u), lerp(p1.1, p2.1, u))])
+        let tip = (lerp(p1.0, p2.0, u), lerp(p1.1, p2.1, u));
+        Some(([p0, p1, tip], 3))
     }
+}
+
+/// Interpolates the 3-vertex glyph between `Indeterminate` (`morph = 0.0`) and `Checked`
+/// (`morph = 1.0`), then trims total arc length to `draw_t` in `0.0..=1.0`.
+#[must_use]
+pub fn sample_checkmark_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f32)>> {
+    let (pts, len) = sample_checkmark_points(morph, draw_t)?;
+    Some(pts[..len].to_vec())
 }
 
 /// Paints a single frame of the canonical Skra checkmark/indeterminate glyph at `(morph_t, draw_t)`.
 ///
-/// Exposed for tight composite primitives (like `Checkbox`) that synchronize a background fill
-/// and glyph draw on the exact same frame.
+/// Zero heap allocations per frame: skips canvas creation when hidden and uses stack-allocated
+/// vertices when visible. Exposed for tight composite primitives (like `Checkbox`) that
+/// synchronize a background fill and glyph draw on the exact same frame.
 #[must_use]
 pub fn paint_checkmark_frame(
     box_sz: Pixels,
@@ -209,63 +223,130 @@ pub fn paint_checkmark_frame(
     morph_t: f32,
     draw_t: f32,
 ) -> AnyElement {
+    if !draw_t.is_finite() || !morph_t.is_finite() || !stroke_px.is_finite() {
+        return div().w(box_sz).h(box_sz).flex_shrink_0().into_any_element();
+    }
     let clamped_draw = draw_t.clamp(0.0, 1.0);
+    if clamped_draw <= 0.015 {
+        return div().w(box_sz).h(box_sz).flex_shrink_0().into_any_element();
+    }
     let alpha = (clamped_draw * 3.5).clamp(0.0, 1.0);
     let paint_color = scale_alpha(color, alpha);
 
-    div()
-        .relative()
-        .w(box_sz)
-        .h(box_sz)
-        .flex_shrink_0()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _cx| {
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
-                    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
-                        return;
-                    }
-                    let Some(pts) = sample_checkmark_polyline(morph_t, clamped_draw) else {
-                        return;
-                    };
-                    let ox = f32::from(bounds.origin.x);
-                    let oy = f32::from(bounds.origin.y);
-                    let mut pb = rounded_stroke(stroke_px);
-                    for (idx, &(nx, ny)) in pts.iter().enumerate() {
-                        let p_xy = point(px(ox + nx * w), px(oy + ny * h));
-                        if idx == 0 {
-                            pb.move_to(p_xy);
-                        } else {
-                            pb.line_to(p_xy);
-                        }
-                    }
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, paint_color);
-                    }
-                },
-            )
-            .absolute()
-            .inset_0()
-            .size_full(),
-        )
-        .into_any_element()
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 {
+                return;
+            }
+            let Some((pts, len)) = sample_checkmark_points(morph_t, clamped_draw) else {
+                return;
+            };
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let mut pb = rounded_stroke(stroke_px);
+            for (idx, &(nx, ny)) in pts[..len].iter().enumerate() {
+                let p_xy = point(px(ox + nx * w), px(oy + ny * h));
+                if idx == 0 {
+                    pb.move_to(p_xy);
+                } else {
+                    pb.line_to(p_xy);
+                }
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, paint_color);
+            }
+        },
+    )
+    .w(box_sz)
+    .h(box_sz)
+    .flex_shrink_0()
+    .into_any_element()
 }
 
-#[derive(Debug)]
-struct CheckmarkStateInner {
+/// Shared value-type transition state machine for `Checkmark` and `Checkbox`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CheckmarkTransitionState {
     prev_state: Option<CheckmarkState>,
     last_visible_morph: f32,
     snap_morph: bool,
+    last_draw: f32,
+    has_laid_out: bool,
 }
 
-impl Default for CheckmarkStateInner {
+impl Default for CheckmarkTransitionState {
     fn default() -> Self {
         Self {
             prev_state: None,
             last_visible_morph: 1.0,
             snap_morph: false,
+            last_draw: 0.0,
+            has_laid_out: false,
+        }
+    }
+}
+
+/// Resolved spring targets for one render pass of a checkmark or checkbox glyph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CheckmarkTransitionPlan {
+    pub draw_target: f32,
+    pub draw_seed: Option<f32>,
+    pub morph_target: f32,
+    pub morph_snap: bool,
+    pub entering: bool,
+}
+
+impl CheckmarkTransitionState {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn record_draw_frame(&mut self, raw_draw: f32) {
+        self.has_laid_out = true;
+        self.last_draw = raw_draw.clamp(0.0, 1.0);
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        state: CheckmarkState,
+        animate_on_mount: bool,
+    ) -> CheckmarkTransitionPlan {
+        let prev = self.prev_state;
+        let changed = prev != Some(state);
+
+        if let Some(m) = state.morph_value() {
+            self.last_visible_morph = m;
+        }
+        if changed {
+            self.snap_morph = match (prev, state) {
+                (None, _) => true,
+                // Only snap morph on `Hidden -> Visible` if the retract actually reached invisible;
+                // reversing mid-retract smoothly morphs so there is never a 0-ms jump.
+                (Some(CheckmarkState::Hidden), _) => self.last_draw <= 0.015,
+                (Some(CheckmarkState::Checked), CheckmarkState::Indeterminate)
+                | (Some(CheckmarkState::Indeterminate), CheckmarkState::Checked) => false,
+                _ => self.snap_morph,
+            };
+            self.prev_state = Some(state);
+        }
+
+        let entering = state.is_visible();
+        // Keep emitting `.from(0.0)` until the first `request_layout` actually executes so
+        // discarded pre-layout `Render::render` passes never swallow `animate_on_mount`.
+        let draw_seed = if animate_on_mount && entering && !self.has_laid_out {
+            Some(0.0)
+        } else {
+            None
+        };
+
+        CheckmarkTransitionPlan {
+            draw_target: if entering { 1.0 } else { 0.0 },
+            draw_seed,
+            morph_target: self.last_visible_morph,
+            morph_snap: self.snap_morph,
+            entering,
         }
     }
 }
@@ -273,19 +354,10 @@ impl Default for CheckmarkStateInner {
 /// Persistent per-instance transition memory for [`checkmark`].
 ///
 /// Ensures `Indeterminate -> Hidden` retracts as a bar without morphing into a checkmark, and
-/// `Hidden -> Indeterminate` (after previously being `Checked`) snaps the shape before drawing.
+/// `Hidden -> Indeterminate` (once fully retracted) snaps the shape cleanly before drawing.
 #[derive(Clone, Debug, Default)]
 pub struct CheckmarkMotionState {
-    inner: Rc<RefCell<CheckmarkStateInner>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TransitionPlan {
-    draw_target: f32,
-    draw_seed: Option<f32>,
-    morph_target: f32,
-    morph_snap: bool,
-    entering: bool,
+    inner: Rc<RefCell<CheckmarkTransitionState>>,
 }
 
 impl CheckmarkMotionState {
@@ -297,46 +369,20 @@ impl CheckmarkMotionState {
 
     /// Resets transition memory so the next visible render behaves like a fresh mount.
     pub fn reset(&self) {
-        *self.inner.borrow_mut() = CheckmarkStateInner::default();
+        self.inner.borrow_mut().reset();
     }
 
-    fn reconcile(&self, state: CheckmarkState, animate_on_mount: bool) -> TransitionPlan {
-        let mut s = self.inner.borrow_mut();
-        let prev = s.prev_state;
-        let changed = prev != Some(state);
+    fn reconcile(&self, state: CheckmarkState, animate_on_mount: bool) -> CheckmarkTransitionPlan {
+        self.inner.borrow_mut().reconcile(state, animate_on_mount)
+    }
 
-        if let Some(m) = state.morph_value() {
-            s.last_visible_morph = m;
-        }
-        if changed {
-            s.snap_morph = match (prev, state) {
-                (None | Some(CheckmarkState::Hidden), _) => true,
-                (Some(CheckmarkState::Checked), CheckmarkState::Indeterminate)
-                | (Some(CheckmarkState::Indeterminate), CheckmarkState::Checked) => false,
-                _ => s.snap_morph,
-            };
-            s.prev_state = Some(state);
-        }
-
-        let entering = state.is_visible();
-        let draw_seed = if prev.is_none() && animate_on_mount && entering {
-            Some(0.0)
-        } else {
-            None
-        };
-
-        TransitionPlan {
-            draw_target: if entering { 1.0 } else { 0.0 },
-            draw_seed,
-            morph_target: s.last_visible_morph,
-            morph_snap: s.snap_morph,
-            entering,
-        }
+    fn record_draw_frame(&self, raw_draw: f32) {
+        self.inner.borrow_mut().record_draw_frame(raw_draw);
     }
 }
 
 /// Configuration for [`checkmark`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CheckmarkProps {
     /// Stable GPUI element ID scoping this checkmark's internal springs.
     pub id: ElementId,
@@ -397,63 +443,6 @@ impl CheckmarkProps {
     }
 }
 
-fn build_checkmark_springs(
-    box_sz: Pixels,
-    stroke_px: f32,
-    color: Hsla,
-    plan: TransitionPlan,
-) -> AnyElement {
-    let draw_cfg = if plan.entering {
-        checkmark_draw_spring()
-    } else {
-        checkmark_retract_spring()
-    };
-    let mut draw_anim = SpringAnimation::new(draw_cfg)
-        .to(plan.draw_target)
-        .with_epsilon(0.004);
-    if let Some(seed) = plan.draw_seed {
-        draw_anim = draw_anim.from(seed);
-    }
-    let morph_anim = SpringAnimation::new(checkmark_morph_spring())
-        .to(plan.morph_target)
-        .with_epsilon(0.004)
-        .playback(if plan.morph_snap {
-            SpringPlayback::Completed
-        } else {
-            SpringPlayback::Running
-        });
-
-    div()
-        .w(box_sz)
-        .h(box_sz)
-        .flex_shrink_0()
-        .with_spring(
-            SharedString::new_static("chk-draw"),
-            draw_anim,
-            move |el, raw_draw: f32| {
-                let shaped_draw = if plan.entering {
-                    shape_checkmark_draw(raw_draw)
-                } else {
-                    raw_draw.clamp(0.0, 1.0)
-                };
-                el.child(div().w(box_sz).h(box_sz).with_spring(
-                    SharedString::new_static("chk-morph"),
-                    morph_anim.clone(),
-                    move |m_el, morph_t: f32| {
-                        m_el.child(paint_checkmark_frame(
-                            box_sz,
-                            stroke_px,
-                            color,
-                            morph_t,
-                            shaped_draw,
-                        ))
-                    },
-                ))
-            },
-        )
-        .into_any_element()
-}
-
 /// Renders Skra's standalone animated GPU checkmark / indeterminate glyph.
 #[must_use]
 pub fn checkmark(
@@ -472,17 +461,35 @@ pub fn checkmark(
     let color = props.color.unwrap_or(theme.palette.on_surface);
     let plan = state.reconcile(props.state, props.animate_on_mount);
 
-    let inner = if theme.reduced_motion {
-        paint_checkmark_frame(
-            box_sz,
-            stroke_px,
-            color,
-            plan.morph_target,
-            plan.draw_target,
-        )
+    let snap = theme.reduced_motion || theme.is_high_contrast;
+    let draw_playback = if snap {
+        SpringPlayback::Completed
     } else {
-        build_checkmark_springs(box_sz, stroke_px, color, plan)
+        SpringPlayback::Running
     };
+    let morph_playback = if snap || plan.morph_snap {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+
+    let draw_cfg = if plan.entering {
+        checkmark_draw_spring()
+    } else {
+        checkmark_retract_spring()
+    };
+    let mut draw_anim = SpringAnimation::new(draw_cfg)
+        .to(plan.draw_target)
+        .with_epsilon(0.004)
+        .playback(draw_playback);
+    if !snap && let Some(seed) = plan.draw_seed {
+        draw_anim = draw_anim.from(seed);
+    }
+    let morph_anim = SpringAnimation::new(checkmark_morph_spring())
+        .to(plan.morph_target)
+        .with_epsilon(0.004)
+        .playback(morph_playback);
+    let st_draw = state.clone();
 
     div()
         .id(props.id.clone())
@@ -490,7 +497,27 @@ pub fn checkmark(
         .w(box_sz)
         .h(box_sz)
         .flex_shrink_0()
-        .child(inner)
+        .child(div().w(box_sz).h(box_sz).flex_shrink_0().with_spring(
+            SharedString::new_static("chk-draw"),
+            draw_anim,
+            move |el, raw_draw: f32| {
+                st_draw.record_draw_frame(raw_draw);
+                let shaped_draw = shape_checkmark_draw(raw_draw);
+                el.child(div().w(box_sz).h(box_sz).with_spring(
+                    SharedString::new_static("chk-morph"),
+                    morph_anim.clone(),
+                    move |m_el, morph_t: f32| {
+                        m_el.child(paint_checkmark_frame(
+                            box_sz,
+                            stroke_px,
+                            color,
+                            morph_t,
+                            shaped_draw,
+                        ))
+                    },
+                ))
+            },
+        ))
         .test_support()
         .into_any_element()
 }
@@ -498,6 +525,19 @@ pub fn checkmark(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_size_and_stroke_sanitize_non_finite_and_negative_inputs() {
+        assert!((CheckmarkSize::Custom(f32::NAN).box_px() - 16.0).abs() < f32::EPSILON);
+        assert!((CheckmarkSize::Custom(f32::INFINITY).box_px() - 16.0).abs() < f32::EPSILON);
+        assert!((CheckmarkSize::Custom(-12.0).box_px() - 4.0).abs() < f32::EPSILON);
+        assert!(
+            CheckmarkSize::Custom(f32::NAN)
+                .default_stroke_px()
+                .is_finite()
+        );
+        assert!(CheckmarkSize::Custom(0.0).default_stroke_px() >= 1.75);
+    }
 
     #[test]
     fn polyline_handles_hidden_checked_indeterminate_and_non_finite() {
@@ -521,29 +561,33 @@ mod tests {
     }
 
     #[test]
-    fn motion_state_snaps_morph_when_emerging_from_hidden_and_animates_direct_morph() {
-        let st = CheckmarkMotionState::new();
+    fn transition_state_survives_double_render_and_avoids_mid_retract_morph_snap() {
+        let mut st = CheckmarkTransitionState::default();
 
-        // Mount directly in Checked with animate_on_mount -> seeds draw from 0.0 and snaps morph.
+        // Double render before first request_layout preserves draw_seed = Some(0.0).
         let p0 = st.reconcile(CheckmarkState::Checked, true);
+        let p0_repeat = st.reconcile(CheckmarkState::Checked, true);
         assert_eq!(p0.draw_seed, Some(0.0));
-        assert!(p0.morph_snap);
-        assert!((p0.morph_target - 1.0).abs() < f32::EPSILON);
+        assert_eq!(p0_repeat.draw_seed, Some(0.0));
+        st.record_draw_frame(1.0);
+        assert_eq!(st.reconcile(CheckmarkState::Checked, true).draw_seed, None);
 
-        // Direct Checked -> Indeterminate morphs smoothly without snapping.
+        // Direct Checked -> Indeterminate morphs smoothly.
         let p1 = st.reconcile(CheckmarkState::Indeterminate, true);
-        assert_eq!(p1.draw_seed, None);
         assert!(!p1.morph_snap);
         assert!(p1.morph_target.abs() < f32::EPSILON);
 
-        // Indeterminate -> Hidden preserves last_visible_morph = 0.0 so it retracts as a bar.
-        let p2 = st.reconcile(CheckmarkState::Hidden, true);
-        assert!(p2.morph_target.abs() < f32::EPSILON);
-        assert!(!p2.entering);
+        // Reversing mid-retract (last_draw = 0.65) keeps smooth morph instead of 0-ms jump.
+        let _ = st.reconcile(CheckmarkState::Hidden, true);
+        st.record_draw_frame(0.65);
+        let p_mid = st.reconcile(CheckmarkState::Checked, true);
+        assert!(!p_mid.morph_snap);
 
-        // Hidden -> Checked snaps morph to 1.0 before drawing in as a checkmark.
-        let p3 = st.reconcile(CheckmarkState::Checked, true);
-        assert!(p3.morph_snap);
-        assert!((p3.morph_target - 1.0).abs() < f32::EPSILON);
+        // Once fully retracted (last_draw = 0.0), Hidden -> Indeterminate snaps cleanly.
+        let _ = st.reconcile(CheckmarkState::Hidden, true);
+        st.record_draw_frame(0.0);
+        let p_full = st.reconcile(CheckmarkState::Indeterminate, true);
+        assert!(p_full.morph_snap);
+        assert!(p_full.morph_target.abs() < f32::EPSILON);
     }
 }

@@ -1,29 +1,31 @@
-//! Skra Desktop `Checkbox` primitive with thick `3.3 px` rounded GPU vector strokes and full
-//! 6-pair state-transition animations (`Unchecked <-> Checked <-> Indeterminate`).
+//! Skra Desktop borderless tri-state `Checkbox` primitive (`20 × 20 px`, `r = 6.0 px`) backed by
+//! the canonical [`crate::ui::checkmark`] vector geometry & motion curves (`2.45 px` stroke).
 //!
-//! Both `Checked` and `Indeterminate` share the same 3-vertex polyline `(A, B, C)` inside the
-//! `20 × 20 px` (`r = 6.2 px`) squircle box so morphing between `Checked` and `Indeterminate`
-//! keeps the fill continuously solid while smoothly interpolating vertices via
-//! `motion::spatial_control()`.
+//! Features full 6-pair `Unchecked <-> Checked <-> Indeterminate` transitions, AccessKit
+//! `Role::CheckBox` + `aria_toggled` (`False`/`True`/`Mixed`) semantics, unmodified `Space`/`Enter`
+//! activation with `prevent_default()`, hover persistence across disable/enable cycles, ellipsis
+//! label truncation without squishing the box, and instant snap under `Reduced Motion` / `High Contrast`.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
-    SpringAnimation, SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, div,
-    hsla, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    ParentElement as _, Role, SharedString, SpringAnimation, SpringPlayback,
+    StatefulInteractiveElement as _, Styled as _, Toggled, Window, div, hsla, px,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::effects_transition;
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
+use crate::ui::button::PressModality;
 use crate::ui::checkmark::{
-    checkmark_draw_spring, checkmark_morph_spring, checkmark_retract_spring, paint_checkmark_frame,
-    sample_checkmark_polyline, shape_checkmark_draw,
+    CheckmarkState, CheckmarkTransitionPlan, CheckmarkTransitionState, checkmark_draw_spring,
+    checkmark_morph_spring, checkmark_retract_spring, paint_checkmark_frame, shape_checkmark_draw,
 };
 use crate::ui::{focus_ring_overlay, inverted_surface_fill, is_focus_visible};
 
@@ -33,9 +35,9 @@ pub enum CheckboxState {
     /// Empty recessed squircle track.
     #[default]
     Unchecked,
-    /// Filled `primary` squircle with thick `3.3 px` checkmark.
+    /// Filled `primary` squircle with canonical checkmark.
     Checked,
-    /// Filled `primary` squircle with thick `3.3 px` centered horizontal bar.
+    /// Filled `primary` squircle with canonical centered horizontal bar.
     Indeterminate,
 }
 
@@ -54,28 +56,39 @@ impl CheckboxState {
             Self::Checked => Self::Unchecked,
         }
     }
-}
 
-/// Interactive hover, press & transition state for a [`checkbox`] instance.
-#[derive(Clone, Debug)]
-pub struct CheckboxUiState {
-    hovered: Rc<Cell<bool>>,
-    pressed: Rc<Cell<bool>>,
-    last_filled_morph: Rc<Cell<f32>>,
-    prev_state: Rc<Cell<Option<CheckboxState>>>,
-    snap_morph: Rc<Cell<bool>>,
-}
-
-impl Default for CheckboxUiState {
-    fn default() -> Self {
-        Self {
-            hovered: Rc::new(Cell::new(false)),
-            pressed: Rc::new(Cell::new(false)),
-            last_filled_morph: Rc::new(Cell::new(1.0)),
-            prev_state: Rc::new(Cell::new(None)),
-            snap_morph: Rc::new(Cell::new(false)),
+    #[must_use]
+    const fn to_checkmark_state(self) -> CheckmarkState {
+        match self {
+            Self::Unchecked => CheckmarkState::Hidden,
+            Self::Checked => CheckmarkState::Checked,
+            Self::Indeterminate => CheckmarkState::Indeterminate,
         }
     }
+
+    /// Maps tri-state value to GPUI / AccessKit [`Toggled`] (`False` / `True` / `Mixed`).
+    #[must_use]
+    pub const fn a11y_toggled(self) -> Toggled {
+        match self {
+            Self::Unchecked => Toggled::False,
+            Self::Checked => Toggled::True,
+            Self::Indeterminate => Toggled::Mixed,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CheckboxStateInner {
+    hovered: bool,
+    pressed: bool,
+    press_modality: PressModality,
+    motion: CheckmarkTransitionState,
+}
+
+/// Consolidated single-allocation interactive & transition state for a [`checkbox`] instance.
+#[derive(Clone, Debug, Default)]
+pub struct CheckboxUiState {
+    inner: Rc<RefCell<CheckboxStateInner>>,
 }
 
 impl CheckboxUiState {
@@ -84,13 +97,61 @@ impl CheckboxUiState {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-/// Delegates to [`sample_checkmark_polyline`] so `Checkbox` and standalone `Checkmark` share
-/// identical canonical geometry across the entire desktop app.
-#[must_use]
-pub fn sample_checkbox_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f32)>> {
-    sample_checkmark_polyline(morph, draw_t)
+    /// Clears transient press state while keeping `hovered` synced with GPUI's persistent hover
+    /// listener so re-enabling under a stationary cursor works immediately.
+    pub fn reset(&self) {
+        let mut s = self.inner.borrow_mut();
+        s.pressed = false;
+        s.press_modality = PressModality::Mouse;
+    }
+
+    fn hovered(&self) -> bool {
+        self.inner.borrow().hovered
+    }
+
+    fn pressed(&self) -> bool {
+        self.inner.borrow().pressed
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        self.inner.borrow_mut().hovered = hovered;
+    }
+
+    fn begin_press(&self, modality: PressModality) {
+        let mut s = self.inner.borrow_mut();
+        s.pressed = true;
+        s.press_modality = modality;
+    }
+
+    fn end_press(&self) -> bool {
+        let mut s = self.inner.borrow_mut();
+        let was = s.pressed;
+        s.pressed = false;
+        was
+    }
+
+    fn sync_lifecycle(&self, disabled: bool, is_focused: bool, window_active: bool) {
+        if disabled || !window_active {
+            self.reset();
+            return;
+        }
+        let mut s = self.inner.borrow_mut();
+        if s.pressed && s.press_modality == PressModality::Keyboard && !is_focused {
+            s.pressed = false;
+        }
+    }
+
+    fn reconcile_motion(&self, state: CheckboxState) -> CheckmarkTransitionPlan {
+        self.inner
+            .borrow_mut()
+            .motion
+            .reconcile(state.to_checkmark_state(), false)
+    }
+
+    fn record_draw_frame(&self, raw_draw: f32) {
+        self.inner.borrow_mut().motion.record_draw_frame(raw_draw);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,24 +222,68 @@ fn paint_checkbox_box(theme: &SkraTheme, f: CheckboxPaintFrame) -> gpui_kit::Div
 }
 
 /// Configuration for [`checkbox`].
+#[derive(Clone, Debug)]
 pub struct CheckboxProps {
-    /// Stable GPUI ID prefix.
-    pub id: &'static str,
+    /// Stable GPUI element ID (supports static strings or dynamic tuple IDs like `("row-cb", idx)`).
+    pub id: ElementId,
     /// Current tri-state value.
     pub state: CheckboxState,
-    /// Optional trailing label.
+    /// Optional trailing label (truncates cleanly with ellipsis in constrained containers).
     pub label: Option<SharedString>,
+    /// Optional explicit screen-reader label (required for standalone label-less checkboxes).
+    pub accessibility_label: Option<SharedString>,
     /// Whether interaction is disabled.
     pub disabled: bool,
     /// Optional keyboard [`FocusHandle`].
     pub focus_handle: Option<FocusHandle>,
 }
 
+impl CheckboxProps {
+    /// Creates a [`CheckboxProps`] for `id` and `state`.
+    #[must_use]
+    pub fn new(id: impl Into<ElementId>, state: CheckboxState) -> Self {
+        Self {
+            id: id.into(),
+            state,
+            label: None,
+            accessibility_label: None,
+            disabled: false,
+            focus_handle: None,
+        }
+    }
+
+    /// Sets the trailing label text.
+    #[must_use]
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Overrides the AccessKit `aria_label` (falls back to `label` when unset).
+    #[must_use]
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
+    }
+
+    /// Sets the disabled state.
+    #[must_use]
+    pub const fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Binds a keyboard [`FocusHandle`].
+    #[must_use]
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.focus_handle = Some(handle);
+        self
+    }
+}
+
 #[derive(Clone)]
 struct CheckboxFxSpec {
     theme: SkraTheme,
-    hover_id: SharedString,
-    press_id: SharedString,
     hover_target: f32,
     press_target: f32,
     disabled: bool,
@@ -187,14 +292,13 @@ struct CheckboxFxSpec {
 
 fn build_checkbox_fx_layer(fx: &CheckboxFxSpec, draw_t: f32, morph_t: f32) -> gpui_kit::AnyElement {
     let theme_h = fx.theme.clone();
-    let press_id = fx.press_id.clone();
     let press_target = fx.press_target;
     let disabled = fx.disabled;
     let playback = fx.playback;
     div()
         .size_full()
         .with_spring(
-            fx.hover_id.clone(),
+            SharedString::new_static("cb-hov"),
             SpringAnimation::new(effects_transition())
                 .to(fx.hover_target)
                 .with_epsilon(0.005)
@@ -203,7 +307,7 @@ fn build_checkbox_fx_layer(fx: &CheckboxFxSpec, draw_t: f32, morph_t: f32) -> gp
                 let theme_p = theme_h.clone();
                 h_el.child(
                     div().size_full().with_spring(
-                        press_id.clone(),
+                        SharedString::new_static("cb-prs"),
                         SpringAnimation::new(effects_transition())
                             .to(press_target)
                             .with_epsilon(0.005)
@@ -234,73 +338,60 @@ fn build_animated_checkbox_box(
     hovered: bool,
     pressed: bool,
 ) -> gpui_kit::AnyElement {
-    let draw_target: f32 = if props.state.is_filled() { 1.0 } else { 0.0 };
-    let morph_target: f32 = match props.state {
-        CheckboxState::Checked => {
-            ui_state.last_filled_morph.set(1.0);
-            1.0
-        }
-        CheckboxState::Indeterminate => {
-            ui_state.last_filled_morph.set(0.0);
-            0.0
-        }
-        CheckboxState::Unchecked => ui_state.last_filled_morph.get(),
-    };
-    let entering = props.state.is_filled();
-    let draw_spring = if entering {
-        checkmark_draw_spring()
-    } else {
-        checkmark_retract_spring()
-    };
-    let morph_playback = if ui_state.snap_morph.get() {
+    let plan = ui_state.reconcile_motion(props.state);
+    let snap = theme.reduced_motion || theme.is_high_contrast;
+    let draw_playback = if snap {
         SpringPlayback::Completed
     } else {
         SpringPlayback::Running
     };
+    let morph_playback = if snap || plan.morph_snap {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+    let fx_playback = if props.disabled || snap {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+    let draw_spring = if plan.entering {
+        checkmark_draw_spring()
+    } else {
+        checkmark_retract_spring()
+    };
     let fx_spec = CheckboxFxSpec {
         theme: theme.clone(),
-        hover_id: SharedString::from(format!("{}-hov", props.id)),
-        press_id: SharedString::from(format!("{}-prs", props.id)),
         hover_target: if hovered { 1.0 } else { 0.0 },
         press_target: if pressed { 1.0 } else { 0.0 },
         disabled: props.disabled,
-        playback: if props.disabled || theme.reduced_motion || theme.is_high_contrast {
-            SpringPlayback::Completed
-        } else {
-            SpringPlayback::Running
-        },
+        playback: fx_playback,
     };
-    let snap_clear = Rc::clone(&ui_state.snap_morph);
-    let draw_id = SharedString::from(format!("{}-draw", props.id));
-    let morph_id = SharedString::from(format!("{}-morph", props.id));
+    let st_draw = ui_state.clone();
+    let box_sz = theme.scaled(20.0);
 
     div()
-        .w(theme.scaled(20.0))
-        .h(theme.scaled(20.0))
+        .w(box_sz)
+        .h(box_sz)
+        .flex_shrink_0()
         .with_spring(
-            draw_id,
+            SharedString::new_static("cb-draw"),
             SpringAnimation::new(draw_spring)
-                .to(draw_target)
-                .with_epsilon(0.004),
+                .to(plan.draw_target)
+                .with_epsilon(0.004)
+                .playback(draw_playback),
             move |el, draw_v: f32| {
-                let shaped_draw = if entering {
-                    shape_checkmark_draw(draw_v)
-                } else {
-                    draw_v.clamp(0.0, 1.0)
-                };
+                st_draw.record_draw_frame(draw_v);
+                let shaped_draw = shape_checkmark_draw(draw_v);
                 let fx_m = fx_spec.clone();
-                let snap_m = Rc::clone(&snap_clear);
                 el.child(
                     div().size_full().with_spring(
-                        morph_id.clone(),
+                        SharedString::new_static("cb-morph"),
                         SpringAnimation::new(checkmark_morph_spring())
-                            .to(morph_target)
+                            .to(plan.morph_target)
                             .with_epsilon(0.004)
                             .playback(morph_playback),
                         move |inner, morph_v: f32| {
-                            if (morph_v - morph_target).abs() <= 0.01 {
-                                snap_m.set(false);
-                            }
                             inner.child(build_checkbox_fx_layer(
                                 &fx_m,
                                 shaped_draw,
@@ -314,8 +405,77 @@ fn build_animated_checkbox_box(
         .into_any_element()
 }
 
-/// Renders an interactive borderless tri-state Skra `Checkbox` with optional label, `2.45 px`
-/// animated vector stroke, keyboard support (`Space`/`Enter`), and `focus_visible` ring.
+fn attach_checkbox_pointer(
+    row: gpui_kit::Stateful<gpui_kit::Div>,
+    ui_state: &CheckboxUiState,
+    disabled: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    // Always keep `on_hover` attached so GPUI's cached `was_hovered` stays synced across
+    // `disabled: true -> false` under a stationary cursor.
+    let hov = ui_state.clone();
+    let row = row.on_hover(move |is_hov, window, _cx| {
+        hov.set_hovered(*is_hov);
+        window.refresh();
+    });
+
+    if disabled {
+        return row.on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        });
+    }
+
+    let down_st = ui_state.clone();
+    let up_st = ui_state.clone();
+    let out_st = ui_state.clone();
+    let key_down_st = ui_state.clone();
+    let key_up_st = ui_state.clone();
+    let click_st = ui_state.clone();
+
+    row.on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
+        down_st.begin_press(PressModality::Mouse);
+        window.refresh();
+    })
+    .on_mouse_up(MouseButton::Left, move |_ev, window, _cx| {
+        if up_st.end_press() {
+            window.refresh();
+        }
+    })
+    .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
+        if out_st.end_press() {
+            window.refresh();
+        }
+    })
+    .on_key_down(move |ev: &KeyDownEvent, window, _cx| {
+        if !ev.keystroke.modifiers.modified()
+            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+        {
+            window.prevent_default();
+            if !key_down_st.pressed() {
+                key_down_st.begin_press(PressModality::Keyboard);
+                window.refresh();
+            }
+        }
+    })
+    .on_key_up(move |ev: &KeyUpEvent, window, _cx| {
+        if !ev.keystroke.modifiers.modified()
+            && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+            && key_up_st.end_press()
+        {
+            window.refresh();
+        }
+    })
+    .on_click(move |ev, window, cx| {
+        if click_st.end_press() {
+            window.refresh();
+        }
+        on_toggle(ev, window, cx);
+    })
+}
+
+/// Renders an interactive borderless tri-state Skra `Checkbox` backed by Skra's canonical
+/// `Checkmark` geometry & motion curves, with AccessKit `Role::CheckBox` semantics, keyboard
+/// `Space`/`Enter` support, ellipsis label truncation, and `focus_visible` ring.
 pub fn checkbox(
     theme: &SkraTheme,
     props: CheckboxProps,
@@ -323,18 +483,15 @@ pub fn checkbox(
     window: &Window,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    if props.disabled {
-        ui_state.hovered.set(false);
-        ui_state.pressed.set(false);
-    }
-    let prev = ui_state.prev_state.replace(Some(props.state));
-    if props.state.is_filled() && matches!(prev, None | Some(CheckboxState::Unchecked)) {
-        ui_state.snap_morph.set(true);
-    }
-
+    let is_focused = props
+        .focus_handle
+        .as_ref()
+        .is_some_and(|fh| fh.is_focused(window));
     let disabled = props.disabled;
-    let hovered = !disabled && ui_state.hovered.get();
-    let pressed = !disabled && ui_state.pressed.get();
+    ui_state.sync_lifecycle(disabled, is_focused, window.is_window_active());
+
+    let hovered = !disabled && ui_state.hovered();
+    let pressed = !disabled && ui_state.pressed();
     let animated_box = build_animated_checkbox_box(theme, &props, ui_state, hovered, pressed);
 
     let show_focus = !disabled
@@ -347,26 +504,43 @@ pub fn checkbox(
         .relative()
         .w(theme.scaled(20.0))
         .h(theme.scaled(20.0))
+        .flex_shrink_0()
         .child(animated_box);
     if show_focus {
         box_slot = box_slot.child(focus_ring_overlay(theme, 6.0, props.state.is_filled()));
     }
 
+    let a11y_label = props
+        .accessibility_label
+        .clone()
+        .or_else(|| props.label.clone());
+
     let mut row = h_flex()
-        .id(ElementId::from(SharedString::from(props.id)))
+        .id(props.id)
+        .role(Role::CheckBox)
+        .aria_toggled(props.state.a11y_toggled())
+        .min_w_0()
+        .max_w_full()
         .min_h(theme.scaled(28.0))
         .items_center()
         .gap(theme.scaled(10.0))
         .child(box_slot);
 
+    if let Some(lbl) = a11y_label {
+        row = row.aria_label(lbl);
+    }
+
     if let Some(text) = props.label {
+        let disabled_alpha = if theme.is_high_contrast { 0.55 } else { 0.42 };
         let fg = if disabled {
-            scale_alpha(theme.palette.on_surface, 0.42)
+            scale_alpha(theme.palette.on_surface, disabled_alpha)
         } else {
             theme.palette.on_surface
         };
         row = row.child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(theme.scaled(15.0))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(fg)
@@ -374,37 +548,15 @@ pub fn checkbox(
         );
     }
 
-    if let Some(fh) = props.focus_handle {
+    if let Some(fh) = props.focus_handle
+        && (!disabled || is_focused)
+    {
         row = row.track_focus(&fh.tab_stop(!disabled));
     }
-    if !disabled {
-        let hov = Rc::clone(&ui_state.hovered);
-        let prs_d = Rc::clone(&ui_state.pressed);
-        let prs_u = Rc::clone(&ui_state.pressed);
-        let prs_o = Rc::clone(&ui_state.pressed);
-        row = row
-            .on_hover(move |is_hov, window, _cx| {
-                hov.set(*is_hov);
-                window.refresh();
-            })
-            .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
-                prs_d.set(true);
-                window.refresh();
-            })
-            .on_mouse_up(MouseButton::Left, move |_ev, window, _cx| {
-                if prs_u.replace(false) {
-                    window.refresh();
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
-                if prs_o.replace(false) {
-                    window.refresh();
-                }
-            })
-            .on_click(on_toggle);
-    }
 
-    row.test_support()
+    attach_checkbox_pointer(row, ui_state, disabled, on_toggle)
+        .test_support()
+        .a11y_disabled(disabled)
 }
 
 #[cfg(test)]
@@ -412,19 +564,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkbox_polyline_handles_unchecked_checked_and_indeterminate() {
-        assert!(sample_checkbox_polyline(1.0, 0.0).is_none());
-        assert!(sample_checkbox_polyline(f32::NAN, 1.0).is_none());
-        assert!(sample_checkbox_polyline(1.0, f32::NAN).is_none());
-        assert!(sample_checkbox_polyline(f32::INFINITY, 1.0).is_none());
-        let indet = sample_checkbox_polyline(0.0, 1.0);
-        assert!(indet.as_ref().is_some_and(|pts| pts.len() == 2));
-        let full_check = sample_checkbox_polyline(1.0, 1.0);
-        assert!(full_check.as_ref().is_some_and(|pts| pts.len() == 3));
+    fn checkbox_state_toggle_and_a11y_toggled_mapping() {
+        assert_eq!(CheckboxState::Unchecked.toggled(), CheckboxState::Checked);
         assert_eq!(
             CheckboxState::Indeterminate.toggled(),
             CheckboxState::Checked
         );
         assert_eq!(CheckboxState::Checked.toggled(), CheckboxState::Unchecked);
+        assert_eq!(CheckboxState::Unchecked.a11y_toggled(), Toggled::False);
+        assert_eq!(CheckboxState::Checked.a11y_toggled(), Toggled::True);
+        assert_eq!(CheckboxState::Indeterminate.a11y_toggled(), Toggled::Mixed);
+    }
+
+    #[test]
+    fn checkbox_lifecycle_clears_stuck_press_and_preserves_hover() {
+        let st = CheckboxUiState::new();
+        st.set_hovered(true);
+
+        // Keyboard focus loss clears pressed while keeping hover mirror intact.
+        st.begin_press(PressModality::Keyboard);
+        assert!(st.pressed());
+        st.sync_lifecycle(false, false, true);
+        assert!(!st.pressed());
+        assert!(st.hovered());
+
+        // Window blur clears pressed.
+        st.begin_press(PressModality::Mouse);
+        st.sync_lifecycle(false, true, false);
+        assert!(!st.pressed());
+
+        // Disabling clears pressed while keeping hover mirror synced for re-enable.
+        st.begin_press(PressModality::Mouse);
+        st.sync_lifecycle(true, true, true);
+        assert!(!st.pressed());
+        assert!(st.hovered());
     }
 }

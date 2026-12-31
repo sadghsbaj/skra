@@ -194,10 +194,22 @@ fn gallery_all_component_tabs_and_overlays_render_cleanly(cx: &mut TestAppContex
         let _ = window.find("lab-btn-destructive");
         let _ = window.find("lab-close-soft-md");
 
+        // Verify Checkbox dedicated tab renders all states & narrow truncation cleanly.
+        view.update(cx, |g, cx| g.set_section(LabSection::Checkbox, cx));
+        window.render_frame(cx);
+        let _ = window.find("lab-cb-checked");
+        let _ = window.find("lab-cb-indet");
+        let _ = window.find("lab-cb-disabled-on");
+        let cb_trunc_b = window.find("lab-cb-truncated").bounds().size;
+        assert!(
+            f32::from(cb_trunc_b.width) <= 220.5
+                && (f32::from(cb_trunc_b.height) - 28.0).abs() < 2.0,
+            "truncated checkbox overflowed or wrapped: {cb_trunc_b:?}"
+        );
+
         // Verify Controls section elements exist.
         view.update(cx, |g, cx| g.set_section(LabSection::Controls, cx));
         window.render_frame(cx);
-        let _ = window.find("lab-cb-checked");
         let _ = window.find("lab-sw-on");
         let _ = window.find("lab-slider-cont");
 

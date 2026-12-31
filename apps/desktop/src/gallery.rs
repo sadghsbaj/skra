@@ -51,7 +51,9 @@ pub enum LabSection {
     Motion,
     /// Button variants, sizes, icons, disabled states, and `CloseButton` controls.
     Buttons,
-    /// `SegmentedControl`, tri-state Checkbox, stretched Switch, and Slider.
+    /// Tri-state borderless `Checkbox` backed by Skra's canonical `Checkmark`.
+    Checkbox,
+    /// `SegmentedControl`, stretched Switch, and Slider.
     Controls,
     /// Recessed `TextInput` with native IME, clear button, and validate-on-commit pulse.
     Inputs,
@@ -59,7 +61,7 @@ pub enum LabSection {
     Menus,
     /// Standalone GPU `Spinner` variants (`Comet`, `Orbit`).
     Spinners,
-    /// Standalone GPU `Checkmark` animation curves & sizes.
+    /// Standalone GPU `Checkmark` primitive.
     Checkmark,
     /// Warm-group Tooltips and calm bottom-right Toast queue.
     Feedback,
@@ -71,8 +73,9 @@ impl LabSection {
         [Self::Surfaces, Self::Typography, Self::Colors, Self::Motion];
 
     /// Interactive component workbench tabs.
-    pub const COMPONENTS: [Self; 7] = [
+    pub const COMPONENTS: [Self; 8] = [
         Self::Buttons,
+        Self::Checkbox,
         Self::Controls,
         Self::Inputs,
         Self::Menus,
@@ -82,12 +85,13 @@ impl LabSection {
     ];
 
     /// Ordered navigation tabs shown in the Lab sidebar / narrow header.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Surfaces,
         Self::Typography,
         Self::Colors,
         Self::Motion,
         Self::Buttons,
+        Self::Checkbox,
         Self::Controls,
         Self::Inputs,
         Self::Menus,
@@ -105,6 +109,7 @@ impl LabSection {
             Self::Colors => "Colors",
             Self::Motion => "Motion",
             Self::Buttons => "Buttons",
+            Self::Checkbox => "Checkbox",
             Self::Controls => "Controls",
             Self::Inputs => "Inputs",
             Self::Menus => "Menus",
@@ -123,6 +128,7 @@ impl LabSection {
             Self::Colors => "nav-lab-colors",
             Self::Motion => "nav-lab-motion",
             Self::Buttons => "nav-lab-buttons",
+            Self::Checkbox => "nav-lab-checkbox",
             Self::Controls => "nav-lab-controls",
             Self::Inputs => "nav-lab-inputs",
             Self::Menus => "nav-lab-menus",

@@ -15,6 +15,7 @@ use crate::ui::button::{
     ButtonProps, ButtonStatus, ButtonVariant, CloseButtonProps, CloseButtonSize,
     CloseButtonVariant, close_button, skra_button,
 };
+use crate::ui::checkbox::{CheckboxProps, CheckboxState, checkbox};
 use crate::ui::checkmark::{CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark};
 use crate::ui::segmented::{SegmentedItem, SegmentedProps, SegmentedSize, segmented_control};
 use crate::ui::{ControlSize, UiIcon};
@@ -48,6 +49,144 @@ impl GalleryFoundationView {
                     .gap(self.theme.scaled(12.0))
                     .child(self.subheading("Close Buttons"))
                     .child(self.render_close_buttons_card(window, cx)),
+            )
+    }
+
+    pub(crate) fn section_checkbox(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .gap(self.theme.scaled(24.0))
+            .child(self.section_title("Checkbox"))
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("States"))
+                    .child(self.render_checkbox_states_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Truncation"))
+                    .child(self.render_checkbox_truncation_card(window, cx)),
+            )
+    }
+
+    fn render_checkbox_states_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let w1 = cx.entity().downgrade();
+        let w2 = cx.entity().downgrade();
+        let w3 = cx.entity().downgrade();
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(self.theme.scaled(32.0))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(self.theme.scaled(240.0))
+                            .gap(self.theme.scaled(10.0))
+                            .child(checkbox(
+                                &self.theme,
+                                CheckboxProps::new("lab-cb-checked", self.lab.cb_checked)
+                                    .label("Auto-save changes")
+                                    .focus_handle(self.lab.cb_focuses[0].clone()),
+                                &self.lab.cb_ui[0],
+                                window,
+                                move |_, _, cx| {
+                                    let _ = w1.update(cx, |this, cx| {
+                                        this.lab.cb_checked = this.lab.cb_checked.toggled();
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(checkbox(
+                                &self.theme,
+                                CheckboxProps::new("lab-cb-indet", self.lab.cb_indet)
+                                    .label("Select all rows")
+                                    .focus_handle(self.lab.cb_focuses[1].clone()),
+                                &self.lab.cb_ui[1],
+                                window,
+                                move |_, _, cx| {
+                                    let _ = w2.update(cx, |this, cx| {
+                                        this.lab.cb_indet = match this.lab.cb_indet {
+                                            CheckboxState::Unchecked => {
+                                                CheckboxState::Indeterminate
+                                            }
+                                            CheckboxState::Indeterminate => CheckboxState::Checked,
+                                            CheckboxState::Checked => CheckboxState::Unchecked,
+                                        };
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(checkbox(
+                                &self.theme,
+                                CheckboxProps::new("lab-cb-unchecked", self.lab.cb_unchecked)
+                                    .label("Include archived tables")
+                                    .focus_handle(self.lab.cb_focuses[2].clone()),
+                                &self.lab.cb_ui[2],
+                                window,
+                                move |_, _, cx| {
+                                    let _ = w3.update(cx, |this, cx| {
+                                        this.lab.cb_unchecked = this.lab.cb_unchecked.toggled();
+                                        cx.notify();
+                                    });
+                                },
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(self.theme.scaled(220.0))
+                            .gap(self.theme.scaled(10.0))
+                            .child(checkbox(
+                                &self.theme,
+                                CheckboxProps::new("lab-cb-disabled-on", CheckboxState::Checked)
+                                    .label("Disabled checked")
+                                    .disabled(true)
+                                    .focus_handle(self.lab.cb_focuses[3].clone()),
+                                &self.lab.cb_ui[3],
+                                window,
+                                |_, _, _| {},
+                            ))
+                            .child(checkbox(
+                                &self.theme,
+                                CheckboxProps::new("lab-cb-disabled-off", CheckboxState::Unchecked)
+                                    .label("Disabled unchecked")
+                                    .disabled(true)
+                                    .focus_handle(self.lab.cb_focuses[4].clone()),
+                                &self.lab.cb_ui[4],
+                                window,
+                                |_, _, _| {},
+                            )),
+                    ),
+            )
+    }
+
+    fn render_checkbox_truncation_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let w = cx.entity().downgrade();
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                div().w(self.theme.scaled(220.0)).child(checkbox(
+                    &self.theme,
+                    CheckboxProps::new("lab-cb-truncated", self.lab.cb_trunc)
+                        .label("Synchronize encrypted local snapshots across LAN peers")
+                        .focus_handle(self.lab.cb_focuses[5].clone()),
+                    &self.lab.cb_ui[5],
+                    window,
+                    move |_, _, cx| {
+                        let _ = w.update(cx, |this, cx| {
+                            this.lab.cb_trunc = this.lab.cb_trunc.toggled();
+                            cx.notify();
+                        });
+                    },
+                )),
             )
     }
 
