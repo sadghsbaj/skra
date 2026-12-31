@@ -12,16 +12,16 @@ use std::rc::Rc;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, SpringAnimation,
-    SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, hsla, point,
-    px, rgb,
+    AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
+    SpringAnimation, SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, canvas,
+    div, hsla, point, px,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::{spatial_control, spatial_exit};
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
-use crate::ui::{focus_ring_overlay, is_focus_visible, rounded_stroke};
+use crate::ui::{focus_ring_overlay, inverted_surface_fill, is_focus_visible, rounded_stroke};
 
 /// Tri-state value for [`checkbox`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,10 +52,11 @@ impl CheckboxState {
     }
 }
 
-/// Interactive hover & transition state for a [`checkbox`] instance.
+/// Interactive hover, press & transition state for a [`checkbox`] instance.
 #[derive(Clone, Debug)]
 pub struct CheckboxUiState {
     hovered: Rc<Cell<bool>>,
+    pressed: Rc<Cell<bool>>,
     last_filled_morph: Rc<Cell<f32>>,
     prev_state: Rc<Cell<Option<CheckboxState>>>,
     snap_morph: Rc<Cell<bool>>,
@@ -65,6 +66,7 @@ impl Default for CheckboxUiState {
     fn default() -> Self {
         Self {
             hovered: Rc::new(Cell::new(false)),
+            pressed: Rc::new(Cell::new(false)),
             last_filled_morph: Rc::new(Cell::new(1.0)),
             prev_state: Rc::new(Cell::new(None)),
             snap_morph: Rc::new(Cell::new(false)),
@@ -148,16 +150,40 @@ pub fn sample_checkbox_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f32
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckboxInteraction {
+    Disabled,
+    Idle,
+    Hovered,
+    Pressed,
+}
+
+impl CheckboxInteraction {
+    const fn resolve(disabled: bool, hovered: bool, pressed: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else if pressed {
+            Self::Pressed
+        } else if hovered {
+            Self::Hovered
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 fn paint_checkbox_box(
     theme: &SkraTheme,
-    hovered: bool,
-    disabled: bool,
+    interaction: CheckboxInteraction,
     draw_t: f32,
     morph_t: f32,
 ) -> gpui_kit::Div {
     let p = theme.palette;
     let hc = theme.is_high_contrast;
     let dark = theme.is_dark;
+    let disabled = interaction == CheckboxInteraction::Disabled;
+    let hovered = interaction == CheckboxInteraction::Hovered;
+    let pressed = interaction == CheckboxInteraction::Pressed;
     let box_sz = theme.scaled(20.0);
     let r_px = 6.2_f32;
     let dim = if disabled {
@@ -167,46 +193,32 @@ fn paint_checkbox_box(
     };
 
     let fill_t = (draw_t * 1.28).clamp(0.0, 1.0);
-    let on_fill_base: Hsla = if hc {
-        p.primary
-    } else if hovered && !disabled {
-        if dark {
-            rgb(0xFF_FFFF).into()
-        } else {
-            rgb(0x26_282C).into()
-        }
-    } else {
-        p.primary
-    };
-    let on_bg = scale_alpha(on_fill_base, dim);
+    let on_bg = scale_alpha(inverted_surface_fill(theme, hovered, pressed), dim);
 
-    let (off_bg, off_border, border_w) = if hc {
-        (p.surface, p.outline, 1.5)
+    // Borderless recessed surface matching Skra's Switch OFF track (High-Contrast keeps border).
+    let off_bg = if hc {
+        p.surface
     } else if dark {
-        let fill_a = if hovered && !disabled { 0.10 } else { 0.060 };
-        let line_a = if hovered && !disabled { 0.32 } else { 0.19 };
-        (
-            hsla(0.0, 0.0, 1.0, fill_a * dim),
-            hsla(0.0, 0.0, 1.0, line_a * dim),
-            1.0,
-        )
+        let fill_a = match interaction {
+            CheckboxInteraction::Pressed => 0.27,
+            CheckboxInteraction::Hovered => 0.21,
+            CheckboxInteraction::Idle | CheckboxInteraction::Disabled => 0.14,
+        };
+        hsla(0.0, 0.0, 1.0, fill_a * dim)
     } else {
-        let fill_a = if hovered && !disabled { 0.088 } else { 0.055 };
-        let line_a = if hovered && !disabled { 0.28 } else { 0.16 };
-        (
-            hsla(0.0, 0.0, 0.0, fill_a * dim),
-            hsla(0.0, 0.0, 0.0, line_a * dim),
-            1.0,
-        )
+        let fill_a = match interaction {
+            CheckboxInteraction::Pressed => 0.24,
+            CheckboxInteraction::Hovered => 0.185,
+            CheckboxInteraction::Idle | CheckboxInteraction::Disabled => 0.13,
+        };
+        hsla(0.0, 0.0, 0.0, fill_a * dim)
     };
 
     let bg = lerp_rgba(off_bg, on_bg, fill_t);
     let mut style = SquircleStyle::filled(theme.scaled(r_px), bg);
     if hc {
-        let bc = lerp_rgba(off_border, p.primary, fill_t);
-        style = style.with_border(bc, px(border_w));
-    } else if fill_t < 0.99 {
-        style = style.with_border(scale_alpha(off_border, 1.0 - fill_t), px(border_w));
+        let bc = lerp_rgba(p.outline, p.primary, fill_t);
+        style = style.with_border(bc, px(1.5));
     }
 
     let glyph_alpha = (draw_t * 1.65).clamp(0.0, 1.0);
@@ -271,7 +283,7 @@ fn build_animated_checkbox_box(
     theme: &SkraTheme,
     props: &CheckboxProps,
     ui_state: &CheckboxUiState,
-    hovered: bool,
+    interaction: CheckboxInteraction,
 ) -> gpui_kit::AnyElement {
     let draw_target: f32 = if props.state.is_filled() { 1.0 } else { 0.0 };
     let morph_target: f32 = match props.state {
@@ -300,7 +312,6 @@ fn build_animated_checkbox_box(
     let theme_copy = theme.clone();
     let draw_id = SharedString::from(format!("{}-draw", props.id));
     let morph_id = SharedString::from(format!("{}-morph", props.id));
-    let disabled = props.disabled;
 
     div()
         .w(theme.scaled(20.0))
@@ -326,8 +337,7 @@ fn build_animated_checkbox_box(
                             }
                             inner.child(paint_checkbox_box(
                                 &t_inner,
-                                hovered,
-                                disabled,
+                                interaction,
                                 draw_v.clamp(0.0, 1.0),
                                 morph_v.clamp(0.0, 1.0),
                             ))
@@ -339,7 +349,7 @@ fn build_animated_checkbox_box(
         .into_any_element()
 }
 
-/// Renders an interactive tri-state Skra `Checkbox` with optional label, thick `3.3 px`
+/// Renders an interactive borderless tri-state Skra `Checkbox` with optional label, `2.45 px`
 /// animated vector stroke, keyboard support (`Space`/`Enter`), and `focus_visible` ring.
 pub fn checkbox(
     theme: &SkraTheme,
@@ -350,15 +360,20 @@ pub fn checkbox(
 ) -> impl IntoElement {
     if props.disabled {
         ui_state.hovered.set(false);
+        ui_state.pressed.set(false);
     }
     let prev = ui_state.prev_state.replace(Some(props.state));
     if props.state.is_filled() && matches!(prev, None | Some(CheckboxState::Unchecked)) {
         ui_state.snap_morph.set(true);
     }
 
-    let hovered = !props.disabled && ui_state.hovered.get();
+    let interaction = CheckboxInteraction::resolve(
+        props.disabled,
+        ui_state.hovered.get(),
+        ui_state.pressed.get(),
+    );
     let disabled = props.disabled;
-    let animated_box = build_animated_checkbox_box(theme, &props, ui_state, hovered);
+    let animated_box = build_animated_checkbox_box(theme, &props, ui_state, interaction);
 
     let show_focus = !disabled
         && props
@@ -402,10 +417,27 @@ pub fn checkbox(
     }
     if !disabled {
         let hov = Rc::clone(&ui_state.hovered);
+        let prs_d = Rc::clone(&ui_state.pressed);
+        let prs_u = Rc::clone(&ui_state.pressed);
+        let prs_o = Rc::clone(&ui_state.pressed);
         row = row
             .on_hover(move |is_hov, window, _cx| {
                 hov.set(*is_hov);
                 window.refresh();
+            })
+            .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
+                prs_d.set(true);
+                window.refresh();
+            })
+            .on_mouse_up(MouseButton::Left, move |_ev, window, _cx| {
+                if prs_u.replace(false) {
+                    window.refresh();
+                }
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
+                if prs_o.replace(false) {
+                    window.refresh();
+                }
             })
             .on_click(on_toggle);
     }

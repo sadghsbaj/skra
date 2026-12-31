@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui_kit::{
     DispatchPhase, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap, LineJoin,
     MouseDownEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, StrokeOptions, Styled as _,
-    Window, canvas, div, hsla, px, svg,
+    Window, canvas, div, hsla, px, rgb, svg,
 };
 
 use crate::theme::SkraTheme;
@@ -220,6 +220,32 @@ pub fn focus_ring_overlay_custom(
     }
 
     ring
+}
+
+/// Unified Neutral Inverted fill ramp shared across Primary `SkraButton`, checked `Checkbox`,
+/// and active `Switch` tracks:
+/// - Dark Mode: calm off-white (`#E0E2E6`) -> lighter on hover (`#F1F3F6`) -> pure white on press (`#FFFFFF`)
+/// - Light Mode: deep neutral ink (`p.primary`) -> lighter on hover (`#282B33`) -> lighter on press (`#393E49`)
+/// - High Contrast: pinned to `p.primary` for maximum contrast.
+#[must_use]
+pub fn inverted_surface_fill(theme: &SkraTheme, hovered: bool, pressed: bool) -> Hsla {
+    if theme.is_high_contrast {
+        theme.palette.primary
+    } else if theme.is_dark {
+        if pressed {
+            rgb(0xFF_FFFF).into()
+        } else if hovered {
+            rgb(0xF1_F3F6).into()
+        } else {
+            rgb(0xE0_E2E6).into()
+        }
+    } else if pressed {
+        rgb(0x39_3E49).into()
+    } else if hovered {
+        rgb(0x28_2B33).into()
+    } else {
+        theme.palette.primary
+    }
 }
 
 /// Builds Skra's elevated solid overlay surface style for `DropdownMenu`, `Select`, and `Toast`.

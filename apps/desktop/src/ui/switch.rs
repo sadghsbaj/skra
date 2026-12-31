@@ -22,7 +22,7 @@ use crate::theme::motion::spatial_control;
 use crate::theme::squircle::{
     ShadowElevation, SquircleStyle, lerp_rgba, scale_alpha, squircle_box,
 };
-use crate::ui::{focus_ring_overlay_custom, is_focus_visible};
+use crate::ui::{focus_ring_overlay_custom, inverted_surface_fill, is_focus_visible};
 
 /// Interactive hover/press state for a [`switch`] instance.
 #[derive(Clone, Debug, Default)]
@@ -48,16 +48,40 @@ struct SwitchPalette {
     thumb_border: Option<(Hsla, f32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchInteraction {
+    Disabled,
+    Idle,
+    Hovered,
+    Pressed,
+}
+
+impl SwitchInteraction {
+    const fn resolve(disabled: bool, hovered: bool, pressed: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else if pressed {
+            Self::Pressed
+        } else if hovered {
+            Self::Hovered
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 #[must_use]
 fn resolve_switch_palette(
     theme: &SkraTheme,
     checked: bool,
-    hovered: bool,
-    disabled: bool,
+    interaction: SwitchInteraction,
 ) -> SwitchPalette {
     let p = theme.palette;
     let hc = theme.is_high_contrast;
     let dark = theme.is_dark;
+    let disabled = interaction == SwitchInteraction::Disabled;
+    let hovered = interaction == SwitchInteraction::Hovered;
+    let pressed = interaction == SwitchInteraction::Pressed;
     let dim = if disabled {
         if hc { 0.55 } else { 0.42 }
     } else {
@@ -82,18 +106,14 @@ fn resolve_switch_palette(
 
     if dark {
         let track = if checked {
-            if hovered && !disabled {
-                rgb(0xFF_FFFF).into()
-            } else {
-                p.primary
-            }
+            inverted_surface_fill(theme, hovered, pressed)
         } else {
-            hsla(
-                0.0,
-                0.0,
-                1.0,
-                if hovered && !disabled { 0.18 } else { 0.13 },
-            )
+            let a = match interaction {
+                SwitchInteraction::Pressed => 0.23,
+                SwitchInteraction::Hovered => 0.18,
+                SwitchInteraction::Idle | SwitchInteraction::Disabled => 0.13,
+            };
+            hsla(0.0, 0.0, 1.0, a)
         };
         let thumb: Hsla = if checked {
             rgb(0x14_1518).into()
@@ -109,18 +129,14 @@ fn resolve_switch_palette(
         }
     } else {
         let track = if checked {
-            if hovered && !disabled {
-                rgb(0x24_262A).into()
-            } else {
-                p.primary
-            }
+            inverted_surface_fill(theme, hovered, pressed)
         } else {
-            hsla(
-                0.0,
-                0.0,
-                0.0,
-                if hovered && !disabled { 0.20 } else { 0.145 },
-            )
+            let a = match interaction {
+                SwitchInteraction::Pressed => 0.24,
+                SwitchInteraction::Hovered => 0.195,
+                SwitchInteraction::Idle | SwitchInteraction::Disabled => 0.145,
+            };
+            hsla(0.0, 0.0, 0.0, a)
         };
         let shadow_a = if checked { 0.24 } else { 0.15 };
         SwitchPalette {
@@ -160,8 +176,9 @@ fn build_switch_track(
     pressed: bool,
     window: &Window,
 ) -> gpui_kit::Div {
-    let off_pal = resolve_switch_palette(theme, false, hovered, props.disabled);
-    let on_pal = resolve_switch_palette(theme, true, hovered, props.disabled);
+    let interaction = SwitchInteraction::resolve(props.disabled, hovered, pressed);
+    let off_pal = resolve_switch_palette(theme, false, interaction);
+    let on_pal = resolve_switch_palette(theme, true, interaction);
     let show_focus = !props.disabled
         && props
             .focus_handle

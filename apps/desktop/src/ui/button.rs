@@ -21,8 +21,8 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
 use crate::ui::{
-    ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, is_focus_visible,
-    render_icon,
+    ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, inverted_surface_fill,
+    is_focus_visible, render_icon,
 };
 
 /// Visual hierarchy variants for [`SkraButton`].
@@ -162,23 +162,7 @@ fn resolve_primary_colors(
     pressed: bool,
 ) -> (Hsla, Hsla, Option<(Hsla, f32)>) {
     let p = theme.palette;
-    let fill = if theme.is_high_contrast {
-        p.primary
-    } else if theme.is_dark {
-        if pressed {
-            rgb(0xFF_FFFF).into()
-        } else if hovered {
-            rgb(0xF3_F4F6).into()
-        } else {
-            rgb(0xE4_E6EA).into()
-        }
-    } else if pressed {
-        rgb(0x34_3841).into()
-    } else if hovered {
-        rgb(0x25_282F).into()
-    } else {
-        p.primary
-    };
+    let fill = inverted_surface_fill(theme, hovered, pressed);
     (
         fill,
         p.on_primary,
