@@ -6,6 +6,7 @@
 
 pub mod button;
 pub mod checkbox;
+pub mod checkmark;
 pub mod close_button;
 pub mod input;
 pub mod kbd;
@@ -352,6 +353,16 @@ impl IconStroke {
             Self::Medium
         } else {
             Self::Regular
+        }
+    }
+
+    /// Numeric logical stroke width (`2.0` / `2.25` / `2.5`) matching the Lucide SVG asset.
+    #[must_use]
+    pub const fn px(self) -> f32 {
+        match self {
+            Self::Regular => 2.0,
+            Self::Medium => 2.25,
+            Self::Semibold => 2.5,
         }
     }
 

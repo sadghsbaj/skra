@@ -16,6 +16,7 @@ use crate::ui::button::{
     ButtonInteractionState, ButtonProps, ButtonStatus, ButtonVariant, skra_button,
 };
 use crate::ui::checkbox::{CheckboxProps, CheckboxState, CheckboxUiState, checkbox};
+use crate::ui::checkmark::{CheckmarkMotionState, CheckmarkState};
 use crate::ui::input::{TextInputProps, TextInputUiState, skra_text_input};
 use crate::ui::kbd::{KbdVariant, KeyToken, Shortcut, kbd};
 use crate::ui::menu::{MenuController, MenuItem, MenuItemTone, MenuTriggerKind, SubmenuMode};
@@ -80,6 +81,15 @@ pub struct LabComponentsState {
     pub select_view: Entity<MenuController>,
     pub dropdown_actions: Entity<MenuController>,
     pub last_menu_action: SharedString,
+
+    // Checkmark tab
+    pub chk_state: CheckmarkState,
+    pub chk_state_seg: SegmentedMeasureState,
+    pub chk_replay_btn: ButtonInteractionState,
+    pub chk_replay_focus: FocusHandle,
+    pub chk_curve_gens: [u64; 3],
+    pub chk_curve_states: [[CheckmarkMotionState; 4]; 3],
+    pub chk_tone_states: [CheckmarkMotionState; 3],
 
     // Feedback tab
     pub tooltips: [Entity<TooltipController>; 4],
@@ -157,6 +167,15 @@ impl LabComponentsState {
             select_view,
             dropdown_actions,
             last_menu_action: "None".into(),
+            chk_state: CheckmarkState::Checked,
+            chk_state_seg: SegmentedMeasureState::new(),
+            chk_replay_btn: ButtonInteractionState::new(),
+            chk_replay_focus: cx.focus_handle().tab_stop(true),
+            chk_curve_gens: [0; 3],
+            chk_curve_states: core::array::from_fn(|_| {
+                core::array::from_fn(|_| CheckmarkMotionState::new())
+            }),
+            chk_tone_states: core::array::from_fn(|_| CheckmarkMotionState::new()),
             tooltips,
             tooltip_btns: core::array::from_fn(|_| ButtonInteractionState::new()),
             toast_host,

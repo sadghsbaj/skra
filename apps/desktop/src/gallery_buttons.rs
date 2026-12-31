@@ -1,0 +1,644 @@
+//! Design Lab sections for `Buttons` and standalone `Checkmark` primitives.
+
+use std::time::Duration;
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{
+    Context, Div, FocusHandle, FontWeight, Hsla, InteractiveElement as _, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
+};
+
+use crate::gallery::GalleryFoundationView;
+use crate::theme::squircle::{SquircleStyle, squircle_box};
+use crate::theme::tabular_nums;
+use crate::ui::button::{
+    ButtonProps, ButtonStatus, ButtonVariant, CloseButtonProps, CloseButtonSize,
+    CloseButtonVariant, close_button, skra_button,
+};
+use crate::ui::checkmark::{
+    CheckmarkCurve, CheckmarkMotionState, CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark,
+};
+use crate::ui::segmented::{SegmentedItem, SegmentedProps, SegmentedSize, segmented_control};
+use crate::ui::{ControlSize, UiIcon};
+
+impl GalleryFoundationView {
+    pub(crate) fn section_buttons(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .gap(self.theme.scaled(24.0))
+            .child(self.section_title("Buttons"))
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Variants"))
+                    .child(self.render_button_variants_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Sizes"))
+                    .child(self.render_button_sizes_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Loading"))
+                    .child(self.render_button_loading_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Close Buttons"))
+                    .child(self.render_close_buttons_card(window, cx)),
+            )
+    }
+
+    fn trigger_button_loading(
+        entity: gpui_kit::WeakEntity<Self>,
+        slot: usize,
+        after_load: ButtonStatus,
+    ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
+        move |_, window, cx| {
+            let Some(ent) = entity.upgrade() else {
+                return;
+            };
+            let mut epoch = 0;
+            ent.update(cx, |view, cx| {
+                view.lab.btn_loading_next_epoch = view.lab.btn_loading_next_epoch.wrapping_add(1);
+                epoch = view.lab.btn_loading_next_epoch;
+                if let Some(ep) = view.lab.btn_loading_epochs.get_mut(slot) {
+                    *ep = epoch;
+                }
+                if let Some(st) = view.lab.btn_loading_statuses.get_mut(slot) {
+                    *st = ButtonStatus::Loading;
+                }
+                cx.notify();
+            });
+            let ent_done = entity.clone();
+            let next_status = after_load.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1500))
+                        .await;
+                    if next_status.is_success() {
+                        let _ = cx.update(|_w, cx| {
+                            if let Some(e) = ent_done.upgrade() {
+                                e.update(cx, |view, cx| {
+                                    if view.lab.btn_loading_epochs.get(slot) == Some(&epoch) {
+                                        view.lab.btn_loading_statuses[slot] = next_status.clone();
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1350))
+                            .await;
+                    }
+                    let _ = cx.update(|_w, cx| {
+                        if let Some(e) = ent_done.upgrade() {
+                            e.update(cx, |view, cx| {
+                                if view.lab.btn_loading_epochs.get(slot) == Some(&epoch) {
+                                    view.lab.btn_loading_statuses[slot] = ButtonStatus::Idle;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                })
+                .detach();
+        }
+    }
+
+    fn render_button_loading_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        let statuses = &self.lab.btn_loading_statuses;
+        let states = &self.lab.btn_loading_states;
+        let focuses = &self.lab.btn_loading_focuses;
+
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(12.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-load-primary", "Save Changes")
+                            .variant(ButtonVariant::Primary)
+                            .status(statuses[0].clone())
+                            .focus_handle(focuses[0].clone()),
+                        &states[0],
+                        window,
+                        Self::trigger_button_loading(
+                            entity.clone(),
+                            0,
+                            ButtonStatus::Success {
+                                label: Some("Saved".into()),
+                            },
+                        ),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-load-secondary", "Sync Data")
+                            .variant(ButtonVariant::Secondary)
+                            .status(statuses[1].clone())
+                            .focus_handle(focuses[1].clone()),
+                        &states[1],
+                        window,
+                        Self::trigger_button_loading(entity.clone(), 1, ButtonStatus::Idle),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-load-ghost", "Refresh")
+                            .variant(ButtonVariant::Ghost)
+                            .status(statuses[2].clone())
+                            .focus_handle(focuses[2].clone()),
+                        &states[2],
+                        window,
+                        Self::trigger_button_loading(entity.clone(), 2, ButtonStatus::Idle),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::icon_only("lab-btn-load-icon", UiIcon::Download)
+                            .variant(ButtonVariant::Secondary)
+                            .status(statuses[3].clone())
+                            .focus_handle(focuses[3].clone()),
+                        &states[3],
+                        window,
+                        Self::trigger_button_loading(
+                            entity,
+                            3,
+                            ButtonStatus::Success { label: None },
+                        ),
+                    )),
+            )
+    }
+
+    fn render_button_variants_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(10.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-primary", "Primary")
+                            .variant(ButtonVariant::Primary)
+                            .leading_icon(UiIcon::Plus)
+                            .focus_handle(self.lab.btn_focuses[0].clone()),
+                        &self.lab.btn_states[0],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-secondary", "Secondary")
+                            .variant(ButtonVariant::Secondary)
+                            .focus_handle(self.lab.btn_focuses[1].clone()),
+                        &self.lab.btn_states[1],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-ghost", "Ghost")
+                            .variant(ButtonVariant::Ghost)
+                            .focus_handle(self.lab.btn_focuses[2].clone()),
+                        &self.lab.btn_states[2],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-destructive", "Delete")
+                            .variant(ButtonVariant::Destructive)
+                            .focus_handle(self.lab.btn_focuses[3].clone()),
+                        &self.lab.btn_states[3],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-disabled", "Disabled")
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(true)
+                            .focus_handle(self.lab.btn_focuses[4].clone()),
+                        &self.lab.btn_states[4],
+                        window,
+                        Self::bump_clicks(entity),
+                    )),
+            )
+    }
+
+    fn render_button_sizes_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(12.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-sm", "Small")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Sm)
+                            .focus_handle(self.lab.btn_focuses[5].clone()),
+                        &self.lab.btn_states[5],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-md", "Medium")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Md)
+                            .focus_handle(self.lab.btn_focuses[6].clone()),
+                        &self.lab.btn_states[6],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-lg", "Large")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Lg)
+                            .focus_handle(self.lab.btn_focuses[7].clone()),
+                        &self.lab.btn_states[7],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::icon_only("lab-btn-icon", UiIcon::Search)
+                            .focus_handle(self.lab.btn_focuses[8].clone()),
+                        &self.lab.btn_states[8],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(
+                        div().w(self.theme.scaled(164.0)).child(skra_button(
+                            &self.theme,
+                            ButtonProps::labeled(
+                                "lab-btn-truncated",
+                                "Export Relational Workspace",
+                            )
+                            .variant(ButtonVariant::Secondary)
+                            .leading_icon(UiIcon::Download)
+                            .focus_handle(self.lab.btn_focuses[13].clone()),
+                            &self.lab.btn_states[13],
+                            window,
+                            Self::bump_clicks(entity),
+                        )),
+                    ),
+            )
+    }
+
+    fn render_close_buttons_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        let mk_close = |id, var, sz, fh: &FocusHandle| {
+            CloseButtonProps::new(id, var, sz).focus_handle(fh.clone())
+        };
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(18.0))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-ghost-sm",
+                            CloseButtonVariant::Ghost,
+                            CloseButtonSize::Sm,
+                            &self.lab.btn_focuses[9],
+                        ),
+                        &self.lab.btn_states[9],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-ghost-md",
+                            CloseButtonVariant::Ghost,
+                            CloseButtonSize::Md,
+                            &self.lab.btn_focuses[10],
+                        ),
+                        &self.lab.btn_states[10],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-soft-sm",
+                            CloseButtonVariant::Soft,
+                            CloseButtonSize::Sm,
+                            &self.lab.btn_focuses[11],
+                        ),
+                        &self.lab.btn_states[11],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    ))
+                    .child(close_button(
+                        &self.theme,
+                        mk_close(
+                            "lab-close-soft-md",
+                            CloseButtonVariant::Soft,
+                            CloseButtonSize::Md,
+                            &self.lab.btn_focuses[12],
+                        ),
+                        &self.lab.btn_states[12],
+                        window,
+                        Self::bump_clicks(entity),
+                    ))
+                    .child(
+                        div()
+                            .font_features(tabular_nums())
+                            .text_size(self.theme.scaled(14.0))
+                            .text_color(self.theme.palette.on_surface_variant)
+                            .child(format!("Clicks: {}", self.lab.btn_clicks)),
+                    ),
+            )
+    }
+
+    pub(crate) fn section_checkmark(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .gap(self.theme.scaled(24.0))
+            .child(self.section_title("Checkmark"))
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Curves"))
+                    .child(self.render_checkmark_curves_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Tones"))
+                    .child(self.render_checkmark_tones_card()),
+            )
+    }
+
+    fn render_checkmark_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let weak_seg = cx.entity().downgrade();
+        let weak_replay = cx.entity().downgrade();
+        let seg_items = [
+            SegmentedItem::new("lab-chk-state-hidden", "Hidden"),
+            SegmentedItem::new("lab-chk-state-checked", "Checked"),
+            SegmentedItem::new("lab-chk-state-indet", "Indeterminate"),
+        ];
+        let seg_idx = match self.lab.chk_state {
+            CheckmarkState::Hidden => 0,
+            CheckmarkState::Checked => 1,
+            CheckmarkState::Indeterminate => 2,
+        };
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(self.theme.scaled(12.0))
+            .child(segmented_control(
+                &self.theme,
+                SegmentedProps {
+                    id_prefix: "lab-chk-state",
+                    size: SegmentedSize::Sm,
+                    items: &seg_items,
+                    selected: seg_idx,
+                    focus_handle: None,
+                },
+                &self.lab.chk_state_seg,
+                window,
+                move |idx, _w, cx| {
+                    let next = match idx {
+                        0 => CheckmarkState::Hidden,
+                        2 => CheckmarkState::Indeterminate,
+                        _ => CheckmarkState::Checked,
+                    };
+                    let _ = weak_seg.update(cx, |this, cx| {
+                        this.lab.chk_state = next;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(skra_button(
+                &self.theme,
+                ButtonProps::labeled("lab-chk-replay", "Replay")
+                    .variant(ButtonVariant::Secondary)
+                    .size(ControlSize::Sm)
+                    .focus_handle(self.lab.chk_replay_focus.clone()),
+                &self.lab.chk_replay_btn,
+                window,
+                move |_, _w, cx| {
+                    let _ = weak_replay.update(cx, |this, cx| {
+                        if !this.lab.chk_state.is_visible() {
+                            this.lab.chk_state = CheckmarkState::Checked;
+                        }
+                        for (g, states) in this
+                            .lab
+                            .chk_curve_gens
+                            .iter_mut()
+                            .zip(this.lab.chk_curve_states.iter_mut())
+                        {
+                            *g = g.wrapping_add(1);
+                            for s in states.iter_mut() {
+                                *s = CheckmarkMotionState::new();
+                            }
+                        }
+                        for s in &mut this.lab.chk_tone_states {
+                            *s = CheckmarkMotionState::new();
+                        }
+                        cx.notify();
+                    });
+                },
+            ))
+    }
+
+    fn render_checkmark_curve_tile(
+        &self,
+        c_idx: usize,
+        curve: CheckmarkCurve,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.theme.palette;
+        let epoch = self.lab.chk_curve_gens[c_idx];
+        let weak_tile = cx.entity().downgrade();
+        let sizes = [
+            (CheckmarkSize::Sm, "Sm"),
+            (CheckmarkSize::Md, "Md"),
+            (CheckmarkSize::Lg, "Lg"),
+            (CheckmarkSize::Xl, "Xl"),
+        ];
+        let mut row = h_flex().items_end().gap(self.theme.scaled(16.0));
+        for (s_idx, (sz, sz_lbl)) in sizes.iter().enumerate() {
+            let id = format!("lab-chk-{}-{s_idx}-{epoch}", curve.key());
+            let props = CheckmarkProps::new(id, self.lab.chk_state)
+                .size(*sz)
+                .curve(curve)
+                .animate_on_mount(epoch > 0);
+            row = row.child(
+                v_flex()
+                    .items_center()
+                    .gap(self.theme.scaled(8.0))
+                    .child(
+                        div()
+                            .w(self.theme.scaled(32.0))
+                            .h(self.theme.scaled(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(checkmark(
+                                &self.theme,
+                                &props,
+                                &self.lab.chk_curve_states[c_idx][s_idx],
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.theme.scaled(12.0))
+                            .text_color(p.on_surface_variant)
+                            .child(*sz_lbl),
+                    ),
+            );
+        }
+        let tile = div()
+            .id(format!("lab-chk-tile-{}", curve.key()))
+            .w_full()
+            .p(self.theme.scaled(18.0))
+            .on_click(move |_, _w, cx| {
+                let _ = weak_tile.update(cx, |this, cx| {
+                    if !this.lab.chk_state.is_visible() {
+                        this.lab.chk_state = CheckmarkState::Checked;
+                    }
+                    this.lab.chk_curve_gens[c_idx] = this.lab.chk_curve_gens[c_idx].wrapping_add(1);
+                    for s in &mut this.lab.chk_curve_states[c_idx] {
+                        *s = CheckmarkMotionState::new();
+                    }
+                    cx.notify();
+                });
+            })
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(14.0))
+                    .child(
+                        div()
+                            .text_size(self.theme.scaled(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.on_surface)
+                            .child(curve.label()),
+                    )
+                    .child(row),
+            );
+        self.level2_surface(14.0)
+            .flex_1()
+            .min_w(self.theme.scaled(210.0))
+            .child(tile)
+    }
+
+    fn render_checkmark_curves_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let mut grid = h_flex().w_full().flex_wrap().gap(self.theme.scaled(14.0));
+        for (c_idx, curve) in CheckmarkCurve::ALL.into_iter().enumerate() {
+            grid = grid.child(self.render_checkmark_curve_tile(c_idx, curve, cx));
+        }
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(20.0))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(self.theme.scaled(18.0))
+                    .child(self.render_checkmark_controls(window, cx))
+                    .child(grid),
+            )
+    }
+
+    fn render_checkmark_tones_card(&self) -> Div {
+        let p = self.theme.palette;
+        let epoch = self.lab.chk_curve_gens[1];
+        let mk_tone = |id: String, color: Hsla, idx: usize| {
+            let props = CheckmarkProps::new(id, self.lab.chk_state)
+                .size(CheckmarkSize::Lg)
+                .color(color)
+                .animate_on_mount(epoch > 0);
+            checkmark(&self.theme, &props, &self.lab.chk_tone_states[idx])
+        };
+
+        let surface_sample = |label: &'static str, glyph: gpui_kit::AnyElement| {
+            self.level2_surface(12.0)
+                .px(self.theme.scaled(16.0))
+                .py(self.theme.scaled(11.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(self.theme.scaled(10.0))
+                        .child(glyph)
+                        .child(
+                            div()
+                                .text_size(self.theme.scaled(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.on_surface)
+                                .child(label),
+                        ),
+                )
+        };
+        let inverted_sample =
+            squircle_box(SquircleStyle::filled(self.theme.scaled(12.0), p.primary))
+                .px(self.theme.scaled(16.0))
+                .py(self.theme.scaled(11.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(self.theme.scaled(10.0))
+                        .child(mk_tone(
+                            format!("lab-chk-tone-inv-{epoch}"),
+                            p.on_primary,
+                            2,
+                        ))
+                        .child(
+                            div()
+                                .text_size(self.theme.scaled(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.on_primary)
+                                .child("Inverted"),
+                        ),
+                );
+
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(20.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(self.theme.scaled(14.0))
+                    .child(surface_sample(
+                        "Neutral",
+                        mk_tone(format!("lab-chk-tone-neutral-{epoch}"), p.on_surface, 0),
+                    ))
+                    .child(surface_sample(
+                        "Success",
+                        mk_tone(format!("lab-chk-tone-success-{epoch}"), p.success, 1),
+                    ))
+                    .child(inverted_sample),
+            )
+    }
+}

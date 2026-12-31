@@ -59,6 +59,8 @@ pub enum LabSection {
     Menus,
     /// Standalone GPU `Spinner` variants (`Comet`, `Orbit`).
     Spinners,
+    /// Standalone GPU `Checkmark` animation curves & sizes.
+    Checkmark,
     /// Warm-group Tooltips and calm bottom-right Toast queue.
     Feedback,
 }
@@ -69,17 +71,18 @@ impl LabSection {
         [Self::Surfaces, Self::Typography, Self::Colors, Self::Motion];
 
     /// Interactive component workbench tabs.
-    pub const COMPONENTS: [Self; 6] = [
+    pub const COMPONENTS: [Self; 7] = [
         Self::Buttons,
         Self::Controls,
         Self::Inputs,
         Self::Menus,
         Self::Spinners,
+        Self::Checkmark,
         Self::Feedback,
     ];
 
     /// Ordered navigation tabs shown in the Lab sidebar / narrow header.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Surfaces,
         Self::Typography,
         Self::Colors,
@@ -89,6 +92,7 @@ impl LabSection {
         Self::Inputs,
         Self::Menus,
         Self::Spinners,
+        Self::Checkmark,
         Self::Feedback,
     ];
 
@@ -105,6 +109,7 @@ impl LabSection {
             Self::Inputs => "Inputs",
             Self::Menus => "Menus",
             Self::Spinners => "Spinners",
+            Self::Checkmark => "Checkmark",
             Self::Feedback => "Feedback",
         }
     }
@@ -122,6 +127,7 @@ impl LabSection {
             Self::Inputs => "nav-lab-inputs",
             Self::Menus => "nav-lab-menus",
             Self::Spinners => "nav-lab-spinners",
+            Self::Checkmark => "nav-lab-checkmark",
             Self::Feedback => "nav-lab-feedback",
         }
     }

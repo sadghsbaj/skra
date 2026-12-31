@@ -5,7 +5,7 @@ Only founder-approved components belong here. Pixel sizes, colors, and spring co
 
 > **Anti-drift:** `xtask desktop-check` parses every `<!-- component-meta: ... -->` tag and `<!-- ui-modules-pending: ... -->` below. It fails CI if a listed `source` or public `symbol` no longer exists, or if a module in `apps/desktop/src/ui/` is neither documented nor explicitly marked pending.
 
-<!-- ui-modules-pending: checkbox,input,kbd,menu,segmented,slider,switch,toast,tooltip -->
+<!-- ui-modules-pending: checkbox,checkmark,input,kbd,menu,segmented,slider,switch,toast,tooltip -->
 
 ---
 
