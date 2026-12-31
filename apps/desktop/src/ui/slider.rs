@@ -325,7 +325,7 @@ fn thumb_dimensions_px(theme: &SkraTheme, interaction: ThumbInteraction) -> (f32
     }
     match interaction {
         ThumbInteraction::Dragging => (26.0, 16.0),
-        ThumbInteraction::Hovered => (24.0, 17.5),
+        ThumbInteraction::Hovered => (24.0, 18.0),
         ThumbInteraction::Idle | ThumbInteraction::Disabled => (22.0, 16.0),
     }
 }
@@ -341,20 +341,20 @@ fn build_animated_thumb(
     let thumb_h = theme.scaled(height_px);
 
     let thumb_style = if theme.is_high_contrast {
-        SquircleStyle::filled(theme.scaled(7.2), p.surface).with_border(p.primary, px(2.0))
+        SquircleStyle::filled(theme.scaled(7.0), p.surface).with_border(p.primary, px(2.0))
     } else if theme.is_dark {
-        SquircleStyle::filled(theme.scaled(7.2), hsla(0.0, 0.0, 1.0, m.dim))
+        SquircleStyle::filled(theme.scaled(7.0), hsla(0.0, 0.0, 1.0, m.dim))
             .with_border(hsla(0.0, 0.0, 0.04, 0.28 * m.dim), px(1.0))
             .with_elevation_shadow(ShadowElevation::Micro, hsla(0.0, 0.0, 0.0, 0.45 * m.dim))
     } else {
-        SquircleStyle::filled(theme.scaled(7.2), scale_alpha(p.surface_bright, m.dim))
+        SquircleStyle::filled(theme.scaled(7.0), scale_alpha(p.surface_bright, m.dim))
             .with_border(hsla(0.0, 0.0, 0.0, 0.12 * m.dim), px(1.0))
             .with_elevation_shadow(ShadowElevation::Micro, hsla(0.0, 0.0, 0.0, 0.16 * m.dim))
     };
 
     let mut body = squircle_box(thumb_style).size_full();
     if m.show_focus {
-        body = body.child(focus_ring_overlay(theme, 7.2, false));
+        body = body.child(focus_ring_overlay(theme, 7.0, false));
     }
 
     let inner_h = body.with_spring(
@@ -588,7 +588,7 @@ fn render_slider_header(
             .justify_between()
             .child(
                 div()
-                    .text_size(theme.scaled(14.5))
+                    .text_size(theme.scaled(15.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(scale_alpha(p.on_surface, dim))
                     .children(label),
@@ -596,7 +596,7 @@ fn render_slider_header(
             .child(
                 div()
                     .font_features(tabular_nums())
-                    .text_size(theme.scaled(13.5))
+                    .text_size(theme.scaled(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(scale_alpha(p.on_surface_variant, dim))
                     .children(value_label),

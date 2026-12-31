@@ -7,7 +7,7 @@
 //! - Proportional `n = 4.0` super-ellipses, keyboard `focus_visible` concentric ring, and
 //!   zero-reflow GPU press squeeze (`extra_inset = 0.6 px`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,10 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnimationExt as _, AnyElement, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    ParentElement as _, SharedString, SpringAnimation, SpringConfig, SpringPlayback,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgb,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, LineCap, LineJoin, MouseButton,
+    ParentElement as _, PathBuilder, PathStyle, SharedString, SpringAnimation, SpringConfig,
+    SpringPlayback, StatefulInteractiveElement as _, StrokeOptions, Styled as _, Window, canvas,
+    div, hsla, point, px, rgb,
 };
 
 use crate::theme::SkraTheme;
@@ -85,6 +86,43 @@ pub enum ButtonVariant {
     Destructive,
 }
 
+/// Async feedback phase for [`skra_button`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ButtonStatus {
+    /// Normal interactive button state.
+    #[default]
+    Idle,
+    /// Active async work: locks clicks, preserves exact width, and smoothly morphs into a
+    /// centered `Comet` spinner.
+    Loading,
+    /// Completion confirmation: locks clicks, preserves exact width, and smoothly morphs into an
+    /// animated checkmark + optional short confirmation label (e.g. `"Saved"`).
+    Success {
+        /// Optional confirmation label beside the checkmark (`None` renders centered check only).
+        label: Option<SharedString>,
+    },
+}
+
+impl ButtonStatus {
+    /// Returns `true` when the button is in [`Self::Idle`].
+    #[must_use]
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// Returns `true` when the button is in [`Self::Loading`].
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+
+    /// Returns `true` when the button is in [`Self::Success`].
+    #[must_use]
+    pub const fn is_success(&self) -> bool {
+        matches!(self, Self::Success { .. })
+    }
+}
+
 /// Interactive state flags tracked per button instance.
 #[derive(Clone, Debug, Default)]
 pub struct ButtonInteractionState {
@@ -95,6 +133,8 @@ pub struct ButtonInteractionState {
     squash_active: Rc<Cell<bool>>,
     mouse_down_at: Rc<Cell<Option<Instant>>>,
     squash_epoch: Rc<Cell<u64>>,
+    /// Preserves the last `Success` label while fading smoothly back to `Idle`.
+    last_success_label: Rc<RefCell<Option<SharedString>>>,
 }
 
 impl ButtonInteractionState {
@@ -302,9 +342,8 @@ pub struct ButtonProps {
     pub size: ControlSize,
     /// Whether interaction and focus are disabled.
     pub disabled: bool,
-    /// Whether the button is in an active loading state (locks clicks immediately, preserves
-    /// exact width, and smoothly morphs label/icon into a centered `Comet` spinner).
-    pub loading: bool,
+    /// Async feedback phase (`Idle`, `Loading`, or `Success { label }`).
+    pub status: ButtonStatus,
     /// Optional caller-owned focus handle (enables keyboard tabbing and focus-visible ring).
     pub focus_handle: Option<FocusHandle>,
 }
@@ -321,7 +360,7 @@ impl ButtonProps {
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
             disabled: false,
-            loading: false,
+            status: ButtonStatus::Idle,
             focus_handle: None,
         }
     }
@@ -337,7 +376,7 @@ impl ButtonProps {
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
             disabled: false,
-            loading: false,
+            status: ButtonStatus::Idle,
             focus_handle: None,
         }
     }
@@ -379,8 +418,19 @@ impl ButtonProps {
 
     /// Marks the button loading (locks clicks and smoothly morphs into a centered `Comet` spinner).
     #[must_use]
-    pub const fn loading(mut self, loading: bool) -> Self {
-        self.loading = loading;
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.status = if loading {
+            ButtonStatus::Loading
+        } else {
+            ButtonStatus::Idle
+        };
+        self
+    }
+
+    /// Sets an explicit [`ButtonStatus`] (`Idle`, `Loading`, or `Success { label }`).
+    #[must_use]
+    pub fn status(mut self, status: ButtonStatus) -> Self {
+        self.status = status;
         self
     }
 
@@ -478,42 +528,181 @@ fn build_animated_button_content(
         .into_any_element()
 }
 
-fn wrap_loading_morph(
+#[must_use]
+fn staggered_alpha(t: f32, reduced: bool) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    if reduced {
+        clamped
+    } else {
+        ((clamped - 0.20) / 0.80).clamp(0.0, 1.0)
+    }
+}
+
+/// Paints a crisp rounded checkmark drawn progressively along `draw_t` in `[0.0, 1.0]`.
+fn paint_animated_check(
+    box_sz: gpui_kit::Pixels,
+    stroke_px: f32,
+    color: Hsla,
+    draw_t: f32,
+) -> AnyElement {
+    let p_draw = draw_t.clamp(0.0, 1.0);
+    div()
+        .w(box_sz)
+        .h(box_sz)
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _cx| {
+                    let w = f32::from(bounds.size.width);
+                    let h = f32::from(bounds.size.height);
+                    if !w.is_finite() || !h.is_finite() || w <= 2.0 || h <= 2.0 || p_draw <= 0.01 {
+                        return;
+                    }
+                    let ox = f32::from(bounds.origin.x);
+                    let oy = f32::from(bounds.origin.y);
+                    let p0 = (ox + w * 0.19, oy + h * 0.53);
+                    let p1 = (ox + w * 0.41, oy + h * 0.75);
+                    let p2 = (ox + w * 0.82, oy + h * 0.28);
+
+                    // Split path length ~34% first leg, ~66% second leg for constant tip velocity.
+                    let mut pb = PathBuilder::stroke(px(stroke_px)).with_style(PathStyle::Stroke(
+                        StrokeOptions {
+                            line_width: stroke_px,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            ..Default::default()
+                        },
+                    ));
+                    pb.move_to(point(px(p0.0), px(p0.1)));
+                    if p_draw <= 0.34 {
+                        let u = p_draw / 0.34;
+                        pb.line_to(point(
+                            px(p0.0 + (p1.0 - p0.0) * u),
+                            px(p0.1 + (p1.1 - p0.1) * u),
+                        ));
+                    } else {
+                        let u = ((p_draw - 0.34) / 0.66).clamp(0.0, 1.0);
+                        pb.line_to(point(px(p1.0), px(p1.1)));
+                        pb.line_to(point(
+                            px(p1.0 + (p2.0 - p1.0) * u),
+                            px(p1.1 + (p2.1 - p1.1) * u),
+                        ));
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+struct StatusMorphSpec {
+    status: ButtonStatus,
+    last_success_label: Option<SharedString>,
+    variant: ButtonVariant,
+    size: ControlSize,
+    fg: Hsla,
+    playback: SpringPlayback,
+}
+
+fn build_success_layer(
     theme: &SkraTheme,
     id_key: &str,
-    loading: bool,
-    size: ControlSize,
-    spinner_color: Hsla,
-    playback: SpringPlayback,
+    spec: &StatusMorphSpec,
+    target: f32,
+) -> AnyElement {
+    let reduced = theme.reduced_motion;
+    let label = spec.last_success_label.clone();
+    let weight = match spec.variant {
+        ButtonVariant::Primary | ButtonVariant::Destructive => FontWeight::SEMIBOLD,
+        ButtonVariant::Secondary | ButtonVariant::Ghost => FontWeight::MEDIUM,
+    };
+    let check_stroke = f32::from(theme.scaled(match weight {
+        FontWeight::SEMIBOLD => 2.5,
+        _ => 2.25,
+    }));
+    let check_color = match spec.variant {
+        ButtonVariant::Primary | ButtonVariant::Destructive => spec.fg,
+        ButtonVariant::Secondary | ButtonVariant::Ghost => theme.palette.success,
+    };
+    let icon_sz = theme.scaled(spec.size.icon_px());
+    let font_sz = theme.scaled(spec.size.font_size_px());
+    let gap = theme.scaled(spec.size.gap_px());
+    let text_fg = spec.fg;
+
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .with_spring(
+            SharedString::from(format!("{id_key}-status-ok")),
+            SpringAnimation::new(button_loading_spring())
+                .to(target)
+                .with_epsilon(0.004)
+                .playback(spec.playback),
+            move |el, ok_t: f32| {
+                let alpha = staggered_alpha(ok_t, reduced);
+                if alpha <= 0.005 {
+                    return el;
+                }
+                let draw_t = if reduced { 1.0 } else { alpha };
+                let mut row =
+                    h_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(gap)
+                        .child(paint_animated_check(
+                            icon_sz,
+                            check_stroke,
+                            check_color,
+                            draw_t,
+                        ));
+                if let Some(lbl) = &label {
+                    row = row.child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(font_sz)
+                            .font_weight(weight)
+                            .text_color(text_fg)
+                            .child(lbl.clone()),
+                    );
+                }
+                el.opacity(alpha).child(row)
+            },
+        )
+        .into_any_element()
+}
+
+fn wrap_status_morph(
+    theme: &SkraTheme,
+    id_key: &str,
+    spec: &StatusMorphSpec,
     content: AnyElement,
 ) -> AnyElement {
-    let target: f32 = if loading { 1.0 } else { 0.0 };
-    let spinner_sz = match size {
+    let idle_target: f32 = if spec.status.is_idle() { 1.0 } else { 0.0 };
+    let load_target: f32 = if spec.status.is_loading() { 1.0 } else { 0.0 };
+    let ok_target: f32 = if spec.status.is_success() { 1.0 } else { 0.0 };
+    let spinner_sz = match spec.size {
         ControlSize::Sm => SpinnerSize::Sm,
         ControlSize::Md | ControlSize::Lg => SpinnerSize::Md,
     };
     let reduced = theme.reduced_motion;
     let theme_cl = theme.clone();
     let spin_id = SharedString::from(format!("{id_key}-load-spin"));
+    let spinner_color = spec.fg;
 
-    // Staggered crossfade: content dissolves cleanly over t in [0.0..0.72] while the centered
-    // Comet spinner materializes over t in [0.22..1.0], preventing muddy double-exposure and
-    // keeping layout width 100% locked across the entire transition.
     let content_layer = div().h_full().child(content).with_spring(
-        SharedString::from(format!("{id_key}-load-c")),
+        SharedString::from(format!("{id_key}-status-idle")),
         SpringAnimation::new(button_loading_spring())
-            .to(target)
+            .to(idle_target)
             .with_epsilon(0.004)
-            .playback(playback),
-        move |el, load_t: f32| {
-            let t = load_t.clamp(0.0, 1.0);
-            let alpha = if reduced {
-                1.0 - t
-            } else {
-                (1.0 - t / 0.72).clamp(0.0, 1.0)
-            };
-            el.opacity(alpha)
-        },
+            .playback(spec.playback),
+        move |el, t: f32| el.opacity(staggered_alpha(t, reduced)),
     );
 
     let spinner_layer = div()
@@ -523,18 +712,13 @@ fn wrap_loading_morph(
         .items_center()
         .justify_center()
         .with_spring(
-            SharedString::from(format!("{id_key}-load-s")),
+            SharedString::from(format!("{id_key}-status-load")),
             SpringAnimation::new(button_loading_spring())
-                .to(target)
+                .to(load_target)
                 .with_epsilon(0.004)
-                .playback(playback),
-            move |el, load_t: f32| {
-                let t = load_t.clamp(0.0, 1.0);
-                let alpha = if reduced {
-                    t
-                } else {
-                    ((t - 0.22) / 0.78).clamp(0.0, 1.0)
-                };
+                .playback(spec.playback),
+            move |el, t: f32| {
+                let alpha = staggered_alpha(t, reduced);
                 if alpha <= 0.005 {
                     el
                 } else {
@@ -549,6 +733,8 @@ fn wrap_loading_morph(
             },
         );
 
+    let success_layer = build_success_layer(theme, id_key, spec, ok_target);
+
     div()
         .relative()
         .h_full()
@@ -557,6 +743,7 @@ fn wrap_loading_morph(
         .justify_center()
         .child(content_layer)
         .child(spinner_layer)
+        .child(success_layer)
         .into_any_element()
 }
 
@@ -649,7 +836,7 @@ fn resolve_surface_spec(
     state: &ButtonInteractionState,
     playback: SpringPlayback,
 ) -> (AnimatedSurfaceSpec, Hsla, Hsla) {
-    let interactive = !props.disabled && !props.loading;
+    let interactive = !props.disabled && props.status.is_idle();
     let hovered = interactive && state.hovered.get();
     let pressed = interactive && state.pressed.get();
     let press_visual = pressed || (interactive && state.squash_active.get());
@@ -736,11 +923,14 @@ pub fn skra_button(
 ) -> impl IntoElement {
     if props.disabled {
         state.reset();
-    } else if props.loading {
+    } else if !props.status.is_idle() {
         state.hovered.set(false);
         state.pressed.set(false);
     }
-    let interactive = !props.disabled && !props.loading;
+    if let ButtonStatus::Success { label } = &props.status {
+        (*state.last_success_label.borrow_mut()).clone_from(label);
+    }
+    let interactive = !props.disabled && props.status.is_idle();
     let playback = if props.disabled || theme.reduced_motion || theme.is_high_contrast {
         SpringPlayback::Completed
     } else {
@@ -764,13 +954,22 @@ pub fn skra_button(
         if fg_active { 1.0 } else { 0.0 },
         playback,
     );
-    let body = wrap_loading_morph(
+    let effective_status = if props.disabled {
+        ButtonStatus::Idle
+    } else {
+        props.status.clone()
+    };
+    let body = wrap_status_morph(
         theme,
         &id_key,
-        !props.disabled && props.loading,
-        props.size,
-        bright_fg,
-        playback,
+        &StatusMorphSpec {
+            status: effective_status,
+            last_success_label: state.last_success_label.borrow().clone(),
+            variant: props.variant,
+            size: props.size,
+            fg: bright_fg,
+            playback,
+        },
         content_el,
     );
     let h = theme.scaled(props.size.height_px());

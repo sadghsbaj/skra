@@ -16,7 +16,7 @@ Skra teilt die **semantische Farb-, Daten- und Motion-Identität** über alle Pl
    - **Kontrast-Stufen:** Neben `light` und `dark` generiert `xtask codegen-tokens` explizite `lightHighContrast`- und `darkHighContrast`-Paletten (stärkere Border-Trennung, klarere Container-Abstufung, Textkontrast WCAG AAA ≥ 7:1).
 
 2. **Plattform-eigenes Chrome & Density (`density.desktop` vs. `density.touch`):**
-   - **Desktop (`apps/desktop`, GPUI + `gpui-kit`):** Kein Material-3-Look. Echte Desktop-Dichte im Stil von Zed/Linear — kompakte Zeilenhöhen (`32 px`), kleine Radien (`4–8 px`), feine `1 px`-Borders, Split-Panes/Dock, dichte Toolbars, Command Palette (`Ctrl/Cmd+K`), Keyboard-First-Navigation.
+   - **Desktop (`apps/desktop`, GPUI + `gpui-kit`):** Kein Material-3-Look. Echte Desktop-Dichte im Stil von Zed/Linear — systematische `4 px`/`2 px`-Größenleiter (`Sm 28 px` / `Md 36 px` / `Lg 42 px` Controls, `36 px` Tabellenzeilen, proportionale `n = 4.0` Super-Ellipsen `8/10/12 px`, `20 px` Cards), Split-Panes/Dock, dichte Toolbars, Command Palette (`Ctrl/Cmd+K`), Keyboard-First-Navigation.
    - **Android (`apps/android`, Kotlin + Jetpack Compose):** Echtes **Material 3 Expressive** — große Touch-Targets (`48 dp`), expressive Shapes & Motion-Schemes (`Spatial`/`Effects`), Navigation Bar / Rail / Adaptive Multi-Pane für Smartphone, Tablet (S Pen / DeX) und Android Desktop (Googlebook).
 
 ---
@@ -70,7 +70,7 @@ Verbindliche Stil- und Interaktionsregeln für alle Desktop-Ansichten (`apps/des
 - **Sprache & Text-Disziplin:** Alle UI-Labels, Demo-Daten und Komponenten-Ansichten sind konsequent auf **Englisch** (nur der Entwickler-Chat ist Deutsch). Keine unnötigen Erklär-Absätze, kein ASCII-/Middot-Rauschen (`·`), keine internen Milestone-/Debug-Labels (`M5.1`) in der Oberfläche.
 - **Kein `cursor_pointer` auf App-Controls (deterministisch durch `xtask desktop-check` blockiert):** Buttons, Toggles, Sidebar-Einträge, Tabs, Chips, Menüs und Tabellenzeilen nutzen konsequent den nativen **Standard-Pfeilcursor (`Arrow`)**. Spezielle Cursor gibt es gezielt nur bei Drag/Resize (`grab`/`ew-resize`), Textfeldern (`IBeam`) und explizit markierten externen Web-Links (`// skra-allow-external-link-cursor`).
 - **Komfortable Desktop-Grundgröße bei `100 %`:** Body **`16 px`** (wie klassischer Desktop-Web-Standard), Section-Headings **`18 px`**, Page-Titles **`26 px`**, Controls/Labels **`15 px`**, ruhige Captions **`13 px`**. UI-Scale unterstützt Presets + feine Stufen in Settings.
-- **Super-Ellipsen-Geometrie (`|u|^n + |v|^n = 1`, `n = 4.0`) & konzentrische Radien:** Weil Super-Ellipsen optisch kantiger wirken als einfache Kreisbögen, liegen die Radien bewusst großzügiger und konzentrisch abgestuft: **Controls `14 px`** (Segmented-Track `15–16 px`, Thumb `12 px`), **Cards `20 px`**, **Islands `24 px`**.
+- **Super-Ellipsen-Geometrie (`|u|^n + |v|^n = 1`, `n = 4.0`) & konzentrische Radien:** Weil Super-Ellipsen optisch kantiger wirken als einfache Kreisbögen und ab `r > 0.35 × H` in eine Pill kippen, folgen alle Control-Radien der Formel `r ≈ 0.29 × H` auf dem `2 px`-Raster: **Controls `8 / 10 / 12 px`** (`Sm / Md / Lg`), **Segmented Control `9/7 px` (`Sm`) & `12/9 px` (`Md`)** (`r_außen = r_innen + pad`), **Cards `20 px`**, **Islands `24 px`**.
 - **Linear/Arc Unified Shell + Inset Workspace Frame:** Fenster-Grundfläche und linke Sidebar teilen sich exakt denselben ruhigen Shell-Grundton (weder schwebende Sidebar-Box noch harter Farb-Balken oder Trennlinie). Der eigentliche Arbeitsbereich rechts sitzt als leicht abgesetztes, sanft abgerundetes Super-Ellipsen-Workspace-Panel darin (`10 px` Außenabstand); darin liegen die Arbeits-Karten/Segmente.
 - **Saubere Light- vs. Dark-Flächen-Tiefe (echte GPU-Shader, kein Rahmen-Müll!):**
   - **Light Mode:** Ruhige leicht getönte Shell-Grundfläche (`surfaceContainerHigh`) + eingebettetes helles Workspace-Panel (`surface`, mit feinem GPU Gaussian `shadow-sm`). **Weiße Floating-Karten (`#FFFFFF`)** tragen ebenfalls einen echten **analytischen GPU-Gaussian-`BoxShadow`** (`window.paint_drop_shadows`, seidiger Tailwind `shadow-sm`-Charakter) und **keinen Rahmen** (im Standard-Kontrast). Eingebettete Elemente *auf* weißen Karten tragen **weder Rahmen noch Schatten**, sondern trennen sich rein über einen flachen neutralen/transluzenten Ton (`rgba(0,0,0,0.042)`). **Secondary-Buttons** im Light Mode sind flache, einen Tick dunklere Neutral-Flächen (`rgba(0,0,0,0.075)`) — keine weißen Kästen auf Level 2; **Ghost-Buttons** bleiben im Ruhezustand transparent.
@@ -88,6 +88,40 @@ Verbindliche Stil- und Interaktionsregeln für alle Desktop-Ansichten (`apps/des
   - **Lineare Alpha-Skalierung:** Niemals `color.opacity(color.a * factor)` in GPUI aufrufen (`Hsla::opacity` multipliziert bereits mit `self.a`); immer `squircle::scale_alpha(color, factor)` nutzen.
 - **Neutrale Badges & kultivierte OKLCH-Farben:** Status-Badges nutzen neutrale Flächen + farbigen Indikator-Punkt (`9 px`), keine matschigen farbigen Soft-Hintergründe. Die 8-Farben-Datenpalette enthält sowohl ein klares modernes **Blue** als auch ein echtes violettstichiges **Indigo** (plus Emerald, Amber, Rose, Violet, Cyan, Slate). Im **Light Mode** bleiben Farben kultiviert und modern (gedämpftere Chroma statt greller Bootstrap-Sättigung).
 - **Window-Backdrop-Trennung:** `Solid` = komplett opak; `Sidebar` = **nur** der Sidebar-Slot ist translucent (Arbeitsbereich bleibt 100 % opak); `Window` = **Dual-Tone-Glass** über das gesamte Fenster (Sidebar leicht heller/transparenter als der ruhigere, dunklere Arbeitsbereich).
+
+---
+
+## 2d. Desktop-Größen-, Proportions- & OS-Skalierungssystem
+
+Verbindliches Maßsystem für `apps/desktop`, damit alle Komponenten über Windows, Linux (Wayland/Hyprland/X11) und macOS hinweg konsistent zueinander sitzen und nie pro Komponente neu geschätzt wird:
+
+1. **Zweistufige Skalierungs-Pipeline (strikt getrennt, multiplikativ):**
+   - **OS/Hardware-DPI (`window.scale_factor()`):** Ausschließlich durch OS + GPUI verwaltet (macOS `backingScaleFactor`, Windows `GetDpiForWindow / 96` inkl. `WM_DPICHANGED`, Linux Wayland `wp_fractional_scale_v1`, X11 `Xft.dpi`). Skra multipliziert DPI **niemals** ein zweites Mal.
+   - **App-Dichte (`UiScale`):** `SkraTheme` setzt `window.set_rem_size(px(16.0 * ui_scale))` und `theme.scaled(x) = px(x * ui_scale)` synchron (`85–125 %`, Standard `100 %` = `16 px` Body / `15 px` Controls — optimal für 1440p/4K-Desktop-Monitore unter FreeType/DirectWrite; kompaktere Linear-/macOS-Dichte über `90 %`).
+2. **Gerade-Integer-Regel (Fractional-DPI-Sauberkeit):**
+   - Basisraster **`1u = 4 px`**, Mikro-Raster **`0.5u = 2 px`** (für Icons, Gaps, Switch/Thumb-Geometrie). Gerade Integer-Werte bei `100 %` landen unter `125 %` (`1.25×`) und `150 %` (`1.5×`) ohne Subpixel-Jitter auf sauberen Gerätepixeln.
+   - Haarlinien/Rims bleiben mindestens `1.0 px` logisch (`>= 1` Gerätepixel).
+3. **Ableitungsformeln & optischer Flächenausgleich:**
+   - **Control-Höhe:** `H = line_height + 2 × pad_y` (`Sm 28 = 20 + 2×4`, `Md 36 = 20 + 2×8`, `Lg 42 = 24 + 2×9`). `Md = 36 px` ist exakt deckungsgleich mit der Standard-Tabellenzeilenhöhe (`36 px`).
+   - **Quadratische Lucide-Icons (83 % Live-Area):** `~1.07 × font_size` → `14 / 16 / 18 px` (mit gekoppelter `IconStroke`-Regel).
+   - **Offene Kreis-Spinner (`Comet`, `Orbit`):** Ein offener 266°-Ring trägt deutlich weniger optische Masse als eine quadratische Icon-Box → **`+20–30 %` optischer Ausgleich** und bündiger Außenradius `radius = (min(w, h) - stroke_w) / 2` → **`16 / 20 / 32 px`** (`stroke 2.0 / 2.25 / 2.75 px`).
+   - **Binäre & kontinuierliche Controls an `control.md` (`line_height = 20 px`) verankert:** Checkbox `20×20 px`, Switch `40×22 px` (`checkbox + 2 px`, Desktop-Verhältnis `1.82:1`, `22×18 px` Thumb), Slider `28 px` Hit-Zeile mit `22×16 px` Thumb (identische Breite wie Switch-Thumb).
+
+### Verbindliche Desktop-Größenmatrix (`100 %` Scale, `1 rem = 16 px`)
+
+| Kategorie | `Sm` | `Md` (Standard) | `Lg` | Verankerung |
+| :--- | :--- | :--- | :--- | :--- |
+| **Typografie** (`size / lh`) | `14 / 20 px` | `15 / 20 px` | `16 / 24 px` | Integer; `caption 13/18`, `micro 12/16`, `mono 13/18`, `h2 18/24`, `h1 26/32` |
+| **Control-Höhe** (Button, Input, Select) | `28 px` | `36 px` | `42 px` | `lh + 2 × pad_y`; `Md` = Tabellenzeile |
+| **Control Pad X / Gap** | `10 / 6 px` | `14 / 8 px` | `18 / 8 px` | Gerade `2 px`-Stufen |
+| **Control-Radius (`n = 4.0`)** | `8 px` | `10 px` | `12 px` | `≈ 0.29 × H` (`< 0.35 × H`); Cards `20 px`, Islands `24 px` |
+| **Segmented Control** (Track / Pad / Pill) | `28 / 2 / 24 px` (`r 9/7`) | `36 / 3 / 30 px` (`r 12/9`) | — | Bündige Höhe zu `Sm`/`Md` Buttons & Inputs |
+| **Lucide Icon** | `14 px` | `16 px` | `18 px` | `IconStroke` an Font-Weight gekoppelt (`2.0 / 2.25 / 2.5`) |
+| **Spinner** (`box / stroke`) | `16 / 2.0 px` | `20 / 2.25 px` | `32 / 2.75 px` | Optischer Kreis-Ausgleich; `Lg = 2×` Body |
+| **CloseButton** (`box / r / x.svg`) | `24 / 8 / 16 px` | `28 / 8 / 18 px` | — | `Sm` passt in `36 px` Input (`6 px` Inset); `Md` = `ControlSize::Sm` |
+| **Checkbox** (`box / r / row min_h`) | — | `20×20 / 6 / 28 px` | — | `1.0×` Control-Zeilenhöhe, `10 px` Label-Gap |
+| **Switch** (`track / thumb / row min_h`) | — | `40×22 / 22×18 / 28 px` | — | `checkbox + 2 px` Höhe, `1.82:1`, `10 px` Label-Gap |
+| **Slider** (`row / track / thumb idle`) | — | `28 / 6 / 22×16 px` | — | Identische `28 px` Hit-Zeile & `22 px` Thumb-Breite wie Switch |
 
 ---
 

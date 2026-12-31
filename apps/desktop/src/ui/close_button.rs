@@ -37,7 +37,7 @@ pub enum CloseButtonSize {
     /// `24 × 24 px` visual (`r = 8.0 px`, `n = 3.4` squircle, `16 px` Lucide `x.svg`).
     #[default]
     Sm,
-    /// `28 × 28 px` visual (`r = 9.5 px`, `n = 3.4` squircle, `19 px` Lucide `x.svg`).
+    /// `28 × 28 px` visual (`r = 8.0 px`, `n = 3.4` squircle, `18 px` Lucide `x.svg`, matches `ControlSize::Sm`).
     Md,
 }
 
@@ -53,8 +53,7 @@ impl CloseButtonSize {
     #[must_use]
     const fn radius_px(self) -> f32 {
         match self {
-            Self::Sm => 8.0,
-            Self::Md => 9.5,
+            Self::Sm | Self::Md => 8.0,
         }
     }
 
@@ -62,7 +61,7 @@ impl CloseButtonSize {
     const fn glyph_px(self) -> f32 {
         match self {
             Self::Sm => 16.0,
-            Self::Md => 19.0,
+            Self::Md => 18.0,
         }
     }
 

@@ -13,8 +13,8 @@ use crate::theme::motion::spatial_expressive;
 use crate::theme::squircle::{SquircleStyle, squircle_box};
 use crate::theme::tabular_nums;
 use crate::ui::button::{
-    ButtonProps, ButtonVariant, CloseButtonProps, CloseButtonSize, CloseButtonVariant,
-    close_button, skra_button,
+    ButtonProps, ButtonStatus, ButtonVariant, CloseButtonProps, CloseButtonSize,
+    CloseButtonVariant, close_button, skra_button,
 };
 use crate::ui::{ControlSize, UiIcon};
 
@@ -704,6 +704,7 @@ impl GalleryFoundationView {
     fn trigger_button_loading(
         entity: gpui_kit::WeakEntity<Self>,
         slot: usize,
+        after_load: ButtonStatus,
     ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
         use std::time::Duration;
         move |_, window, cx| {
@@ -714,22 +715,41 @@ impl GalleryFoundationView {
             ent.update(cx, |view, cx| {
                 view.lab.btn_loading_next_epoch = view.lab.btn_loading_next_epoch.wrapping_add(1);
                 epoch = view.lab.btn_loading_next_epoch;
-                if let Some(cell) = view.lab.btn_loading_epochs.get_mut(slot) {
-                    *cell = Some(epoch);
+                if let Some(ep) = view.lab.btn_loading_epochs.get_mut(slot) {
+                    *ep = epoch;
+                }
+                if let Some(st) = view.lab.btn_loading_statuses.get_mut(slot) {
+                    *st = ButtonStatus::Loading;
                 }
                 cx.notify();
             });
             let ent_done = entity.clone();
+            let next_status = after_load.clone();
             window
                 .spawn(cx, async move |cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(1800))
+                        .timer(Duration::from_millis(1500))
                         .await;
+                    if next_status.is_success() {
+                        let _ = cx.update(|_w, cx| {
+                            if let Some(e) = ent_done.upgrade() {
+                                e.update(cx, |view, cx| {
+                                    if view.lab.btn_loading_epochs.get(slot) == Some(&epoch) {
+                                        view.lab.btn_loading_statuses[slot] = next_status.clone();
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1350))
+                            .await;
+                    }
                     let _ = cx.update(|_w, cx| {
                         if let Some(e) = ent_done.upgrade() {
                             e.update(cx, |view, cx| {
-                                if view.lab.btn_loading_epochs.get(slot) == Some(&Some(epoch)) {
-                                    view.lab.btn_loading_epochs[slot] = None;
+                                if view.lab.btn_loading_epochs.get(slot) == Some(&epoch) {
+                                    view.lab.btn_loading_statuses[slot] = ButtonStatus::Idle;
                                     cx.notify();
                                 }
                             });
@@ -742,7 +762,7 @@ impl GalleryFoundationView {
 
     fn render_button_loading_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
-        let epochs = &self.lab.btn_loading_epochs;
+        let statuses = &self.lab.btn_loading_statuses;
         let states = &self.lab.btn_loading_states;
         let focuses = &self.lab.btn_loading_focuses;
 
@@ -759,41 +779,51 @@ impl GalleryFoundationView {
                         &self.theme,
                         ButtonProps::labeled("lab-btn-load-primary", "Save Changes")
                             .variant(ButtonVariant::Primary)
-                            .loading(epochs[0].is_some())
+                            .status(statuses[0].clone())
                             .focus_handle(focuses[0].clone()),
                         &states[0],
                         window,
-                        Self::trigger_button_loading(entity.clone(), 0),
+                        Self::trigger_button_loading(
+                            entity.clone(),
+                            0,
+                            ButtonStatus::Success {
+                                label: Some("Saved".into()),
+                            },
+                        ),
                     ))
                     .child(skra_button(
                         &self.theme,
                         ButtonProps::labeled("lab-btn-load-secondary", "Sync Data")
                             .variant(ButtonVariant::Secondary)
-                            .loading(epochs[1].is_some())
+                            .status(statuses[1].clone())
                             .focus_handle(focuses[1].clone()),
                         &states[1],
                         window,
-                        Self::trigger_button_loading(entity.clone(), 1),
+                        Self::trigger_button_loading(entity.clone(), 1, ButtonStatus::Idle),
                     ))
                     .child(skra_button(
                         &self.theme,
                         ButtonProps::labeled("lab-btn-load-ghost", "Refresh")
                             .variant(ButtonVariant::Ghost)
-                            .loading(epochs[2].is_some())
+                            .status(statuses[2].clone())
                             .focus_handle(focuses[2].clone()),
                         &states[2],
                         window,
-                        Self::trigger_button_loading(entity.clone(), 2),
+                        Self::trigger_button_loading(entity.clone(), 2, ButtonStatus::Idle),
                     ))
                     .child(skra_button(
                         &self.theme,
                         ButtonProps::icon_only("lab-btn-load-icon", UiIcon::Download)
                             .variant(ButtonVariant::Secondary)
-                            .loading(epochs[3].is_some())
+                            .status(statuses[3].clone())
                             .focus_handle(focuses[3].clone()),
                         &states[3],
                         window,
-                        Self::trigger_button_loading(entity, 3),
+                        Self::trigger_button_loading(
+                            entity,
+                            3,
+                            ButtonStatus::Success { label: None },
+                        ),
                     )),
             )
     }

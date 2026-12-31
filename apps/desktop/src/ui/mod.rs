@@ -77,17 +77,17 @@ pub fn focus_modality_tracker() -> impl IntoElement {
 /// Shared desktop control sizing tiers calibrated at `100%` scale (`16 px` base body).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ControlSize {
-    /// Compact control (`28 px` height, `8.5 px` squircle radius).
+    /// Compact control (`28 px` height, `8 px` squircle radius).
     Sm,
-    /// Standard desktop control (`36 px` height, `11.0 px` squircle radius).
+    /// Standard desktop control (`36 px` height, `10 px` squircle radius).
     #[default]
     Md,
-    /// Prominent control (`42 px` height, `13.5 px` squircle radius).
+    /// Prominent control (`42 px` height, `12 px` squircle radius).
     Lg,
 }
 
 impl ControlSize {
-    /// Nominal unscaled control height in logical pixels.
+    /// Nominal unscaled control height in logical pixels (`4 px` / `2 px` desktop ladder).
     #[must_use]
     pub const fn height_px(self) -> f32 {
         match self {
@@ -97,33 +97,33 @@ impl ControlSize {
         }
     }
 
-    /// Proportional `n = 4.0` super-ellipse radius (`r * 1.42 < h * 0.5`).
+    /// Proportional `n = 4.0` super-ellipse radius (`≈ 0.29 * h`, strictly `< 0.35 * h`).
     #[must_use]
     pub const fn radius_px(self) -> f32 {
         match self {
-            Self::Sm => 8.5,
-            Self::Md => 11.0,
-            Self::Lg => 13.5,
+            Self::Sm => 8.0,
+            Self::Md => 10.0,
+            Self::Lg => 12.0,
         }
     }
 
-    /// Horizontal text padding in logical pixels.
+    /// Horizontal text padding in logical pixels (even `2 px` steps).
     #[must_use]
     pub const fn pad_x_px(self) -> f32 {
         match self {
-            Self::Sm => 11.0,
-            Self::Md => 15.0,
-            Self::Lg => 20.0,
+            Self::Sm => 10.0,
+            Self::Md => 14.0,
+            Self::Lg => 18.0,
         }
     }
 
-    /// Label font size in logical pixels.
+    /// Label font size in logical pixels (integer ramp for crisp fractional-DPI rendering).
     #[must_use]
     pub const fn font_size_px(self) -> f32 {
         match self {
-            Self::Sm => 13.5,
-            Self::Md => 14.5,
-            Self::Lg => 15.5,
+            Self::Sm => 14.0,
+            Self::Md => 15.0,
+            Self::Lg => 16.0,
         }
     }
 
@@ -142,8 +142,7 @@ impl ControlSize {
     pub const fn gap_px(self) -> f32 {
         match self {
             Self::Sm => 6.0,
-            Self::Md => 7.0,
-            Self::Lg => 8.0,
+            Self::Md | Self::Lg => 8.0,
         }
     }
 }

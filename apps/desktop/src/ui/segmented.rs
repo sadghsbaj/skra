@@ -25,12 +25,12 @@ use crate::theme::squircle::{
 };
 use crate::ui::{focus_ring_overlay_custom, is_focus_visible};
 
-/// Sizing tiers for [`segmented_control`].
+/// Sizing tiers for [`segmented_control`] aligned flush with [`crate::ui::ControlSize`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SegmentedSize {
-    /// Compact (`30 px` track, `24 px` pill, `10.5 / 7.5 px` concentric radii).
+    /// Compact (`28 px` track, `24 px` pill, `9 / 7 px` concentric radii).
     Sm,
-    /// Standard (`38 px` track, `31 px` pill, `13.0 / 9.5 px` concentric radii).
+    /// Standard (`36 px` track, `30 px` pill, `12 / 9 px` concentric radii).
     #[default]
     Md,
 }
@@ -39,32 +39,32 @@ impl SegmentedSize {
     #[must_use]
     const fn track_h(self) -> f32 {
         match self {
-            Self::Sm => 30.0,
-            Self::Md => 38.0,
+            Self::Sm => 28.0,
+            Self::Md => 36.0,
         }
     }
 
     #[must_use]
     const fn pad(self) -> f32 {
         match self {
-            Self::Sm => 3.0,
-            Self::Md => 3.5,
+            Self::Sm => 2.0,
+            Self::Md => 3.0,
         }
     }
 
     #[must_use]
     const fn track_r(self) -> f32 {
         match self {
-            Self::Sm => 10.5,
-            Self::Md => 13.0,
+            Self::Sm => 9.0,
+            Self::Md => 12.0,
         }
     }
 
     #[must_use]
     const fn pill_r(self) -> f32 {
         match self {
-            Self::Sm => 7.5,
-            Self::Md => 9.5,
+            Self::Sm => 7.0,
+            Self::Md => 9.0,
         }
     }
 
@@ -79,8 +79,8 @@ impl SegmentedSize {
     #[must_use]
     const fn font_px(self) -> f32 {
         match self {
-            Self::Sm => 13.5,
-            Self::Md => 14.5,
+            Self::Sm => 14.0,
+            Self::Md => 15.0,
         }
     }
 }

@@ -12,7 +12,9 @@ use gpui_kit::{
 
 use crate::gallery::GalleryFoundationView;
 use crate::ui::UiIcon;
-use crate::ui::button::{ButtonInteractionState, ButtonProps, ButtonVariant, skra_button};
+use crate::ui::button::{
+    ButtonInteractionState, ButtonProps, ButtonStatus, ButtonVariant, skra_button,
+};
 use crate::ui::checkbox::{CheckboxProps, CheckboxState, CheckboxUiState, checkbox};
 use crate::ui::input::{TextInputProps, TextInputUiState, skra_text_input};
 use crate::ui::kbd::{KbdVariant, KeyToken, Shortcut, kbd};
@@ -39,7 +41,8 @@ pub struct LabComponentsState {
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
     pub btn_focuses: [FocusHandle; 13],
-    pub btn_loading_epochs: [Option<u64>; 4],
+    pub btn_loading_statuses: [ButtonStatus; 4],
+    pub btn_loading_epochs: [u64; 4],
     pub btn_loading_next_epoch: u64,
     pub btn_loading_states: [ButtonInteractionState; 4],
     pub btn_loading_focuses: [FocusHandle; 4],
@@ -121,7 +124,8 @@ impl LabComponentsState {
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            btn_loading_epochs: [None; 4],
+            btn_loading_statuses: core::array::from_fn(|_| ButtonStatus::Idle),
+            btn_loading_epochs: [0; 4],
             btn_loading_next_epoch: 0,
             btn_loading_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_loading_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),

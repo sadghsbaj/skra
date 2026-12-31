@@ -164,7 +164,7 @@ fn paint_checkbox_box(theme: &SkraTheme, f: CheckboxPaintFrame) -> gpui_kit::Div
     let hc = theme.is_high_contrast;
     let dark = theme.is_dark;
     let box_sz = theme.scaled(20.0);
-    let r_px = 6.2_f32;
+    let r_px = 6.0_f32;
     let dim = if f.disabled {
         if hc { 0.55 } else { 0.42 }
     } else {
@@ -424,7 +424,7 @@ pub fn checkbox(
         .h(theme.scaled(20.0))
         .child(animated_box);
     if show_focus {
-        box_slot = box_slot.child(focus_ring_overlay(theme, 6.2, props.state.is_filled()));
+        box_slot = box_slot.child(focus_ring_overlay(theme, 6.0, props.state.is_filled()));
     }
 
     let mut row = h_flex()

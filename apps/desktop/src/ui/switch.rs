@@ -202,8 +202,8 @@ fn build_switch_track(
 
     let animated = div()
         .relative()
-        .w(theme.scaled(44.0))
-        .h(theme.scaled(24.0))
+        .w(theme.scaled(40.0))
+        .h(theme.scaled(22.0))
         .flex_shrink_0()
         .with_spring(
             state_id,
@@ -258,13 +258,13 @@ fn build_switch_track(
 
     let mut host = div()
         .relative()
-        .w(theme.scaled(44.0))
-        .h(theme.scaled(24.0))
+        .w(theme.scaled(40.0))
+        .h(theme.scaled(22.0))
         .flex_shrink_0()
         .child(animated);
 
     if show_focus {
-        host = host.child(focus_ring_overlay_custom(theme, 8.5, 3.2, 2.0, checked));
+        host = host.child(focus_ring_overlay_custom(theme, 8.0, 3.2, 2.0, checked));
     }
     host
 }
@@ -284,7 +284,7 @@ fn paint_switch_frame(
         smoothstep(0.20, 0.80, t_c),
     );
 
-    let mut track_style = SquircleStyle::filled(theme.scaled(8.5), track_bg).with_exponent(3.2);
+    let mut track_style = SquircleStyle::filled(theme.scaled(8.0), track_bg).with_exponent(3.2);
     if let Some((bc, bw)) = if t_c >= 0.5 {
         on_pal.track_border
     } else {
@@ -293,7 +293,7 @@ fn paint_switch_frame(
         track_style = track_style.with_border(bc, px(bw));
     }
 
-    let mut thumb_style = SquircleStyle::filled(theme.scaled(7.0), thumb_bg).with_exponent(3.2);
+    let mut thumb_style = SquircleStyle::filled(theme.scaled(6.0), thumb_bg).with_exponent(3.2);
     let off_sh = off_pal
         .thumb_shadow
         .unwrap_or_else(|| hsla(0.0, 0.0, 0.0, 0.0));
@@ -312,10 +312,11 @@ fn paint_switch_frame(
         thumb_style = thumb_style.with_border(bc, px(bw));
     }
 
-    // Modern desktop wide-thumb geometry: 44x24 track, 24x20 thumb (+4 px inward press stretch).
+    // Desktop-proportioned wide-thumb geometry: 40x22 track (checkbox + 2 px), 22x18 thumb
+    // (+4 px inward press stretch, 14 px travel).
     let extra_w = 4.0 * press_t;
-    let cur_w = theme.scaled(24.0 + extra_w);
-    let cur_left = theme.scaled(2.0 + raw_t * (16.0 - extra_w));
+    let cur_w = theme.scaled(22.0 + extra_w);
+    let cur_left = theme.scaled(2.0 + raw_t * (14.0 - extra_w));
 
     squircle_box(track_style).size_full().child(
         squircle_box(thumb_style)
@@ -323,7 +324,7 @@ fn paint_switch_frame(
             .top(theme.scaled(2.0))
             .left(cur_left)
             .w(cur_w)
-            .h(theme.scaled(20.0)),
+            .h(theme.scaled(18.0)),
     )
 }
 
@@ -345,8 +346,9 @@ pub fn switch(
 
     let mut row = h_flex()
         .id(ElementId::from(SharedString::from(props.id)))
+        .min_h(theme.scaled(28.0))
         .items_center()
-        .gap(theme.scaled(12.0))
+        .gap(theme.scaled(10.0))
         .child(track);
 
     if let Some(text) = props.label {

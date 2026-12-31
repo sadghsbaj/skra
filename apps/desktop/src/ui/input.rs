@@ -321,7 +321,7 @@ fn build_input_inner_row(
     if let Some(icon) = props.leading_icon {
         inner = inner.child(render_icon(
             icon,
-            theme.scaled(15.5),
+            theme.scaled(props.size.icon_px()),
             IconStroke::Regular,
             scale_alpha(p.on_surface_variant, m.dim),
         ));
@@ -403,11 +403,9 @@ pub fn skra_text_input(
     let has_value = !input_read.value().is_empty();
     let has_error = props.error.is_some();
 
-    let (h_px, r_px, font_px) = match props.size {
-        ControlSize::Sm => (30.0, 9.0, 14.0),
-        ControlSize::Md => (36.0, 11.0, 15.0),
-        ControlSize::Lg => (42.0, 13.0, 15.5),
-    };
+    let h_px = props.size.height_px();
+    let r_px = props.size.radius_px();
+    let font_px = props.size.font_size_px();
     let dim = if props.disabled {
         if theme.is_high_contrast { 0.55 } else { 0.42 }
     } else {
@@ -477,7 +475,7 @@ pub fn skra_text_input(
     if let Some(lbl) = props.label {
         wrapper = wrapper.child(
             div()
-                .text_size(theme.scaled(14.5))
+                .text_size(theme.scaled(15.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(scale_alpha(p.on_surface, dim))
                 .child(lbl),

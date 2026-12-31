@@ -197,11 +197,11 @@
     "desktop": {
       "rowHeightDp": 36,
       "headerHeightDp": 38,
-      "controlHeightDp": 34,
-      "sidebarWidthDp": 236,
+      "controlHeightDp": 36,
+      "sidebarWidthDp": 248,
       "cardPaddingDp": 16,
       "panelRadiusDp": 20,
-      "controlRadiusDp": 14,
+      "controlRadiusDp": 10,
       "borderWidthDp": 1
     },
     "touch": {

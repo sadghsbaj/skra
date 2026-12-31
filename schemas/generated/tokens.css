@@ -58,12 +58,12 @@
   /* Platform Density Profiles */
   --skra-density-desktop-border-width-dp: 1px;
   --skra-density-desktop-card-padding-dp: 16px;
-  --skra-density-desktop-control-height-dp: 34px;
-  --skra-density-desktop-control-radius-dp: 14px;
+  --skra-density-desktop-control-height-dp: 36px;
+  --skra-density-desktop-control-radius-dp: 10px;
   --skra-density-desktop-header-height-dp: 38px;
   --skra-density-desktop-panel-radius-dp: 20px;
   --skra-density-desktop-row-height-dp: 36px;
-  --skra-density-desktop-sidebar-width-dp: 236px;
+  --skra-density-desktop-sidebar-width-dp: 248px;
   --skra-density-touch-border-width-dp: 1px;
   --skra-density-touch-card-padding-dp: 16px;
   --skra-density-touch-control-height-dp: 48px;

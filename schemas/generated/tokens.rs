@@ -201,12 +201,12 @@ pub mod colors {
 pub mod density_desktop {
     pub const BORDER_WIDTH_DP: f32 = 1.0;
     pub const CARD_PADDING_DP: f32 = 16.0;
-    pub const CONTROL_HEIGHT_DP: f32 = 34.0;
-    pub const CONTROL_RADIUS_DP: f32 = 14.0;
+    pub const CONTROL_HEIGHT_DP: f32 = 36.0;
+    pub const CONTROL_RADIUS_DP: f32 = 10.0;
     pub const HEADER_HEIGHT_DP: f32 = 38.0;
     pub const PANEL_RADIUS_DP: f32 = 20.0;
     pub const ROW_HEIGHT_DP: f32 = 36.0;
-    pub const SIDEBAR_WIDTH_DP: f32 = 236.0;
+    pub const SIDEBAR_WIDTH_DP: f32 = 248.0;
 }
 
 pub mod density_touch {

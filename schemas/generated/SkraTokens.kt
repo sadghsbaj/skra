@@ -207,12 +207,12 @@ object SkraColors {
 object SkraDensityDesktop {
     val BorderWidthDp: Dp = 1.dp
     val CardPaddingDp: Dp = 16.dp
-    val ControlHeightDp: Dp = 34.dp
-    val ControlRadiusDp: Dp = 14.dp
+    val ControlHeightDp: Dp = 36.dp
+    val ControlRadiusDp: Dp = 10.dp
     val HeaderHeightDp: Dp = 38.dp
     val PanelRadiusDp: Dp = 20.dp
     val RowHeightDp: Dp = 36.dp
-    val SidebarWidthDp: Dp = 236.dp
+    val SidebarWidthDp: Dp = 248.dp
 }
 
 object SkraDensityTouch {
