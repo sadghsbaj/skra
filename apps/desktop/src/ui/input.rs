@@ -23,7 +23,7 @@ use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
 use crate::ui::button::{
     ButtonInteractionState, CloseButtonProps, CloseButtonSize, CloseButtonVariant, close_button,
 };
-use crate::ui::{ControlSize, UiIcon, render_icon};
+use crate::ui::{ControlSize, IconStroke, UiIcon, render_icon};
 
 /// Interactive hover/clear/pulse state for a [`skra_text_input`] instance.
 #[derive(Clone, Debug, Default)]
@@ -248,7 +248,7 @@ fn build_input_inner_row(
         inner = inner.child(render_icon(
             icon,
             theme.scaled(15.5),
-            1.75,
+            IconStroke::Regular,
             scale_alpha(p.on_surface_variant, m.dim),
         ));
     }

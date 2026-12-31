@@ -23,7 +23,9 @@ use crate::ui::menu::{
     OpenGesture, SubmenuMode, first_interactive_index, last_interactive_index,
     step_interactive_index,
 };
-use crate::ui::{UiIcon, focus_ring_overlay, is_focus_visible, overlay_panel_style, render_icon};
+use crate::ui::{
+    IconStroke, UiIcon, focus_ring_overlay, is_focus_visible, overlay_panel_style, render_icon,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowVisualState {
@@ -150,7 +152,7 @@ impl MenuController {
             .child(render_icon(
                 icon,
                 theme.scaled(15.0),
-                1.75,
+                IconStroke::Medium,
                 p.on_surface_variant,
             ))
             .track_focus(&self.trigger_focus)
@@ -525,7 +527,7 @@ impl MenuController {
                             .child(render_icon(
                                 UiIcon::ChevronLeft,
                                 theme.scaled(15.0),
-                                1.8,
+                                IconStroke::Semibold,
                                 chevron_color,
                             )),
                     )
@@ -839,7 +841,7 @@ impl MenuController {
             .child(render_icon(
                 UiIcon::ChevronRight,
                 theme.scaled(14.0),
-                1.65,
+                IconStroke::Medium,
                 if active || parent_trail {
                     theme.palette.on_surface
                 } else {
@@ -1010,7 +1012,12 @@ impl MenuController {
             .items_center()
             .justify_center();
         match icon {
-            Some(ic) => slot.child(render_icon(ic, theme.scaled(15.0), 1.65, color)),
+            Some(ic) => slot.child(render_icon(
+                ic,
+                theme.scaled(15.0),
+                IconStroke::Medium,
+                color,
+            )),
             None => slot,
         }
     }

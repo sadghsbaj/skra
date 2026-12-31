@@ -23,7 +23,7 @@ use crate::ui::button::{
     ButtonInteractionState, ButtonProps, ButtonVariant, CloseButtonProps, CloseButtonSize,
     CloseButtonVariant, close_button, skra_button,
 };
-use crate::ui::{ControlSize, UiIcon, overlay_panel_style, render_icon};
+use crate::ui::{ControlSize, IconStroke, UiIcon, overlay_panel_style, render_icon};
 
 /// Maximum simultaneously visible toasts in the bottom-right stack.
 pub const MAX_VISIBLE_TOASTS: usize = 3;
@@ -706,7 +706,7 @@ impl ToastHost {
         let icon = render_icon(
             rec.severity.icon(),
             theme.scaled(16.0),
-            1.8,
+            IconStroke::Medium,
             rec.severity.icon_color(theme),
         );
 

@@ -321,6 +321,50 @@ pub enum UiIcon {
     Trash,
 }
 
+/// Optically balanced Lucide SVG stroke weight paired with adjacent text [`FontWeight`].
+///
+/// Compile-time enforcement of Skra's canonical icon/font pairing:
+/// - `Regular` (`2.0`)      <-> `FontWeight::NORMAL` (400)
+/// - `Medium` (`2.25`)      <-> `FontWeight::MEDIUM` (500)
+/// - `Semibold` (`2.5`)     <-> `FontWeight::SEMIBOLD` (600) & `CloseButtonSize::Md`
+/// - `CompactClose` (`2.75`) <-> compact icon-only `CloseButtonSize::Sm` (no adjacent label)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconStroke {
+    /// Lucide `stroke-width="2"` (paired with `FontWeight::NORMAL` / 400).
+    Regular,
+    /// Lucide `stroke-width="2.25"` (paired with `FontWeight::MEDIUM` / 500).
+    Medium,
+    /// Lucide `stroke-width="2.5"` (paired with `FontWeight::SEMIBOLD` / 600).
+    Semibold,
+    /// Lucide `stroke-width="2.75"` (compact icon-only `CloseButtonSize::Sm`).
+    CompactClose,
+}
+
+impl IconStroke {
+    /// Maps a typographic [`FontWeight`] to the canonical Lucide stroke weight
+    /// (`400 -> Regular (2.0)`, `500 -> Medium (2.25)`, `600+ -> Semibold (2.5)`).
+    #[must_use]
+    pub fn for_font_weight(weight: FontWeight) -> Self {
+        if weight.0 >= FontWeight::SEMIBOLD.0 {
+            Self::Semibold
+        } else if weight.0 >= FontWeight::MEDIUM.0 {
+            Self::Medium
+        } else {
+            Self::Regular
+        }
+    }
+
+    #[must_use]
+    const fn path_weight_tag(self) -> Option<&'static str> {
+        match self {
+            Self::Regular => None,
+            Self::Medium => Some("2.25"),
+            Self::Semibold => Some("2.5"),
+            Self::CompactClose => Some("2.75"),
+        }
+    }
+}
+
 impl UiIcon {
     /// Canonical Lucide SVG path resolved via [`crate::assets::SkraAssets`].
     #[must_use]
@@ -345,27 +389,19 @@ impl UiIcon {
         }
     }
 
-    /// Asset path with an explicit Lucide `stroke-width` weight (in `24×24` viewBox units):
-    /// - `<= 2.0`: default Lucide `2.0`
-    /// - `<= 2.35`: `2.25` (paired with `FontWeight::MEDIUM` / 500)
-    /// - `<= 2.60`: `2.5` (paired with `FontWeight::SEMIBOLD` / 600 & `CloseButtonSize::Md`)
-    /// - `> 2.60`: `2.75` (compact `CloseButtonSize::Sm`)
+    /// Asset path with a typed Lucide [`IconStroke`] weight (`2.0`, `2.25`, `2.5`, `2.75`).
     #[must_use]
-    pub fn weighted_asset_path(self, stroke_width: f32) -> SharedString {
+    pub fn weighted_asset_path(self, stroke: IconStroke) -> SharedString {
         let base = self.asset_path();
-        if !stroke_width.is_finite() || stroke_width <= 2.05 {
-            return SharedString::from(base);
+        match stroke.path_weight_tag() {
+            None => SharedString::from(base),
+            Some(weight) => {
+                let filename = base.strip_prefix("icons/").unwrap_or(base);
+                SharedString::from(format!("icons@{weight}/{filename}"))
+            }
         }
-        let weight = if stroke_width <= 2.35 {
-            "2.25"
-        } else if stroke_width <= 2.60 {
-            "2.5"
-        } else {
-            "2.75"
-        };
-        let filename = base.strip_prefix("icons/").unwrap_or(base);
-        SharedString::from(format!("icons@{weight}/{filename}"))
     }
+
     /// Exhaustive icon catalog verified by unit tests against embedded Lucide assets.
     pub const ALL: [Self; 16] = [
         Self::Close,
@@ -387,23 +423,10 @@ impl UiIcon {
     ];
 }
 
-/// Maps typographic [`FontWeight`] to the optically balanced Lucide SVG `stroke-width`
-/// (`400 -> 2.0`, `500 -> 2.25`, `600+ -> 2.5`).
+/// Renders a crisp Lucide SVG [`UiIcon`] via GPUI's native vector asset pipeline using a
+/// compile-time-enforced [`IconStroke`] paired with adjacent text weight.
 #[must_use]
-pub fn icon_stroke_for_weight(weight: FontWeight) -> f32 {
-    if weight.0 >= FontWeight::SEMIBOLD.0 {
-        2.5
-    } else if weight.0 >= FontWeight::MEDIUM.0 {
-        2.25
-    } else {
-        2.0
-    }
-}
-
-/// Renders a crisp Lucide SVG [`UiIcon`] via GPUI's native vector asset pipeline with
-/// optional Lucide `stroke-width` weight (`2.0`, `2.25`, `2.5`, `2.75`).
-#[must_use]
-pub fn render_icon(icon: UiIcon, size: Pixels, stroke_width: f32, color: Hsla) -> Div {
+pub fn render_icon(icon: UiIcon, size: Pixels, stroke: IconStroke, color: Hsla) -> Div {
     div()
         .w(size)
         .h(size)
@@ -413,7 +436,7 @@ pub fn render_icon(icon: UiIcon, size: Pixels, stroke_width: f32, color: Hsla) -
         .justify_center()
         .child(
             svg()
-                .path(icon.weighted_asset_path(stroke_width))
+                .path(icon.weighted_asset_path(stroke))
                 .size(size)
                 .text_color(color),
         )
@@ -421,13 +444,26 @@ pub fn render_icon(icon: UiIcon, size: Pixels, stroke_width: f32, color: Hsla) -
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::AssetSource as _;
+    use gpui_kit::{AssetSource as _, FontWeight};
 
-    use super::UiIcon;
+    use super::{IconStroke, UiIcon};
     use crate::assets::SkraAssets;
 
     #[test]
     fn all_ui_icons_resolve_to_valid_embedded_lucide_svgs() {
+        assert_eq!(
+            IconStroke::for_font_weight(FontWeight::NORMAL),
+            IconStroke::Regular
+        );
+        assert_eq!(
+            IconStroke::for_font_weight(FontWeight::MEDIUM),
+            IconStroke::Medium
+        );
+        assert_eq!(
+            IconStroke::for_font_weight(FontWeight::SEMIBOLD),
+            IconStroke::Semibold
+        );
+
         for icon in UiIcon::ALL {
             let loaded = SkraAssets.load(icon.asset_path());
             assert!(
@@ -447,16 +483,22 @@ mod tests {
             );
         }
 
-        let weighted = SkraAssets
-            .load(UiIcon::Close.weighted_asset_path(2.75).as_ref())
-            .ok()
-            .flatten();
-        assert!(
-            weighted
-                .as_deref()
-                .and_then(|b| core::str::from_utf8(b).ok())
-                .is_some_and(|s| s.contains("stroke-width=\"2.75\"")),
-            "weighted Lucide SVG must patch stroke-width cleanly"
-        );
+        for (stroke, expected) in [
+            (IconStroke::Medium, "stroke-width=\"2.25\""),
+            (IconStroke::Semibold, "stroke-width=\"2.5\""),
+            (IconStroke::CompactClose, "stroke-width=\"2.75\""),
+        ] {
+            let weighted = SkraAssets
+                .load(UiIcon::Close.weighted_asset_path(stroke).as_ref())
+                .ok()
+                .flatten();
+            assert!(
+                weighted
+                    .as_deref()
+                    .and_then(|b| core::str::from_utf8(b).ok())
+                    .is_some_and(|s| s.contains(expected)),
+                "weighted Lucide SVG for {stroke:?} must contain {expected}"
+            );
+        }
     }
 }

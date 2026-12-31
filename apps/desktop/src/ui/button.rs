@@ -21,7 +21,7 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
 use crate::ui::{
-    ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, icon_stroke_for_weight,
+    ControlSize, IconStroke, UiIcon, focus_ring_overlay, focus_ring_overlay_custom,
     inverted_surface_fill, is_focus_visible, render_icon,
 };
 
@@ -85,10 +85,10 @@ impl CloseButtonSize {
     }
 
     #[must_use]
-    const fn stroke_px(self) -> f32 {
+    const fn stroke(self) -> IconStroke {
         match self {
-            Self::Sm => 2.75,
-            Self::Md => 2.5,
+            Self::Sm => IconStroke::CompactClose,
+            Self::Md => IconStroke::Semibold,
         }
     }
 }
@@ -384,7 +384,7 @@ fn build_button_content(theme: &SkraTheme, props: &ButtonProps, fg: Hsla) -> gpu
         .pl(pad_l)
         .pr(pad_r);
     let icon_sz = theme.scaled(props.size.icon_px());
-    let icon_stroke = icon_stroke_for_weight(weight);
+    let icon_stroke = IconStroke::for_font_weight(weight);
     if let Some(icon) = props.leading_icon {
         content = content.child(render_icon(icon, icon_sz, icon_stroke, fg));
     }
@@ -645,7 +645,7 @@ pub fn close_button(
         .child(render_icon(
             UiIcon::Close,
             theme.scaled(props.size.glyph_px()),
-            props.size.stroke_px(),
+            props.size.stroke(),
             fg,
         ))
         .on_hover(move |is_hov, window, _cx| {

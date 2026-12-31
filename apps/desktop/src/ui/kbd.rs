@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_box};
 use crate::theme::{SkraTheme, tabular_nums};
-use crate::ui::{UiIcon, render_icon};
+use crate::ui::{IconStroke, UiIcon, render_icon};
 
 /// Compact modifier bitmask for [`Shortcut`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -413,7 +413,7 @@ fn render_cap_group(
             .child(div().px(theme.scaled(1.0)).child(render_icon(
                 UiIcon::ChevronRight,
                 theme.scaled(10.0),
-                1.7,
+                IconStroke::Medium,
                 scale_alpha(fg, 0.55),
             )))
             .child(make_cap(next.label(platform)));

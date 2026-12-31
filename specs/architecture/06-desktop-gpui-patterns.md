@@ -27,7 +27,9 @@ gpui_kit::application()
 
 - Always call `gpui_kit::init(cx)` before opening any window.
 - Always open windows via `gpui_kit::open_window(...)` rather than raw `cx.open_window(...)`: it wraps the root view in `gpui_kit::component::Root`, which is required for dialogs, sheets, popovers, context menus, and notifications.
-- Register `.with_assets(gpui_kit::assets::Assets)` so built-in component icons render instead of blank boxes.
+- Register `.with_assets(SkraAssets)` (wrapping `gpui_kit::assets::icon_assets!` + weighted Lucide paths `icons@2.25/...`, `icons@2.5/...`, `icons@2.75/...` + fallback to `gpui_kit::assets::Assets`).
+- Always render UI icons via `ui::render_icon(icon, size, stroke: IconStroke, color)` pairing Lucide stroke width to adjacent text weight (`400 -> Regular (2.0)`, `500 -> Medium (2.25)`, `600 -> Semibold (2.5)`). Never approximate Lucide icons with hand-coded `PathBuilder` lines.
+- For keyboard focus-visible rings, mount `ui::focus_modality_tracker()` at the window root and query `ui::is_focus_visible(fh, window)` — never raw `window.last_input_was_keyboard()`, which GPUI clears on every `MouseMoveEvent`.
 
 ## 3. Threading & SQLite / `skra-query` Offloading
 
