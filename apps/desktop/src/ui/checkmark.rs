@@ -304,7 +304,6 @@ pub fn paint_checkmark_frame(
         morph_t,
         draw_t: clamped_draw,
         scale: 1.0,
-        y_offset_px: 0.0,
         alpha,
     })
 }
@@ -317,7 +316,6 @@ struct CheckmarkPaintSpec {
     morph_t: f32,
     draw_t: f32,
     scale: f32,
-    y_offset_px: f32,
     alpha: f32,
 }
 
@@ -330,21 +328,18 @@ fn paint_checkmark_transformed(spec: CheckmarkPaintSpec) -> AnyElement {
         morph_t,
         draw_t,
         scale,
-        y_offset_px,
         alpha,
     } = spec;
     if !draw_t.is_finite()
         || !morph_t.is_finite()
         || !stroke_px.is_finite()
         || !scale.is_finite()
-        || !y_offset_px.is_finite()
         || !alpha.is_finite()
         || alpha <= 0.004
     {
         return div().w(box_sz).h(box_sz).flex_shrink_0().into_any_element();
     }
     let paint_color = scale_alpha(color, alpha.clamp(0.0, 1.0));
-    let y_off = y_offset_px.clamp(-64.0, 64.0);
 
     canvas(
         |_, _, _| (),
@@ -358,7 +353,7 @@ fn paint_checkmark_transformed(spec: CheckmarkPaintSpec) -> AnyElement {
                 return;
             };
             let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y) + y_off;
+            let oy = f32::from(bounds.origin.y);
             let mut pb = rounded_stroke(stroke_px);
             for (idx, &(nx, ny)) in pts[..len].iter().enumerate() {
                 let sx = 0.5 + (nx - 0.5) * scale;
@@ -515,10 +510,8 @@ pub struct CheckmarkProps {
     /// immediately (use for dynamic confirmations like `ButtonStatus::Success`; leave `false`
     /// for already-selected menu items or initial checkbox states).
     pub animate_on_mount: bool,
-    /// Internal external scale multiplier (`0.5..=1.25`) for parent slot-roll exit contraction.
+    /// Internal external scale multiplier (`0.5..=1.25`) for parent depth-fade recession.
     pub(crate) scale: f32,
-    /// Internal subpixel vertical offset (in scaled pixels) for GPU-smooth slot rolls.
-    pub(crate) y_offset_px: f32,
 }
 
 impl CheckmarkProps {
@@ -534,7 +527,6 @@ impl CheckmarkProps {
             color: None,
             animate_on_mount: false,
             scale: 1.0,
-            y_offset_px: 0.0,
         }
     }
 
@@ -573,24 +565,13 @@ impl CheckmarkProps {
         self
     }
 
-    /// Sets an external optical scale multiplier (`0.5..=1.25`) for slot-roll choreography.
+    /// Sets an external optical scale multiplier (`0.5..=1.25`) for depth-fade recession.
     #[must_use]
     pub(crate) fn scale(mut self, scale: f32) -> Self {
         self.scale = if scale.is_finite() {
             scale.clamp(0.5, 1.25)
         } else {
             1.0
-        };
-        self
-    }
-
-    /// Sets an internal subpixel vertical offset (scaled pixels) for GPU-smooth slot rolls.
-    #[must_use]
-    pub(crate) fn y_offset_px(mut self, y_offset_px: f32) -> Self {
-        self.y_offset_px = if y_offset_px.is_finite() {
-            y_offset_px.clamp(-64.0, 64.0)
-        } else {
-            0.0
         };
         self
     }
@@ -614,7 +595,6 @@ pub fn checkmark(
     let color = props.color.unwrap_or(theme.palette.on_surface);
     let motion = props.motion;
     let ext_scale = props.scale;
-    let y_off = props.y_offset_px;
     let plan = state.reconcile(props.state, props.animate_on_mount);
 
     let snap = theme.reduced_motion || theme.is_high_contrast;
@@ -677,7 +657,6 @@ pub fn checkmark(
                             morph_t,
                             draw_t,
                             scale,
-                            y_offset_px: y_off,
                             alpha,
                         }))
                     },

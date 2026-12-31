@@ -117,14 +117,6 @@ enum StatusMorphPhase {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum LayerRollState {
-    #[default]
-    Entering,
-    Settled,
-    ExitingUp,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum OkCheckMount {
     /// Animate the intact `Checkmark` cleanly into place via `ScalePop` when entering `Success`.
     #[default]
@@ -143,8 +135,6 @@ struct ButtonStateInner {
     impulse_epoch: u64,
     last_success_label: Option<SharedString>,
     morph_phase: StatusMorphPhase,
-    /// Per-layer `[idle, load, ok]` roll states guaranteeing C0 continuity on mid-exit reversals.
-    layer_rolls: [LayerRollState; 3],
     /// Transition memory for the canonical `Checkmark` inside `ButtonStatus::Success`.
     ok_check_state: CheckmarkMotionState,
     /// Mount policy for the `Success` checkmark (`AnimateOnEnter` vs initial `SnapMounted`).
@@ -302,11 +292,6 @@ impl ButtonInteractionState {
                 return (true, false);
             }
             s.morph_phase = StatusMorphPhase::IdleStatic;
-            s.layer_rolls = [
-                LayerRollState::Settled,
-                LayerRollState::Entering,
-                LayerRollState::Entering,
-            ];
             return (false, false);
         }
         let first_morph_from_idle = s.morph_phase == StatusMorphPhase::IdleStatic;
@@ -316,56 +301,11 @@ impl ButtonInteractionState {
             } else {
                 OkCheckMount::AnimateOnEnter
             };
-            if status.is_success() {
-                s.layer_rolls[2] = LayerRollState::Settled;
-            } else {
-                s.layer_rolls[1] = LayerRollState::Settled;
-            }
         } else if !status.is_success() {
             s.ok_check_mount = OkCheckMount::AnimateOnEnter;
         }
         s.morph_phase = StatusMorphPhase::Armed;
-        if first_morph_from_idle {
-            s.layer_rolls = [
-                LayerRollState::Settled,
-                LayerRollState::Entering,
-                LayerRollState::Entering,
-            ];
-        }
         (true, first_morph_from_idle)
-    }
-
-    pub(super) fn advance_layer_roll(&self, idx: usize, t: f32, entering: bool) -> LayerRollState {
-        let mut s = self.inner.borrow_mut();
-        let next = match s.layer_rolls[idx] {
-            LayerRollState::Entering => {
-                if entering && t >= 0.995 {
-                    LayerRollState::Settled
-                } else {
-                    LayerRollState::Entering
-                }
-            }
-            LayerRollState::Settled => {
-                if entering {
-                    LayerRollState::Settled
-                } else {
-                    LayerRollState::ExitingUp
-                }
-            }
-            LayerRollState::ExitingUp => {
-                // Only hand back to `Entering` at `t <= 0.24` where BOTH curves have `alpha == 0.0`
-                // so crossing the exit tail never causes a phantom opacity flash below center.
-                if t <= 0.24 {
-                    LayerRollState::Entering
-                } else if entering && t >= 0.995 {
-                    LayerRollState::Settled
-                } else {
-                    LayerRollState::ExitingUp
-                }
-            }
-        };
-        s.layer_rolls[idx] = next;
-        next
     }
 
     pub(super) fn ok_check_state(&self) -> CheckmarkMotionState {
