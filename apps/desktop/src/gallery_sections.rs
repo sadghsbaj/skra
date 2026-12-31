@@ -907,20 +907,32 @@ impl GalleryFoundationView {
         let mut primary_row = h_flex()
             .w_full()
             .flex_wrap()
-            .items_center()
-            .gap(self.theme.scaled(14.0));
+            .items_end()
+            .gap(self.theme.scaled(16.0));
         for (idx, (id, preset)) in presets.into_iter().enumerate() {
-            primary_row = primary_row.child(skra_button(
-                &self.theme,
-                ButtonProps::labeled(id, preset.name)
-                    .variant(ButtonVariant::Primary)
-                    .leading_icon(UiIcon::Plus)
-                    .squash(preset)
-                    .focus_handle(self.lab.squash_focuses[idx].clone()),
-                &self.lab.squash_btns[idx],
-                window,
-                Self::bump_clicks(entity.clone()),
-            ));
+            primary_row = primary_row.child(
+                v_flex()
+                    .items_center()
+                    .gap(self.theme.scaled(6.0))
+                    .child(
+                        div()
+                            .text_size(self.theme.scaled(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.theme.palette.on_surface_variant)
+                            .child(preset.name),
+                    )
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled(id, "Primary")
+                            .variant(ButtonVariant::Primary)
+                            .leading_icon(UiIcon::Plus)
+                            .squash(preset)
+                            .focus_handle(self.lab.squash_focuses[idx].clone()),
+                        &self.lab.squash_btns[idx],
+                        window,
+                        Self::bump_clicks(entity.clone()),
+                    )),
+            );
         }
 
         let secondary_row = h_flex()
