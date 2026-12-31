@@ -52,14 +52,14 @@ fn button_squash_spring() -> SpringConfig {
     })
 }
 
-/// Critically-damped smooth crossfade spring for loading morph (`k = 460, ζ = 1.0`, ~165 ms,
-/// zero overshoot, 100% interruptible in both directions).
+/// Critically-damped smooth spatial-roll spring for status morph (`k = 360, ζ = 0.96`, ~225 ms,
+/// zero bounce, 100% interruptible in every direction).
 #[must_use]
 fn button_loading_spring() -> SpringConfig {
     spring_from_token(SpringToken {
-        stiffness: 460.0,
-        damping_ratio: 1.0,
-        duration_ms_fallback: 165,
+        stiffness: 360.0,
+        damping_ratio: 0.96,
+        duration_ms_fallback: 225,
     })
 }
 
@@ -528,13 +528,35 @@ fn build_animated_button_content(
         .into_any_element()
 }
 
+/// Computes `(alpha, y_offset_px)` for a one-way upward precision slot roll:
+/// - Entering (`t: 0 -> 1`): glides smoothly from `+travel_px` below into `0`, fading in over
+///   `[0.24..0.88]` so the last `~12%` of travel settles at full opacity.
+/// - Exiting (`t: 1 -> 0`): glides smoothly from `0` to `-travel_px` above, fading out rapidly
+///   over the first `52%` of travel so glyphs vanish cleanly before reaching the top edge.
 #[must_use]
-fn staggered_alpha(t: f32, reduced: bool) -> f32 {
+fn slot_roll_frame(t: f32, entering: bool, travel_px: f32, reduced: bool) -> (f32, f32) {
     let clamped = t.clamp(0.0, 1.0);
     if reduced {
-        clamped
+        return (clamped, 0.0);
+    }
+    if entering {
+        let alpha = ((clamped - 0.24) / 0.64).clamp(0.0, 1.0);
+        let y_px = (1.0 - clamped) * travel_px;
+        (alpha, y_px)
     } else {
-        ((clamped - 0.20) / 0.80).clamp(0.0, 1.0)
+        let exit_p = 1.0 - clamped;
+        let alpha = (1.0 - exit_p / 0.52).clamp(0.0, 1.0);
+        let y_px = -exit_p * travel_px;
+        (alpha, y_px)
+    }
+}
+
+#[must_use]
+const fn slot_roll_travel_px(size: ControlSize) -> f32 {
+    match size {
+        ControlSize::Sm => 5.5,
+        ControlSize::Md => 7.0,
+        ControlSize::Lg => 8.0,
     }
 }
 
@@ -612,9 +634,11 @@ fn build_success_layer(
     theme: &SkraTheme,
     id_key: &str,
     spec: &StatusMorphSpec,
-    target: f32,
+    entering: bool,
 ) -> AnyElement {
     let reduced = theme.reduced_motion;
+    let target: f32 = if entering { 1.0 } else { 0.0 };
+    let travel = f32::from(theme.scaled(slot_roll_travel_px(spec.size)));
     let label = spec.last_success_label.clone();
     let weight = match spec.variant {
         ButtonVariant::Primary | ButtonVariant::Destructive => FontWeight::SEMIBOLD,
@@ -646,22 +670,27 @@ fn build_success_layer(
                 .with_epsilon(0.004)
                 .playback(spec.playback),
             move |el, ok_t: f32| {
-                let alpha = staggered_alpha(ok_t, reduced);
+                let (alpha, y_px) = slot_roll_frame(ok_t, entering, travel, reduced);
                 if alpha <= 0.005 {
                     return el;
                 }
-                let draw_t = if reduced { 1.0 } else { alpha };
-                let mut row =
-                    h_flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(gap)
-                        .child(paint_animated_check(
-                            icon_sz,
-                            check_stroke,
-                            check_color,
-                            draw_t,
-                        ));
+                let draw_t = if reduced || !entering {
+                    1.0
+                } else {
+                    ((ok_t.clamp(0.0, 1.0) - 0.26) / 0.74).clamp(0.0, 1.0)
+                };
+                let mut row = h_flex()
+                    .relative()
+                    .top(px(y_px))
+                    .items_center()
+                    .justify_center()
+                    .gap(gap)
+                    .child(paint_animated_check(
+                        icon_sz,
+                        check_stroke,
+                        check_color,
+                        draw_t,
+                    ));
                 if let Some(lbl) = &label {
                     row = row.child(
                         div()
@@ -684,25 +713,31 @@ fn wrap_status_morph(
     spec: &StatusMorphSpec,
     content: AnyElement,
 ) -> AnyElement {
-    let idle_target: f32 = if spec.status.is_idle() { 1.0 } else { 0.0 };
-    let load_target: f32 = if spec.status.is_loading() { 1.0 } else { 0.0 };
-    let ok_target: f32 = if spec.status.is_success() { 1.0 } else { 0.0 };
+    let idle_enter = spec.status.is_idle();
+    let load_enter = spec.status.is_loading();
+    let ok_enter = spec.status.is_success();
+    let idle_target: f32 = if idle_enter { 1.0 } else { 0.0 };
+    let load_target: f32 = if load_enter { 1.0 } else { 0.0 };
     let spinner_sz = match spec.size {
         ControlSize::Sm => SpinnerSize::Sm,
         ControlSize::Md | ControlSize::Lg => SpinnerSize::Md,
     };
     let reduced = theme.reduced_motion;
+    let travel = f32::from(theme.scaled(slot_roll_travel_px(spec.size)));
     let theme_cl = theme.clone();
     let spin_id = SharedString::from(format!("{id_key}-load-spin"));
     let spinner_color = spec.fg;
 
-    let content_layer = div().h_full().child(content).with_spring(
+    let content_layer = div().relative().h_full().child(content).with_spring(
         SharedString::from(format!("{id_key}-status-idle")),
         SpringAnimation::new(button_loading_spring())
             .to(idle_target)
             .with_epsilon(0.004)
             .playback(spec.playback),
-        move |el, t: f32| el.opacity(staggered_alpha(t, reduced)),
+        move |el, t: f32| {
+            let (alpha, y_px) = slot_roll_frame(t, idle_enter, travel, reduced);
+            el.top(px(y_px)).opacity(alpha)
+        },
     );
 
     let spinner_layer = div()
@@ -718,26 +753,29 @@ fn wrap_status_morph(
                 .with_epsilon(0.004)
                 .playback(spec.playback),
             move |el, t: f32| {
-                let alpha = staggered_alpha(t, reduced);
+                let (alpha, y_px) = slot_roll_frame(t, load_enter, travel, reduced);
                 if alpha <= 0.005 {
                     el
                 } else {
-                    el.opacity(alpha).child(spinner(
-                        &theme_cl,
-                        &SpinnerProps::new(spin_id.clone())
-                            .variant(SpinnerVariant::Comet)
-                            .size(spinner_sz)
-                            .color(spinner_color),
-                    ))
+                    el.opacity(alpha).child(
+                        div().relative().top(px(y_px)).child(spinner(
+                            &theme_cl,
+                            &SpinnerProps::new(spin_id.clone())
+                                .variant(SpinnerVariant::Comet)
+                                .size(spinner_sz)
+                                .color(spinner_color),
+                        )),
+                    )
                 }
             },
         );
 
-    let success_layer = build_success_layer(theme, id_key, spec, ok_target);
+    let success_layer = build_success_layer(theme, id_key, spec, ok_enter);
 
     div()
         .relative()
         .h_full()
+        .overflow_hidden()
         .flex()
         .items_center()
         .justify_center()
