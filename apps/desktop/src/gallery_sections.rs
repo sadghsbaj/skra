@@ -689,8 +689,67 @@ impl GalleryFoundationView {
             .child(
                 v_flex()
                     .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Toggle"))
+                    .child(self.render_button_toggle_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
                     .child(self.subheading("Close Buttons"))
                     .child(self.render_close_buttons_card(window, cx)),
+            )
+    }
+
+    fn render_button_toggle_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity_filter = cx.entity().downgrade();
+        let entity_pin = entity_filter.clone();
+        let demo = &self.lab.btn_demo;
+
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(12.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-toggle-sec", "Filter")
+                            .variant(ButtonVariant::Secondary)
+                            .selected(demo.filter_selected)
+                            .focus_handle(demo.focuses[0].clone()),
+                        &demo.states[0],
+                        window,
+                        move |_, _, cx| {
+                            if let Some(ent) = entity_filter.upgrade() {
+                                ent.update(cx, |view, cx| {
+                                    view.lab.btn_demo.filter_selected =
+                                        !view.lab.btn_demo.filter_selected;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-toggle-ghost", "Pinned")
+                            .variant(ButtonVariant::Ghost)
+                            .selected(demo.pinned_selected)
+                            .focus_handle(demo.focuses[1].clone()),
+                        &demo.states[1],
+                        window,
+                        move |_, _, cx| {
+                            if let Some(ent) = entity_pin.upgrade() {
+                                ent.update(cx, |view, cx| {
+                                    view.lab.btn_demo.pinned_selected =
+                                        !view.lab.btn_demo.pinned_selected;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )),
             )
     }
 
@@ -798,16 +857,8 @@ impl GalleryFoundationView {
                     ))
                     .child(skra_button(
                         &self.theme,
-                        ButtonProps {
-                            id: "lab-btn-icon".into(),
-                            label: None,
-                            leading_icon: Some(UiIcon::Search),
-                            trailing_icon: None,
-                            variant: ButtonVariant::Secondary,
-                            size: ControlSize::Md,
-                            disabled: false,
-                            focus_handle: Some(self.lab.btn_focuses[8].clone()),
-                        },
+                        ButtonProps::icon_only("lab-btn-icon", UiIcon::Search)
+                            .focus_handle(self.lab.btn_focuses[8].clone()),
                         &self.lab.btn_states[8],
                         window,
                         Self::bump_clicks(entity),

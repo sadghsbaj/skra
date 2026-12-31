@@ -21,12 +21,15 @@ use gpui_kit::{
 };
 
 use crate::theme::SkraTheme;
-use crate::theme::motion::spring_from_token;
+use crate::theme::motion::{effects_transition, spring_from_token};
 use crate::theme::palette::generated::SpringToken;
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
+pub use crate::ui::close_button::{
+    CloseButtonProps, CloseButtonSize, CloseButtonVariant, close_button,
+};
 use crate::ui::{
-    ControlSize, IconStroke, UiIcon, focus_ring_overlay, focus_ring_overlay_custom,
-    inverted_surface_fill, is_focus_visible, render_icon,
+    ControlSize, IconStroke, UiIcon, focus_ring_overlay, inverted_surface_fill, is_focus_visible,
+    render_icon,
 };
 
 /// Minimum squash impulse duration (`55 ms`) so even quick mouse taps reach a clean squash
@@ -44,17 +47,6 @@ fn button_squash_spring() -> SpringConfig {
         stiffness: 540.0,
         damping_ratio: 0.64,
         duration_ms_fallback: 225,
-    })
-}
-
-/// Critically-damped smooth color transition spring (`k = 720, ζ = 1.0`, ~115 ms, zero overshoot)
-/// eliminating harsh 0-ms color flashes on hover and rapid clicks.
-#[must_use]
-fn button_color_spring() -> SpringConfig {
-    spring_from_token(SpringToken {
-        stiffness: 720.0,
-        damping_ratio: 1.0,
-        duration_ms_fallback: 115,
     })
 }
 
@@ -81,66 +73,21 @@ pub enum ButtonVariant {
     Destructive,
 }
 
-/// Visual variants for [`CloseButton`].
+/// Width sizing policy for [`skra_button`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CloseButtonVariant {
-    /// Transparent at rest (`TextInput` clear, `Toast` dismiss).
+pub enum ButtonWidth {
+    /// Hug content width (or square `h × h` when icon-only).
     #[default]
-    Ghost,
-    /// Subtle soft-neutral background from rest (Dialogs, Drawers, Popovers).
-    Soft,
+    Auto,
+    /// Stretch to fill parent container width (e.g. dialog footer or form submit actions).
+    Full,
 }
 
-/// Compact size options for [`CloseButton`].
-///
-/// Lucide's `x.svg` draws its cross across `50%` of its `24×24` viewBox (`6..18`), so icon boxes
-/// are sized at `16 px` (`Sm`) / `19 px` (`Md`) to yield balanced `8.0 px` / `9.5 px` visible crosses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CloseButtonSize {
-    /// `24 × 24 px` visual (`r = 8.0 px`, `n = 3.4` squircle, `16 px` Lucide `x.svg`).
-    #[default]
-    Sm,
-    /// `28 × 28 px` visual (`r = 9.5 px`, `n = 3.4` squircle, `19 px` Lucide `x.svg`).
-    Md,
-}
-
-impl CloseButtonSize {
-    #[must_use]
-    const fn box_px(self) -> f32 {
-        match self {
-            Self::Sm => 24.0,
-            Self::Md => 28.0,
-        }
-    }
-
-    #[must_use]
-    const fn radius_px(self) -> f32 {
-        match self {
-            Self::Sm => 8.0,
-            Self::Md => 9.5,
-        }
-    }
-
-    #[must_use]
-    const fn glyph_px(self) -> f32 {
-        match self {
-            Self::Sm => 16.0,
-            Self::Md => 19.0,
-        }
-    }
-
-    #[must_use]
-    const fn stroke(self) -> IconStroke {
-        let _ = self;
-        IconStroke::Semibold
-    }
-}
-
-/// Interactive state flags tracked per button instance (<= 3 bools).
+/// Interactive state flags tracked per button instance.
 #[derive(Clone, Debug, Default)]
 pub struct ButtonInteractionState {
-    hovered: Rc<Cell<bool>>,
-    pressed: Rc<Cell<bool>>,
+    pub(super) hovered: Rc<Cell<bool>>,
+    pub(super) pressed: Rc<Cell<bool>>,
     /// True ONLY while pressed by pointer (incl. brief tap-impulse hold) so keyboard activation
     /// (`Enter`/`Space` with focus-visible ring) always stays on uniform press scale.
     squash_active: Rc<Cell<bool>>,
@@ -155,7 +102,7 @@ impl ButtonInteractionState {
         Self::default()
     }
 
-    /// Clears hover, press, and squash cells (used when unmounting or disabling a button).
+    /// Clears hover, press, and squash cells (used when unmounting or disabling).
     pub fn reset(&self) {
         self.hovered.set(false);
         self.pressed.set(false);
@@ -174,20 +121,32 @@ struct ButtonColors {
     border: Option<(Hsla, f32)>,
 }
 
-#[must_use]
-fn resolve_button_colors(
-    theme: &SkraTheme,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonInteraction {
+    Disabled,
+    Idle,
+    Hovered,
+    Pressed,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonColorQuery {
     variant: ButtonVariant,
-    hovered: bool,
-    pressed: bool,
-    disabled: bool,
-) -> ButtonColors {
+    interaction: ButtonInteraction,
+    selected: bool,
+}
+
+#[must_use]
+fn resolve_button_colors(theme: &SkraTheme, q: ButtonColorQuery) -> ButtonColors {
     let p = theme.palette;
     let hc = theme.is_high_contrast;
-    let (bg, fg, border) = match variant {
+    let disabled = q.interaction == ButtonInteraction::Disabled;
+    let hovered = q.interaction == ButtonInteraction::Hovered;
+    let pressed = q.interaction == ButtonInteraction::Pressed;
+    let (bg, fg, border) = match q.variant {
         ButtonVariant::Primary => resolve_primary_colors(theme, hovered, pressed),
-        ButtonVariant::Secondary => resolve_secondary_colors(theme, hovered, pressed),
-        ButtonVariant::Ghost => resolve_ghost_colors(theme, hovered, pressed),
+        ButtonVariant::Secondary => resolve_secondary_colors(theme, hovered, pressed, q.selected),
+        ButtonVariant::Ghost => resolve_ghost_colors(theme, hovered, pressed, q.selected),
         ButtonVariant::Destructive => resolve_destructive_colors(theme, hovered, pressed),
     };
 
@@ -227,33 +186,43 @@ fn resolve_secondary_colors(
     theme: &SkraTheme,
     hovered: bool,
     pressed: bool,
+    selected: bool,
 ) -> (Hsla, Hsla, Option<(Hsla, f32)>) {
     let p = theme.palette;
     if theme.is_high_contrast {
-        let bg = if pressed {
+        let bg = if pressed || selected {
             p.surface_container_highest
         } else {
             p.surface_container_high
         };
-        (bg, p.on_surface, Some((p.outline, 1.25)))
+        let border = if selected {
+            (p.primary, 1.5)
+        } else {
+            (p.outline, 1.25)
+        };
+        (bg, p.on_surface, Some(border))
     } else if theme.is_dark {
-        let a = if pressed {
-            0.158
-        } else if hovered {
-            0.125
-        } else {
-            0.085
+        let a = match (selected, pressed, hovered) {
+            (true, true, _) => 0.200,
+            (true, false, true) => 0.172,
+            (true, false, false) => 0.145,
+            (false, true, _) => 0.158,
+            (false, false, true) => 0.125,
+            (false, false, false) => 0.085,
         };
-        (hsla(0.0, 0.0, 1.0, a), p.on_surface, None)
+        let border = selected.then_some((hsla(0.0, 0.0, 1.0, 0.18), 1.0));
+        (hsla(0.0, 0.0, 1.0, a), p.on_surface, border)
     } else {
-        let a = if pressed {
-            0.135
-        } else if hovered {
-            0.102
-        } else {
-            0.068
+        let a = match (selected, pressed, hovered) {
+            (true, true, _) => 0.172,
+            (true, false, true) => 0.145,
+            (true, false, false) => 0.118,
+            (false, true, _) => 0.135,
+            (false, false, true) => 0.102,
+            (false, false, false) => 0.068,
         };
-        (hsla(0.0, 0.0, 0.0, a), p.on_surface, None)
+        let border = selected.then_some((hsla(0.0, 0.0, 0.0, 0.15), 1.0));
+        (hsla(0.0, 0.0, 0.0, a), p.on_surface, border)
     }
 }
 
@@ -262,33 +231,42 @@ fn resolve_ghost_colors(
     theme: &SkraTheme,
     hovered: bool,
     pressed: bool,
+    selected: bool,
 ) -> (Hsla, Hsla, Option<(Hsla, f32)>) {
     let p = theme.palette;
     let bg = if theme.is_dark {
-        let a = if pressed {
-            0.108
-        } else if hovered {
-            0.070
-        } else {
-            0.0
+        let a = match (selected, pressed, hovered) {
+            (true, true, _) => 0.170,
+            (true, false, true) => 0.142,
+            (true, false, false) => 0.115,
+            (false, true, _) => 0.108,
+            (false, false, true) => 0.070,
+            (false, false, false) => 0.0,
         };
         hsla(0.0, 0.0, 1.0, a)
     } else {
-        let a = if pressed {
-            0.092
-        } else if hovered {
-            0.055
-        } else {
-            0.0
+        let a = match (selected, pressed, hovered) {
+            (true, true, _) => 0.142,
+            (true, false, true) => 0.118,
+            (true, false, false) => 0.095,
+            (false, true, _) => 0.092,
+            (false, false, true) => 0.055,
+            (false, false, false) => 0.0,
         };
         hsla(0.0, 0.0, 0.0, a)
     };
-    let fg = if hovered || pressed {
+    let fg = if hovered || pressed || selected {
         p.on_surface
     } else {
         p.on_surface_variant
     };
-    let border = (theme.is_high_contrast && (hovered || pressed)).then_some((p.outline, 1.0));
+    let border = if theme.is_high_contrast && selected {
+        Some((p.primary, 1.5))
+    } else if theme.is_high_contrast && (hovered || pressed) {
+        Some((p.outline, 1.0))
+    } else {
+        None
+    };
     (bg, fg, border)
 }
 
@@ -342,8 +320,12 @@ pub struct ButtonProps {
     pub variant: ButtonVariant,
     /// Control size tier (`Sm`, `Md`, `Lg`).
     pub size: ControlSize,
+    /// Width sizing mode (`Auto` default or `Full`).
+    pub width: ButtonWidth,
     /// Whether interaction and focus are disabled.
     pub disabled: bool,
+    /// Persistent toggled-on state for toolbar/filter buttons (`Secondary` / `Ghost`).
+    pub selected: bool,
     /// Optional caller-owned focus handle (enables keyboard tabbing and focus-visible ring).
     pub focus_handle: Option<FocusHandle>,
 }
@@ -359,7 +341,26 @@ impl ButtonProps {
             trailing_icon: None,
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
+            width: ButtonWidth::Auto,
             disabled: false,
+            selected: false,
+            focus_handle: None,
+        }
+    }
+
+    /// Creates a square icon-only `Md` button.
+    #[must_use]
+    pub fn icon_only(id: impl Into<ElementId>, icon: UiIcon) -> Self {
+        Self {
+            id: id.into(),
+            label: None,
+            leading_icon: Some(icon),
+            trailing_icon: None,
+            variant: ButtonVariant::Secondary,
+            size: ControlSize::Md,
+            width: ButtonWidth::Auto,
+            disabled: false,
+            selected: false,
             focus_handle: None,
         }
     }
@@ -392,10 +393,28 @@ impl ButtonProps {
         self
     }
 
+    /// Stretches the button to full container width when `true`.
+    #[must_use]
+    pub const fn full_width(mut self, full: bool) -> Self {
+        self.width = if full {
+            ButtonWidth::Full
+        } else {
+            ButtonWidth::Auto
+        };
+        self
+    }
+
     /// Marks the button disabled.
     #[must_use]
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Marks a toolbar/filter button toggled-on (`Secondary` / `Ghost`).
+    #[must_use]
+    pub const fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
         self
     }
 
@@ -407,23 +426,32 @@ impl ButtonProps {
     }
 }
 
-fn build_button_content(theme: &SkraTheme, props: &ButtonProps, fg: Hsla) -> gpui_kit::Div {
-    let is_icon_only = props.label.is_none();
+#[derive(Clone)]
+struct ButtonContentSpec {
+    label: Option<SharedString>,
+    leading_icon: Option<UiIcon>,
+    trailing_icon: Option<UiIcon>,
+    variant: ButtonVariant,
+    size: ControlSize,
+}
+
+fn build_button_content(theme: &SkraTheme, spec: &ButtonContentSpec, fg: Hsla) -> gpui_kit::Div {
+    let is_icon_only = spec.label.is_none();
     let pad_l = if is_icon_only {
         px(0.0)
-    } else if props.leading_icon.is_some() {
-        theme.scaled(props.size.pad_x_px() - 3.0)
+    } else if spec.leading_icon.is_some() {
+        theme.scaled(spec.size.pad_x_px() - 3.0)
     } else {
-        theme.scaled(props.size.pad_x_px())
+        theme.scaled(spec.size.pad_x_px())
     };
     let pad_r = if is_icon_only {
         px(0.0)
-    } else if props.trailing_icon.is_some() {
-        theme.scaled(props.size.pad_x_px() - 3.0)
+    } else if spec.trailing_icon.is_some() {
+        theme.scaled(spec.size.pad_x_px() - 3.0)
     } else {
-        theme.scaled(props.size.pad_x_px())
+        theme.scaled(spec.size.pad_x_px())
     };
-    let weight = match props.variant {
+    let weight = match spec.variant {
         ButtonVariant::Primary | ButtonVariant::Destructive => FontWeight::SEMIBOLD,
         ButtonVariant::Secondary | ButtonVariant::Ghost => FontWeight::MEDIUM,
     };
@@ -431,45 +459,74 @@ fn build_button_content(theme: &SkraTheme, props: &ButtonProps, fg: Hsla) -> gpu
     let mut content = h_flex()
         .items_center()
         .justify_center()
-        .gap(theme.scaled(props.size.gap_px()))
+        .gap(theme.scaled(spec.size.gap_px()))
         .h_full()
         .pl(pad_l)
         .pr(pad_r);
-    let icon_sz = theme.scaled(props.size.icon_px());
+    let icon_sz = theme.scaled(spec.size.icon_px());
     let icon_stroke = IconStroke::for_font_weight(weight);
-    if let Some(icon) = props.leading_icon {
+    if let Some(icon) = spec.leading_icon {
         content = content.child(render_icon(icon, icon_sz, icon_stroke, fg));
     }
-    if let Some(label) = &props.label {
+    if let Some(label) = &spec.label {
         content = content.child(
             div()
-                .text_size(theme.scaled(props.size.font_size_px()))
+                .text_size(theme.scaled(spec.size.font_size_px()))
                 .font_weight(weight)
                 .text_color(fg)
                 .child(label.clone()),
         );
     }
-    if let Some(icon) = props.trailing_icon {
+    if let Some(icon) = spec.trailing_icon {
         content = content.child(render_icon(icon, icon_sz, icon_stroke, fg));
     }
     content
 }
 
-#[derive(Clone, Copy)]
-struct AnimatedSurfaceSpec {
-    base_style: SquircleStyle,
-    idle_bg: Hsla,
-    hover_bg: Hsla,
-    press_bg: Hsla,
-    hover_target: f32,
-    press_target: f32,
-    squash_target: f32,
-    stretch_x: f32,
-    squash_y: f32,
+fn build_animated_button_content(
+    theme: &SkraTheme,
+    id_key: &str,
+    spec: ButtonContentSpec,
+    idle_fg: Hsla,
+    active_fg: Hsla,
+    fg_target: f32,
     playback: SpringPlayback,
+) -> AnyElement {
+    if idle_fg == active_fg {
+        return build_button_content(theme, &spec, active_fg).into_any_element();
+    }
+    let theme_cl = theme.clone();
+    div()
+        .h_full()
+        .with_spring(
+            SharedString::from(format!("{id_key}-fg")),
+            SpringAnimation::new(effects_transition())
+                .to(fg_target)
+                .with_epsilon(0.005)
+                .playback(playback),
+            move |el, fg_t: f32| {
+                let fg = lerp_rgba(idle_fg, active_fg, fg_t.clamp(0.0, 1.0));
+                el.child(build_button_content(&theme_cl, &spec, fg))
+            },
+        )
+        .into_any_element()
 }
 
-fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement {
+#[derive(Clone, Copy)]
+pub(super) struct AnimatedSurfaceSpec {
+    pub base_style: SquircleStyle,
+    pub idle_bg: Hsla,
+    pub hover_bg: Hsla,
+    pub press_bg: Hsla,
+    pub hover_target: f32,
+    pub press_target: f32,
+    pub squash_target: f32,
+    pub stretch_x: f32,
+    pub squash_y: f32,
+    pub playback: SpringPlayback,
+}
+
+pub(super) fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement {
     let hover_id = SharedString::from(format!("{id_key}-bg-h"));
     let press_id = SharedString::from(format!("{id_key}-bg-p"));
     let squash_id = SharedString::from(format!("{id_key}-sq"));
@@ -481,7 +538,7 @@ fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement
         .size_full()
         .with_spring(
             hover_id,
-            SpringAnimation::new(button_color_spring())
+            SpringAnimation::new(effects_transition())
                 .to(spec.hover_target)
                 .with_epsilon(0.005)
                 .playback(spec.playback),
@@ -492,7 +549,7 @@ fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement
                 el.child(
                     div().absolute().inset_0().size_full().with_spring(
                         p_id,
-                        SpringAnimation::new(button_color_spring())
+                        SpringAnimation::new(effects_transition())
                             .to(spec.press_target)
                             .with_epsilon(0.005)
                             .playback(spec.playback),
@@ -538,6 +595,78 @@ fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement
         .into_any_element()
 }
 
+fn resolve_surface_spec(
+    theme: &SkraTheme,
+    props: &ButtonProps,
+    state: &ButtonInteractionState,
+    playback: SpringPlayback,
+) -> (AnimatedSurfaceSpec, Hsla, Hsla) {
+    let interactive = !props.disabled;
+    let hovered = interactive && state.hovered.get();
+    let pressed = interactive && state.pressed.get();
+    let press_visual = pressed || (interactive && state.squash_active.get());
+
+    let query = |interaction: ButtonInteraction, selected: bool| ButtonColorQuery {
+        variant: props.variant,
+        interaction: if props.disabled {
+            ButtonInteraction::Disabled
+        } else {
+            interaction
+        },
+        selected,
+    };
+    let idle_c = resolve_button_colors(theme, query(ButtonInteraction::Idle, props.selected));
+    let hover_c = resolve_button_colors(theme, query(ButtonInteraction::Hovered, props.selected));
+    let press_c = resolve_button_colors(theme, query(ButtonInteraction::Pressed, props.selected));
+    let active_inter = if press_visual {
+        ButtonInteraction::Pressed
+    } else if hovered {
+        ButtonInteraction::Hovered
+    } else {
+        ButtonInteraction::Idle
+    };
+    let active_c = resolve_button_colors(theme, query(active_inter, props.selected));
+    let base_fg = resolve_button_colors(theme, query(ButtonInteraction::Idle, false)).fg;
+    let bright_fg = resolve_button_colors(theme, query(ButtonInteraction::Hovered, false)).fg;
+
+    let mut base_style = SquircleStyle::filled(theme.scaled(props.size.radius_px()), idle_c.bg);
+    if let Some((bc, bw)) = active_c.border {
+        base_style = base_style.with_border(bc, px(bw));
+    }
+    let use_squash =
+        props.label.is_some() && interactive && !theme.is_high_contrast && !theme.reduced_motion;
+    let keyboard_uniform_press = pressed && !state.squash_active.get();
+    if (!use_squash || keyboard_uniform_press)
+        && pressed
+        && !theme.is_high_contrast
+        && !theme.reduced_motion
+    {
+        base_style = base_style.with_inset(px(0.6));
+    }
+    let mult = size_squash_multiplier(props.size);
+    let spec = AnimatedSurfaceSpec {
+        base_style,
+        idle_bg: idle_c.bg,
+        hover_bg: hover_c.bg,
+        press_bg: press_c.bg,
+        hover_target: if hovered { 1.0 } else { 0.0 },
+        press_target: if press_visual { 1.0 } else { 0.0 },
+        squash_target: if state.squash_active.get() { 1.0 } else { 0.0 },
+        stretch_x: if use_squash {
+            f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult))
+        } else {
+            0.0
+        },
+        squash_y: if use_squash {
+            f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult))
+        } else {
+            0.0
+        },
+        playback,
+    };
+    (spec, base_fg, bright_fg)
+}
+
 /// Renders a cohesive Skra desktop button with GPU super-ellipse background, smooth hover/press
 /// color transitions, zero-reflow squash-and-stretch physics on mouse-clicked labeled buttons,
 /// and keyboard `focus_visible` concentric ring.
@@ -551,79 +680,32 @@ pub fn skra_button(
     if props.disabled {
         state.reset();
     }
-    let hovered = !props.disabled && state.hovered.get();
-    let pressed = !props.disabled && state.pressed.get();
-    let press_visual = pressed || (!props.disabled && state.squash_active.get());
-
-    let idle_c = resolve_button_colors(theme, props.variant, false, false, props.disabled);
-    let hover_c = resolve_button_colors(theme, props.variant, true, false, props.disabled);
-    let press_c = resolve_button_colors(theme, props.variant, hovered, true, props.disabled);
-    let active_c =
-        resolve_button_colors(theme, props.variant, hovered, press_visual, props.disabled);
-
-    let r_px = props.size.radius_px();
-    let h = theme.scaled(props.size.height_px());
-
-    let mut base_style = SquircleStyle::filled(theme.scaled(r_px), idle_c.bg);
-    if let Some((bc, bw)) = active_c.border {
-        base_style = base_style.with_border(bc, px(bw));
-    }
-
-    // Squash & Stretch is enabled by default for mouse-pressed labeled buttons under full motion.
-    // Icon-only buttons, keyboard activations (`Enter`/`Space`), High Contrast, and Reduced Motion
-    // strictly use the calm uniform press inset so focus rings stay concentric and square icons
-    // never warp awkwardly.
-    let use_squash = props.label.is_some()
-        && !props.disabled
-        && !theme.is_high_contrast
-        && !theme.reduced_motion;
-    let keyboard_uniform_press = pressed && !state.squash_active.get();
-    if (!use_squash || keyboard_uniform_press)
-        && pressed
-        && !theme.is_high_contrast
-        && !theme.reduced_motion
-    {
-        base_style = base_style.with_inset(px(0.6));
-    }
-
-    let show_focus_ring = !props.disabled
-        && props
-            .focus_handle
-            .as_ref()
-            .is_some_and(|fh| is_focus_visible(fh, window));
-    let content = build_button_content(theme, &props, active_c.fg);
-
-    let mult = size_squash_multiplier(props.size);
+    let interactive = !props.disabled;
     let playback = if props.disabled || theme.reduced_motion || theme.is_high_contrast {
         SpringPlayback::Completed
     } else {
         SpringPlayback::Running
     };
+    let (surface_spec, base_fg, bright_fg) = resolve_surface_spec(theme, &props, state, playback);
+    let fg_active =
+        surface_spec.hover_target > 0.5 || surface_spec.press_target > 0.5 || props.selected;
     let id_key = format!("{:?}", props.id);
-    let bg_layer = build_animated_surface(
+    let content_el = build_animated_button_content(
+        theme,
         &id_key,
-        AnimatedSurfaceSpec {
-            base_style,
-            idle_bg: idle_c.bg,
-            hover_bg: hover_c.bg,
-            press_bg: press_c.bg,
-            hover_target: if hovered { 1.0 } else { 0.0 },
-            press_target: if press_visual { 1.0 } else { 0.0 },
-            squash_target: if state.squash_active.get() { 1.0 } else { 0.0 },
-            stretch_x: if use_squash {
-                f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult))
-            } else {
-                0.0
-            },
-            squash_y: if use_squash {
-                f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult))
-            } else {
-                0.0
-            },
-            playback,
+        ButtonContentSpec {
+            label: props.label.clone(),
+            leading_icon: props.leading_icon,
+            trailing_icon: props.trailing_icon,
+            variant: props.variant,
+            size: props.size,
         },
+        base_fg,
+        bright_fg,
+        if fg_active { 1.0 } else { 0.0 },
+        playback,
     );
-
+    let h = theme.scaled(props.size.height_px());
     let mut root = div()
         .id(props.id)
         .relative()
@@ -631,23 +713,31 @@ pub fn skra_button(
         .flex()
         .items_center()
         .justify_center()
-        .child(bg_layer)
-        .child(content);
+        .child(build_animated_surface(&id_key, surface_spec))
+        .child(content_el);
 
-    if props.label.is_none() {
+    if props.width == ButtonWidth::Full {
+        root = root.w_full();
+    } else if props.label.is_none() {
         root = root.w(h);
     }
+    let show_focus_ring = !props.disabled
+        && props
+            .focus_handle
+            .as_ref()
+            .is_some_and(|fh| is_focus_visible(fh, window));
     if show_focus_ring {
         let on_inv = matches!(
             props.variant,
             ButtonVariant::Primary | ButtonVariant::Destructive
         );
-        root = root.child(focus_ring_overlay(theme, r_px, on_inv));
+        root = root.child(focus_ring_overlay(theme, props.size.radius_px(), on_inv));
     }
     if let Some(handle) = props.focus_handle {
         root = root.track_focus(&handle.tab_stop(!props.disabled));
     }
-    if !props.disabled {
+    if interactive {
+        let use_squash = surface_spec.stretch_x > 0.0 || surface_spec.squash_y > 0.0;
         root = attach_button_pointer(root, state, use_squash, on_click);
     }
     root.test_support()
@@ -746,220 +836,4 @@ fn release_squash_with_tap_impulse(
             });
         })
         .detach();
-}
-
-/// Configuration for [`close_button`].
-pub struct CloseButtonProps {
-    /// Stable GPUI element ID.
-    pub id: ElementId,
-    /// `Ghost` or `Soft` visual style.
-    pub variant: CloseButtonVariant,
-    /// `Sm` (`22 px`) or `Md` (`28 px`) size.
-    pub size: CloseButtonSize,
-    /// Optional keyboard [`FocusHandle`].
-    pub focus_handle: Option<FocusHandle>,
-}
-
-impl CloseButtonProps {
-    /// Creates [`CloseButtonProps`] with explicit ID, variant, and size.
-    #[must_use]
-    pub fn new(
-        id: impl Into<ElementId>,
-        variant: CloseButtonVariant,
-        size: CloseButtonSize,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            variant,
-            size,
-            focus_handle: None,
-        }
-    }
-
-    /// Attaches a keyboard [`FocusHandle`].
-    #[must_use]
-    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
-        self.focus_handle = Some(handle);
-        self
-    }
-}
-
-#[must_use]
-fn resolve_close_colors(
-    theme: &SkraTheme,
-    variant: CloseButtonVariant,
-    hovered: bool,
-    pressed: bool,
-) -> (Hsla, Hsla) {
-    let p = theme.palette;
-    let hc = theme.is_high_contrast;
-    let bg = match (variant, theme.is_dark, hc) {
-        (_, _, true) => {
-            if hovered || pressed {
-                p.surface_container_highest
-            } else {
-                p.surface_container
-            }
-        }
-        (CloseButtonVariant::Ghost, true, false) => hsla(
-            0.0,
-            0.0,
-            1.0,
-            if pressed {
-                0.14
-            } else if hovered {
-                0.085
-            } else {
-                0.0
-            },
-        ),
-        (CloseButtonVariant::Ghost, false, false) => hsla(
-            0.0,
-            0.0,
-            0.0,
-            if pressed {
-                0.11
-            } else if hovered {
-                0.065
-            } else {
-                0.0
-            },
-        ),
-        (CloseButtonVariant::Soft, true, false) => hsla(
-            0.0,
-            0.0,
-            1.0,
-            if pressed {
-                0.18
-            } else if hovered {
-                0.135
-            } else {
-                0.085
-            },
-        ),
-        (CloseButtonVariant::Soft, false, false) => hsla(
-            0.0,
-            0.0,
-            0.0,
-            if pressed {
-                0.15
-            } else if hovered {
-                0.105
-            } else {
-                0.060
-            },
-        ),
-    };
-    let fg = if hovered || pressed || hc {
-        p.on_surface
-    } else if variant == CloseButtonVariant::Ghost {
-        scale_alpha(p.on_surface_variant, 0.88)
-    } else {
-        p.on_surface_variant
-    };
-    (bg, fg)
-}
-
-/// Renders Skra's refined squircle `CloseButton` (`Ghost` or `Soft`, `Sm` or `Md`).
-pub fn close_button(
-    theme: &SkraTheme,
-    props: CloseButtonProps,
-    state: &ButtonInteractionState,
-    window: &Window,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hovered = state.hovered.get();
-    let pressed = state.pressed.get();
-    let (idle_bg, _) = resolve_close_colors(theme, props.variant, false, false);
-    let (hover_bg, _) = resolve_close_colors(theme, props.variant, true, false);
-    let (press_bg, _) = resolve_close_colors(theme, props.variant, hovered, true);
-    let (_, fg) = resolve_close_colors(theme, props.variant, hovered, pressed);
-
-    let box_sz = theme.scaled(props.size.box_px());
-    let r_px = props.size.radius_px();
-    let close_exp = 3.4_f32;
-    let mut base_style =
-        SquircleStyle::filled(theme.scaled(r_px), idle_bg).with_exponent(close_exp);
-    if theme.is_high_contrast {
-        base_style = base_style.with_border(theme.palette.outline, px(1.0));
-    }
-    if pressed && !theme.is_high_contrast && !theme.reduced_motion {
-        base_style = base_style.with_inset(px(0.5));
-    }
-
-    let show_focus = props
-        .focus_handle
-        .as_ref()
-        .is_some_and(|fh| is_focus_visible(fh, window));
-
-    let playback = if theme.reduced_motion || theme.is_high_contrast {
-        SpringPlayback::Completed
-    } else {
-        SpringPlayback::Running
-    };
-    let id_key = format!("{:?}", props.id);
-    let bg_layer = build_animated_surface(
-        &id_key,
-        AnimatedSurfaceSpec {
-            base_style,
-            idle_bg,
-            hover_bg,
-            press_bg,
-            hover_target: if hovered { 1.0 } else { 0.0 },
-            press_target: if pressed { 1.0 } else { 0.0 },
-            squash_target: 0.0,
-            stretch_x: 0.0,
-            squash_y: 0.0,
-            playback,
-        },
-    );
-
-    let hov = Rc::clone(&state.hovered);
-    let prs_d = Rc::clone(&state.pressed);
-    let prs_u = Rc::clone(&state.pressed);
-    let prs_o = Rc::clone(&state.pressed);
-
-    let mut el = div()
-        .id(props.id)
-        .relative()
-        .w(box_sz)
-        .h(box_sz)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(bg_layer)
-        .child(render_icon(
-            UiIcon::Close,
-            theme.scaled(props.size.glyph_px()),
-            props.size.stroke(),
-            fg,
-        ))
-        .on_hover(move |is_hov, window, _cx| {
-            hov.set(*is_hov);
-            window.refresh();
-        })
-        .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
-            prs_d.set(true);
-            window.refresh();
-        })
-        .on_mouse_up(MouseButton::Left, move |_ev, window, _cx| {
-            prs_u.set(false);
-            window.refresh();
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
-            prs_o.set(false);
-            window.refresh();
-        })
-        .on_click(on_click);
-
-    if show_focus {
-        el = el.child(focus_ring_overlay_custom(
-            theme, r_px, close_exp, 2.0, false,
-        ));
-    }
-    if let Some(fh) = props.focus_handle {
-        el = el.track_focus(&fh.tab_stop(true));
-    }
-    el.test_support()
 }

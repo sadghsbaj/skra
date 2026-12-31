@@ -6,11 +6,13 @@
 
 pub mod button;
 pub mod checkbox;
+pub mod close_button;
 pub mod input;
 pub mod kbd;
 pub mod menu;
 pub mod segmented;
 pub mod slider;
+pub mod spinner;
 pub mod switch;
 pub mod toast;
 pub mod tooltip;

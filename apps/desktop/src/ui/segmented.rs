@@ -15,13 +15,13 @@ use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnimationExt as _, App, Bounds, ElementId, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Pixels, SharedString, SpringAnimation,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
+    SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 
 use crate::theme::SkraTheme;
-use crate::theme::motion::spatial_control;
+use crate::theme::motion::{effects_transition, spatial_control};
 use crate::theme::squircle::{
-    DEFAULT_SQUIRCLE_EXPONENT, ShadowElevation, SquircleStyle, scale_alpha, squircle_box,
+    DEFAULT_SQUIRCLE_EXPONENT, ShadowElevation, SquircleStyle, lerp_rgba, scale_alpha, squircle_box,
 };
 use crate::ui::{focus_ring_overlay_custom, is_focus_visible};
 
@@ -220,20 +220,31 @@ fn build_segmented_row(
 ) -> gpui_kit::Div {
     let p = theme.palette;
     let hovered_now = *measure.hovered_idx.borrow();
+    let fx_playback = if theme.reduced_motion || theme.is_high_contrast {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
     let mut row = h_flex().relative().h_full().items_center();
 
     for (idx, item) in props.items.iter().enumerate() {
         let active = idx == props.selected;
         let hovered = hovered_now == Some(idx) && !item.disabled;
-        let fg = if item.disabled {
-            scale_alpha(p.on_surface_variant, 0.42)
+        let fg_target: f32 = if item.disabled {
+            0.0
         } else if active {
-            p.on_surface
+            1.0
         } else if hovered {
-            scale_alpha(p.on_surface, 0.80)
+            0.55
+        } else {
+            0.0
+        };
+        let base_fg = if item.disabled {
+            scale_alpha(p.on_surface_variant, 0.42)
         } else {
             p.on_surface_variant
         };
+        let active_fg = p.on_surface;
 
         let mut cell = if active && !has_measured {
             let mut fallback_pill = squircle_box(pill_style);
@@ -262,7 +273,6 @@ fn build_segmented_row(
         .justify_center()
         .text_size(theme.scaled(props.size.font_px()))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
         .child(item.label.clone());
 
         if !item.disabled {
@@ -283,7 +293,15 @@ fn build_segmented_row(
                     cb(idx, window, cx);
                 });
         }
-        row = row.child(cell);
+        let animated_cell = cell.with_spring(
+            SharedString::from(format!("{}-seg-fg-{idx}", props.id_prefix)),
+            SpringAnimation::new(effects_transition())
+                .to(fg_target)
+                .with_epsilon(0.005)
+                .playback(fx_playback),
+            move |el, t: f32| el.text_color(lerp_rgba(base_fg, active_fg, t.clamp(0.0, 1.0))),
+        );
+        row = row.child(animated_cell);
     }
 
     let bounds_sink = Rc::clone(&measure.item_bounds);

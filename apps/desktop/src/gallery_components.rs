@@ -21,9 +21,18 @@ use crate::ui::segmented::{
     SegmentedItem, SegmentedMeasureState, SegmentedProps, SegmentedSize, segmented_control,
 };
 use crate::ui::slider::{SliderProps, SliderRange, SliderUiState, slider};
+use crate::ui::spinner::{SpinnerProps, SpinnerSize, SpinnerVariant, spinner};
 use crate::ui::switch::{SwitchProps, SwitchUiState, switch};
 use crate::ui::toast::{ToastAction, ToastHost, ToastSeverity, ToastSpec};
 use crate::ui::tooltip::{TooltipController, TooltipSide};
+
+/// Interactive state for the Buttons tab toggle showcase.
+pub struct ButtonLabDemoState {
+    pub filter_selected: bool,
+    pub pinned_selected: bool,
+    pub states: [ButtonInteractionState; 2],
+    pub focuses: [FocusHandle; 2],
+}
 
 /// Self-contained interactive demo state for all M5.1b UI primitives in the Design Lab.
 pub struct LabComponentsState {
@@ -38,6 +47,7 @@ pub struct LabComponentsState {
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
     pub btn_focuses: [FocusHandle; 13],
+    pub btn_demo: ButtonLabDemoState,
 
     // Controls tab
     pub demo_seg_idx: usize,
@@ -116,6 +126,12 @@ impl LabComponentsState {
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            btn_demo: ButtonLabDemoState {
+                filter_selected: true,
+                pinned_selected: false,
+                states: core::array::from_fn(|_| ButtonInteractionState::new()),
+                focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            },
             demo_seg_idx: 0,
             demo_seg_sm_idx: 1,
             demo_seg_measure: SegmentedMeasureState::new(),
@@ -768,6 +784,12 @@ impl GalleryFoundationView {
             .child(
                 v_flex()
                     .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Loading Spinners"))
+                    .child(self.render_spinners_card()),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
                     .child(self.subheading("Tooltips (Warm Group)"))
                     .child(self.render_tooltips_card(window, cx)),
             )
@@ -783,6 +805,59 @@ impl GalleryFoundationView {
                     .child(self.subheading("Shortcuts (Kbd)"))
                     .child(self.render_kbd_card()),
             )
+    }
+
+    fn render_spinners_card(&self) -> Div {
+        let p = self.theme.palette;
+        let mut grid = h_flex().w_full().flex_wrap().gap(self.theme.scaled(16.0));
+        for variant in SpinnerVariant::ALL {
+            let id_base = match variant {
+                SpinnerVariant::Comet => "comet",
+                SpinnerVariant::BreathingArc => "breathing",
+                SpinnerVariant::Petal => "petal",
+                SpinnerVariant::Orbit => "orbit",
+            };
+            let tile = v_flex()
+                .flex_1()
+                .min_w(self.theme.scaled(168.0))
+                .gap(self.theme.scaled(14.0))
+                .p(self.theme.scaled(16.0))
+                .child(
+                    div()
+                        .text_size(self.theme.scaled(14.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.on_surface)
+                        .child(variant.label()),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(self.theme.scaled(20.0))
+                        .child(spinner(
+                            &self.theme,
+                            &SpinnerProps::new(format!("lab-spin-{id_base}-sm"))
+                                .variant(variant)
+                                .size(SpinnerSize::Sm),
+                        ))
+                        .child(spinner(
+                            &self.theme,
+                            &SpinnerProps::new(format!("lab-spin-{id_base}-md"))
+                                .variant(variant)
+                                .size(SpinnerSize::Md),
+                        ))
+                        .child(spinner(
+                            &self.theme,
+                            &SpinnerProps::new(format!("lab-spin-{id_base}-lg"))
+                                .variant(variant)
+                                .size(SpinnerSize::Lg),
+                        )),
+                );
+            grid = grid.child(self.level2_surface(14.0).flex_1().child(tile));
+        }
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(20.0))
+            .child(grid)
     }
 
     fn render_kbd_card(&self) -> Div {

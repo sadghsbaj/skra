@@ -14,11 +14,12 @@ use gpui_kit::component::h_flex;
 use gpui_kit::{
     AnimationExt as _, AnimationPhase, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
-    SpringAnimation, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgb,
+    SpringAnimation, SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, div,
+    hsla, px, rgb,
 };
 
 use crate::theme::SkraTheme;
-use crate::theme::motion::spatial_control;
+use crate::theme::motion::{effects_transition, spatial_control};
 use crate::theme::squircle::{
     ShadowElevation, SquircleStyle, lerp_rgba, scale_alpha, squircle_box,
 };
@@ -56,18 +57,22 @@ enum SwitchInteraction {
     Pressed,
 }
 
-impl SwitchInteraction {
-    const fn resolve(disabled: bool, hovered: bool, pressed: bool) -> Self {
-        if disabled {
-            Self::Disabled
-        } else if pressed {
-            Self::Pressed
-        } else if hovered {
-            Self::Hovered
-        } else {
-            Self::Idle
-        }
-    }
+#[must_use]
+fn resolve_switch_triad(
+    theme: &SkraTheme,
+    checked: bool,
+    disabled: bool,
+) -> (SwitchPalette, SwitchPalette, SwitchPalette) {
+    let base = if disabled {
+        SwitchInteraction::Disabled
+    } else {
+        SwitchInteraction::Idle
+    };
+    (
+        resolve_switch_palette(theme, checked, base),
+        resolve_switch_palette(theme, checked, SwitchInteraction::Hovered),
+        resolve_switch_palette(theme, checked, SwitchInteraction::Pressed),
+    )
 }
 
 #[must_use]
@@ -176,19 +181,24 @@ fn build_switch_track(
     pressed: bool,
     window: &Window,
 ) -> gpui_kit::Div {
-    let interaction = SwitchInteraction::resolve(props.disabled, hovered, pressed);
-    let off_pal = resolve_switch_palette(theme, false, interaction);
-    let on_pal = resolve_switch_palette(theme, true, interaction);
+    let (off_idle, off_hover, off_press) = resolve_switch_triad(theme, false, props.disabled);
+    let (on_idle, on_hover, on_press) = resolve_switch_triad(theme, true, props.disabled);
     let show_focus = !props.disabled
         && props
             .focus_handle
             .as_ref()
             .is_some_and(|fh| is_focus_visible(fh, window));
-
+    let fx_playback = if props.disabled || theme.reduced_motion || theme.is_high_contrast {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
     let theme_copy = theme.clone();
     let checked = props.checked;
     let state_id = SharedString::from(format!("{}-phase", props.id));
     let press_id = SharedString::from(format!("{}-press", props.id));
+    let hover_id = SharedString::from(format!("{}-hover", props.id));
+    let hover_target: f32 = if hovered { 1.0 } else { 0.0 };
 
     let animated = div()
         .relative()
@@ -203,6 +213,7 @@ fn build_switch_track(
             move |el, phase: AnimationPhase| {
                 let t_inner = theme_copy.clone();
                 let pid = press_id.clone();
+                let hid = hover_id.clone();
                 el.child(
                     div().size_full().with_spring(
                         pid,
@@ -210,13 +221,35 @@ fn build_switch_track(
                             .to(pressed)
                             .with_epsilon(0.005),
                         move |inner, press_phase: AnimationPhase| {
-                            inner.child(paint_switch_frame(
-                                &t_inner,
-                                off_pal,
-                                on_pal,
-                                phase.0,
-                                press_phase.0.clamp(0.0, 1.0),
-                            ))
+                            let t_h = t_inner.clone();
+                            let p_t = press_phase.0.clamp(0.0, 1.0);
+                            inner.child(
+                                div().size_full().with_spring(
+                                    hid.clone(),
+                                    SpringAnimation::new(effects_transition())
+                                        .to(hover_target)
+                                        .with_epsilon(0.005)
+                                        .playback(fx_playback),
+                                    move |h_el, h_v: f32| {
+                                        let h_t = h_v.clamp(0.0, 1.0);
+                                        let mut off_p = off_idle;
+                                        off_p.track_bg = lerp_rgba(
+                                            lerp_rgba(off_idle.track_bg, off_hover.track_bg, h_t),
+                                            off_press.track_bg,
+                                            p_t,
+                                        );
+                                        let mut on_p = on_idle;
+                                        on_p.track_bg = lerp_rgba(
+                                            lerp_rgba(on_idle.track_bg, on_hover.track_bg, h_t),
+                                            on_press.track_bg,
+                                            p_t,
+                                        );
+                                        h_el.child(paint_switch_frame(
+                                            &t_h, off_p, on_p, phase.0, p_t,
+                                        ))
+                                    },
+                                ),
+                            )
                         },
                     ),
                 )

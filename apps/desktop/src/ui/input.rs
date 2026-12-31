@@ -12,14 +12,17 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    Animation, AnimationExt as _, App, ElementId, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
+    Animation, AnimationExt as _, AnyElement, App, ElementId, Entity, Focusable as _, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
+    SpringAnimation, SpringPlayback, StatefulInteractiveElement as _, Styled as _, Window, div,
+    hsla, px,
 };
 
 use crate::theme::SkraTheme;
-use crate::theme::motion::{validation_feedback_duration, validation_pulse_alpha};
-use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
+use crate::theme::motion::{
+    effects_transition, validation_feedback_duration, validation_pulse_alpha,
+};
+use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
 use crate::ui::button::{
     ButtonInteractionState, CloseButtonProps, CloseButtonSize, CloseButtonVariant, close_button,
 };
@@ -100,19 +103,25 @@ impl TextInputProps {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InputSurfaceColors {
+    bg: Hsla,
+    border_color: Hsla,
+    border_width: f32,
+}
+
 #[must_use]
-fn resolve_input_surface(
+fn resolve_input_colors(
     theme: &SkraTheme,
     variant: InputVariant,
     focused: bool,
     hovered: bool,
     has_error: bool,
     dim: f32,
-    r_px: f32,
-) -> SquircleStyle {
+) -> InputSurfaceColors {
     let p = theme.palette;
     let dark = theme.is_dark;
-    let (bg, border) = if theme.is_high_contrast {
+    let (bg, border_color, border_width) = if theme.is_high_contrast {
         let bc = if has_error {
             p.error
         } else if focused || hovered {
@@ -120,10 +129,7 @@ fn resolve_input_surface(
         } else {
             p.outline
         };
-        (
-            p.surface,
-            Some((bc, if focused || has_error { 2.0 } else { 1.5 })),
-        )
+        (p.surface, bc, if focused || has_error { 2.0 } else { 1.5 })
     } else if has_error {
         let fill = if dark {
             hsla(0.0, 0.0, 1.0, if focused { 0.088 } else { 0.062 })
@@ -132,32 +138,115 @@ fn resolve_input_surface(
         } else {
             hsla(0.0, 0.0, 0.0, 0.052)
         };
-        (fill, Some((p.error, 1.5)))
+        (fill, p.error, 1.5)
     } else if focused {
         if dark {
             (
                 hsla(0.0, 0.0, 1.0, 0.088),
-                Some((scale_alpha(p.primary, 0.82), 1.5)),
+                scale_alpha(p.primary, 0.82),
+                1.5,
             )
         } else {
-            (p.surface_bright, Some((scale_alpha(p.primary, 0.78), 1.5)))
+            (p.surface_bright, scale_alpha(p.primary, 0.78), 1.5)
         }
     } else if dark {
         let bg = hsla(0.0, 0.0, 1.0, if hovered { 0.085 } else { 0.062 });
-        let border = (variant == InputVariant::Outlined)
-            .then_some((hsla(0.0, 0.0, 1.0, if hovered { 0.16 } else { 0.10 }), 1.0));
-        (bg, border)
+        let (bc, bw) = if variant == InputVariant::Outlined {
+            (hsla(0.0, 0.0, 1.0, if hovered { 0.16 } else { 0.10 }), 1.0)
+        } else {
+            (hsla(0.0, 0.0, 1.0, 0.0), 1.5)
+        };
+        (bg, bc, bw)
     } else {
         let bg = hsla(0.0, 0.0, 0.0, if hovered { 0.072 } else { 0.052 });
-        let border = (variant == InputVariant::Outlined)
-            .then_some((hsla(0.0, 0.0, 0.0, if hovered { 0.16 } else { 0.10 }), 1.0));
-        (bg, border)
+        let (bc, bw) = if variant == InputVariant::Outlined {
+            (hsla(0.0, 0.0, 0.0, if hovered { 0.16 } else { 0.10 }), 1.0)
+        } else {
+            (hsla(0.0, 0.0, 0.0, 0.0), 1.5)
+        };
+        (bg, bc, bw)
     };
-    let mut style = SquircleStyle::filled(theme.scaled(r_px), scale_alpha(bg, dim));
-    if let Some((bc, bw)) = border {
-        style = style.with_border(scale_alpha(bc, dim), px(bw));
+    InputSurfaceColors {
+        bg: scale_alpha(bg, dim),
+        border_color: scale_alpha(border_color, dim),
+        border_width,
     }
-    style
+}
+
+#[derive(Clone, Copy)]
+struct InputBackdropSpec {
+    idle: InputSurfaceColors,
+    hover: InputSurfaceColors,
+    focus: InputSurfaceColors,
+    hover_target: f32,
+    focus_target: f32,
+    radius: gpui_kit::Pixels,
+    halo_radius: gpui_kit::Pixels,
+    halo_offset: gpui_kit::Pixels,
+    halo_color: Hsla,
+    show_halo: bool,
+    playback: SpringPlayback,
+}
+
+fn build_animated_input_backdrop(id: &'static str, spec: InputBackdropSpec) -> AnyElement {
+    let hover_id = SharedString::from(format!("{id}-bg-h"));
+    let focus_id = SharedString::from(format!("{id}-bg-f"));
+    div()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .with_spring(
+            hover_id,
+            SpringAnimation::new(effects_transition())
+                .to(spec.hover_target)
+                .with_epsilon(0.005)
+                .playback(spec.playback),
+            move |el, h_t: f32| {
+                let h = h_t.clamp(0.0, 1.0);
+                let fill_h = lerp_rgba(spec.idle.bg, spec.hover.bg, h);
+                let stroke_h = lerp_rgba(spec.idle.border_color, spec.hover.border_color, h);
+                let width_h =
+                    spec.idle.border_width + (spec.hover.border_width - spec.idle.border_width) * h;
+                el.child(
+                    div().absolute().inset_0().size_full().with_spring(
+                        focus_id.clone(),
+                        SpringAnimation::new(effects_transition())
+                            .to(spec.focus_target)
+                            .with_epsilon(0.005)
+                            .playback(spec.playback),
+                        move |inner, f_t: f32| {
+                            let f = f_t.clamp(0.0, 1.0);
+                            let fill = lerp_rgba(fill_h, spec.focus.bg, f);
+                            let stroke = lerp_rgba(stroke_h, spec.focus.border_color, f);
+                            let width = width_h + (spec.focus.border_width - width_h) * f;
+                            let mut style = SquircleStyle::filled(spec.radius, fill);
+                            if stroke.a > 0.003 && width > 0.05 {
+                                style = style.with_border(stroke, px(width));
+                            }
+                            let mut out = inner
+                                .child(squircle_canvas(style).absolute().inset_0().size_full());
+                            if spec.show_halo && f > 0.01 {
+                                let off = spec.halo_offset;
+                                out = out.child(
+                                    squircle_canvas(SquircleStyle::outline(
+                                        spec.halo_radius,
+                                        scale_alpha(spec.halo_color, f),
+                                        px(3.0),
+                                    ))
+                                    .absolute()
+                                    .top(-off)
+                                    .bottom(-off)
+                                    .left(-off)
+                                    .right(-off),
+                                );
+                            }
+                            out
+                        },
+                    ),
+                )
+            },
+        )
+        .into_any_element()
 }
 
 fn build_error_pulse_halo(
@@ -198,21 +287,6 @@ fn build_error_pulse_halo(
                 }
             },
         )
-}
-
-fn build_focus_halo(theme: &SkraTheme, r_px: f32) -> impl IntoElement {
-    let halo_a = if theme.is_dark { 0.15 } else { 0.11 };
-    let off = theme.scaled(3.0);
-    squircle_canvas(SquircleStyle::outline(
-        theme.scaled(r_px + 3.0),
-        scale_alpha(theme.palette.primary, halo_a),
-        px(3.0),
-    ))
-    .absolute()
-    .top(-off)
-    .bottom(-off)
-    .left(-off)
-    .right(-off)
 }
 
 #[derive(Clone, Copy)]
@@ -284,6 +358,28 @@ fn build_input_inner_row(
     inner
 }
 
+fn attach_input_pointer(
+    field: gpui_kit::Stateful<gpui_kit::Div>,
+    ui_state: &TextInputUiState,
+    focus_handle: gpui_kit::FocusHandle,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hov = Rc::clone(&ui_state.hovered);
+    let fh_out = focus_handle.clone();
+    field
+        .on_hover(move |is_hov, window, _cx| {
+            hov.set(*is_hov);
+            window.refresh();
+        })
+        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+            focus_handle.focus(window, cx);
+        })
+        .on_mouse_down_out(move |_ev, window, cx| {
+            if fh_out.is_focused(window) {
+                window.blur(cx);
+            }
+        })
+}
+
 /// Renders Skra's recessed squircle `TextInput` around a caller-owned `Entity<InputState>`.
 pub fn skra_text_input(
     theme: &SkraTheme,
@@ -317,8 +413,27 @@ pub fn skra_text_input(
     } else {
         1.0
     };
-    let box_style =
-        resolve_input_surface(theme, props.variant, focused, hovered, has_error, dim, r_px);
+    let playback = if props.disabled || theme.reduced_motion || theme.is_high_contrast {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+    let backdrop = build_animated_input_backdrop(
+        props.id,
+        InputBackdropSpec {
+            idle: resolve_input_colors(theme, props.variant, false, false, has_error, dim),
+            hover: resolve_input_colors(theme, props.variant, false, true, has_error, dim),
+            focus: resolve_input_colors(theme, props.variant, true, hovered, has_error, dim),
+            hover_target: if hovered { 1.0 } else { 0.0 },
+            focus_target: if focused { 1.0 } else { 0.0 },
+            radius: theme.scaled(r_px),
+            halo_radius: theme.scaled(r_px + 3.0),
+            halo_offset: theme.scaled(3.0),
+            halo_color: scale_alpha(p.primary, if theme.is_dark { 0.15 } else { 0.11 }),
+            show_halo: !has_error && !theme.is_high_contrast,
+            playback,
+        },
+    );
     let show_clear = props.clearable && has_value && !props.disabled;
     if !show_clear {
         ui_state.clear_btn.reset();
@@ -343,12 +458,9 @@ pub fn skra_text_input(
         .relative()
         .w_full()
         .h(theme.scaled(h_px))
-        .child(squircle_canvas(box_style).absolute().inset_0().size_full())
+        .child(backdrop)
         .child(inner);
 
-    if focused && !has_error && !theme.is_high_contrast {
-        field = field.child(build_focus_halo(theme, r_px));
-    }
     if has_error && ui_state.pulse_epoch > 0 && !theme.reduced_motion && !theme.is_high_contrast {
         field = field.child(build_error_pulse_halo(
             theme,
@@ -358,22 +470,7 @@ pub fn skra_text_input(
         ));
     }
     if !props.disabled {
-        let hov = Rc::clone(&ui_state.hovered);
-        let fh = focus_handle;
-        let fh_out = fh.clone();
-        field = field
-            .on_hover(move |is_hov, window, _cx| {
-                hov.set(*is_hov);
-                window.refresh();
-            })
-            .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-                fh.focus(window, cx);
-            })
-            .on_mouse_down_out(move |_ev, window, cx| {
-                if fh_out.is_focused(window) {
-                    window.blur(cx);
-                }
-            });
+        field = attach_input_pointer(field, ui_state, focus_handle);
     }
 
     let mut wrapper = v_flex().w_full().gap(theme.scaled(6.0));

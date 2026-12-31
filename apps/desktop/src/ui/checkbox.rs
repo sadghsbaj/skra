@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use crate::theme::SkraTheme;
-use crate::theme::motion::{spatial_control, spatial_exit};
+use crate::theme::motion::{effects_transition, spatial_control, spatial_exit};
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
 use crate::ui::{focus_ring_overlay, inverted_surface_fill, is_focus_visible, rounded_stroke};
 
@@ -150,68 +150,42 @@ pub fn sample_checkbox_polyline(morph: f32, draw_t: f32) -> Option<Vec<(f32, f32
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CheckboxInteraction {
-    Disabled,
-    Idle,
-    Hovered,
-    Pressed,
-}
-
-impl CheckboxInteraction {
-    const fn resolve(disabled: bool, hovered: bool, pressed: bool) -> Self {
-        if disabled {
-            Self::Disabled
-        } else if pressed {
-            Self::Pressed
-        } else if hovered {
-            Self::Hovered
-        } else {
-            Self::Idle
-        }
-    }
-}
-
-fn paint_checkbox_box(
-    theme: &SkraTheme,
-    interaction: CheckboxInteraction,
+#[derive(Clone, Copy)]
+struct CheckboxPaintFrame {
+    disabled: bool,
     draw_t: f32,
     morph_t: f32,
-) -> gpui_kit::Div {
+    hover_t: f32,
+    press_t: f32,
+}
+
+fn paint_checkbox_box(theme: &SkraTheme, f: CheckboxPaintFrame) -> gpui_kit::Div {
     let p = theme.palette;
     let hc = theme.is_high_contrast;
     let dark = theme.is_dark;
-    let disabled = interaction == CheckboxInteraction::Disabled;
-    let hovered = interaction == CheckboxInteraction::Hovered;
-    let pressed = interaction == CheckboxInteraction::Pressed;
     let box_sz = theme.scaled(20.0);
     let r_px = 6.2_f32;
-    let dim = if disabled {
+    let dim = if f.disabled {
         if hc { 0.55 } else { 0.42 }
     } else {
         1.0
     };
 
-    let fill_t = (draw_t * 1.28).clamp(0.0, 1.0);
-    let on_bg = scale_alpha(inverted_surface_fill(theme, hovered, pressed), dim);
+    let fill_t = (f.draw_t * 1.28).clamp(0.0, 1.0);
+    let on_idle = scale_alpha(inverted_surface_fill(theme, false, false), dim);
+    let on_hover = scale_alpha(inverted_surface_fill(theme, true, false), dim);
+    let on_press = scale_alpha(inverted_surface_fill(theme, true, true), dim);
+    let on_bg = lerp_rgba(lerp_rgba(on_idle, on_hover, f.hover_t), on_press, f.press_t);
 
     // Borderless recessed surface matching Skra's Switch OFF track (High-Contrast keeps border).
     let off_bg = if hc {
         p.surface
     } else if dark {
-        let fill_a = match interaction {
-            CheckboxInteraction::Pressed => 0.27,
-            CheckboxInteraction::Hovered => 0.21,
-            CheckboxInteraction::Idle | CheckboxInteraction::Disabled => 0.14,
-        };
-        hsla(0.0, 0.0, 1.0, fill_a * dim)
+        let base_a = 0.14 + 0.07 * f.hover_t + 0.06 * f.press_t;
+        hsla(0.0, 0.0, 1.0, base_a * dim)
     } else {
-        let fill_a = match interaction {
-            CheckboxInteraction::Pressed => 0.24,
-            CheckboxInteraction::Hovered => 0.185,
-            CheckboxInteraction::Idle | CheckboxInteraction::Disabled => 0.13,
-        };
-        hsla(0.0, 0.0, 0.0, fill_a * dim)
+        let base_a = 0.13 + 0.055 * f.hover_t + 0.055 * f.press_t;
+        hsla(0.0, 0.0, 0.0, base_a * dim)
     };
 
     let bg = lerp_rgba(off_bg, on_bg, fill_t);
@@ -221,9 +195,11 @@ fn paint_checkbox_box(
         style = style.with_border(bc, px(1.5));
     }
 
-    let glyph_alpha = (draw_t * 1.65).clamp(0.0, 1.0);
+    let glyph_alpha = (f.draw_t * 1.65).clamp(0.0, 1.0);
     let glyph_color = scale_alpha(p.on_primary, dim * glyph_alpha);
     let stroke_w = f32::from(theme.scaled(2.45));
+    let draw_t = f.draw_t;
+    let morph_t = f.morph_t;
 
     div()
         .relative()
@@ -279,11 +255,65 @@ pub struct CheckboxProps {
     pub focus_handle: Option<FocusHandle>,
 }
 
+#[derive(Clone)]
+struct CheckboxFxSpec {
+    theme: SkraTheme,
+    hover_id: SharedString,
+    press_id: SharedString,
+    hover_target: f32,
+    press_target: f32,
+    disabled: bool,
+    playback: SpringPlayback,
+}
+
+fn build_checkbox_fx_layer(fx: &CheckboxFxSpec, draw_t: f32, morph_t: f32) -> gpui_kit::AnyElement {
+    let theme_h = fx.theme.clone();
+    let press_id = fx.press_id.clone();
+    let press_target = fx.press_target;
+    let disabled = fx.disabled;
+    let playback = fx.playback;
+    div()
+        .size_full()
+        .with_spring(
+            fx.hover_id.clone(),
+            SpringAnimation::new(effects_transition())
+                .to(fx.hover_target)
+                .with_epsilon(0.005)
+                .playback(playback),
+            move |h_el, h_v: f32| {
+                let theme_p = theme_h.clone();
+                h_el.child(
+                    div().size_full().with_spring(
+                        press_id.clone(),
+                        SpringAnimation::new(effects_transition())
+                            .to(press_target)
+                            .with_epsilon(0.005)
+                            .playback(playback),
+                        move |p_el, p_v: f32| {
+                            p_el.child(paint_checkbox_box(
+                                &theme_p,
+                                CheckboxPaintFrame {
+                                    disabled,
+                                    draw_t,
+                                    morph_t,
+                                    hover_t: h_v.clamp(0.0, 1.0),
+                                    press_t: p_v.clamp(0.0, 1.0),
+                                },
+                            ))
+                        },
+                    ),
+                )
+            },
+        )
+        .into_any_element()
+}
+
 fn build_animated_checkbox_box(
     theme: &SkraTheme,
     props: &CheckboxProps,
     ui_state: &CheckboxUiState,
-    interaction: CheckboxInteraction,
+    hovered: bool,
+    pressed: bool,
 ) -> gpui_kit::AnyElement {
     let draw_target: f32 = if props.state.is_filled() { 1.0 } else { 0.0 };
     let morph_target: f32 = match props.state {
@@ -297,7 +327,6 @@ fn build_animated_checkbox_box(
         }
         CheckboxState::Unchecked => ui_state.last_filled_morph.get(),
     };
-
     let draw_spring = if props.state.is_filled() {
         spatial_control()
     } else {
@@ -308,8 +337,20 @@ fn build_animated_checkbox_box(
     } else {
         SpringPlayback::Running
     };
+    let fx_spec = CheckboxFxSpec {
+        theme: theme.clone(),
+        hover_id: SharedString::from(format!("{}-hov", props.id)),
+        press_id: SharedString::from(format!("{}-prs", props.id)),
+        hover_target: if hovered { 1.0 } else { 0.0 },
+        press_target: if pressed { 1.0 } else { 0.0 },
+        disabled: props.disabled,
+        playback: if props.disabled || theme.reduced_motion || theme.is_high_contrast {
+            SpringPlayback::Completed
+        } else {
+            SpringPlayback::Running
+        },
+    };
     let snap_clear = Rc::clone(&ui_state.snap_morph);
-    let theme_copy = theme.clone();
     let draw_id = SharedString::from(format!("{}-draw", props.id));
     let morph_id = SharedString::from(format!("{}-morph", props.id));
 
@@ -322,8 +363,8 @@ fn build_animated_checkbox_box(
                 .to(draw_target)
                 .with_epsilon(0.01),
             move |el, draw_v: f32| {
-                let t_inner = theme_copy.clone();
-                let snap_inner = Rc::clone(&snap_clear);
+                let fx_m = fx_spec.clone();
+                let snap_m = Rc::clone(&snap_clear);
                 el.child(
                     div().size_full().with_spring(
                         morph_id.clone(),
@@ -333,11 +374,10 @@ fn build_animated_checkbox_box(
                             .playback(morph_playback),
                         move |inner, morph_v: f32| {
                             if (morph_v - morph_target).abs() <= 0.01 {
-                                snap_inner.set(false);
+                                snap_m.set(false);
                             }
-                            inner.child(paint_checkbox_box(
-                                &t_inner,
-                                interaction,
+                            inner.child(build_checkbox_fx_layer(
+                                &fx_m,
                                 draw_v.clamp(0.0, 1.0),
                                 morph_v.clamp(0.0, 1.0),
                             ))
@@ -367,13 +407,10 @@ pub fn checkbox(
         ui_state.snap_morph.set(true);
     }
 
-    let interaction = CheckboxInteraction::resolve(
-        props.disabled,
-        ui_state.hovered.get(),
-        ui_state.pressed.get(),
-    );
     let disabled = props.disabled;
-    let animated_box = build_animated_checkbox_box(theme, &props, ui_state, interaction);
+    let hovered = !disabled && ui_state.hovered.get();
+    let pressed = !disabled && ui_state.pressed.get();
+    let animated_box = build_animated_checkbox_box(theme, &props, ui_state, hovered, pressed);
 
     let show_focus = !disabled
         && props

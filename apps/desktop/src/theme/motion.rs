@@ -120,6 +120,17 @@ pub fn effects_default() -> SpringConfig {
     spring_from_token(motion::effects::DEFAULT)
 }
 
+/// Critically-damped micro-transition spring (`k = 720, ζ = 1.0`, ~`115 ms`, zero overshoot)
+/// for every interactive color, border, opacity, and hover/press/focus state change.
+#[must_use]
+pub fn effects_transition() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 720.0,
+        damping_ratio: 1.0,
+        duration_ms_fallback: 115,
+    })
+}
+
 /// Returns the effective transition duration, honoring `reduced_motion`.
 #[must_use]
 pub const fn transition_duration(full_ms: u64, reduced_motion: bool) -> Duration {

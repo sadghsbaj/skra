@@ -61,7 +61,7 @@ gpui_kit::application()
 - **In-app DnD:** Use `.on_drag(payload, |payload, pos, _, cx| cx.new(|_| DragGhost::new(...)))`, `.drag_over::<Payload>(...)`, and `.on_drop(cx.listener(|this, payload: &Payload, window, cx| ...))`.
 - **OS File Drops:** Listen for `gpui::ExternalPaths` / `FileDragPaths` on drop targets to import `.skra` / `.csv` / `.xlsx` / `.json` files directly.
 - **Native Pickers:** Call `cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, ..Default::default() })` asynchronously via `cx.spawn(...)`.
-- **Motion:** Drive structural transitions (drawer width, panel reveal, drag settle) with `gpui::SpringConfig` / `AnimationExt` using stiffness & damping parameters from `tokens.rs`. Respect reduced-motion settings. Never animate virtualized table cells.
+- **Motion:** Drive structural transitions (drawer width, panel reveal, drag settle) with `gpui::SpringConfig` / `AnimationExt` using stiffness & damping parameters from `tokens.rs`. **Every state change transitions:** animate every interactive background, border, text, and icon color change through `motion::effects_transition()` (`k = 720, ζ = 1.0`, ~`115 ms`) + `squircle::lerp_rgba` (snapping via `SpringPlayback::Completed` under `reduced_motion`). Never animate virtualized table cells.
 
 ## 8. Headless Offscreen PNG Previews & Automated Visual Testing
 
