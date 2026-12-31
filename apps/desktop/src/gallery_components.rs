@@ -39,6 +39,10 @@ pub struct LabComponentsState {
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
     pub btn_focuses: [FocusHandle; 13],
+    pub btn_loading_epochs: [Option<u64>; 4],
+    pub btn_loading_next_epoch: u64,
+    pub btn_loading_states: [ButtonInteractionState; 4],
+    pub btn_loading_focuses: [FocusHandle; 4],
 
     // Controls tab
     pub demo_seg_idx: usize,
@@ -117,6 +121,10 @@ impl LabComponentsState {
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            btn_loading_epochs: [None; 4],
+            btn_loading_next_epoch: 0,
+            btn_loading_states: core::array::from_fn(|_| ButtonInteractionState::new()),
+            btn_loading_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             demo_seg_idx: 0,
             demo_seg_sm_idx: 1,
             demo_seg_measure: SegmentedMeasureState::new(),
@@ -814,7 +822,7 @@ impl GalleryFoundationView {
                     .gap(self.theme.scaled(8.0))
                     .child(
                         div()
-                            .h(self.theme.scaled(28.0))
+                            .h(self.theme.scaled(36.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -834,7 +842,6 @@ impl GalleryFoundationView {
         for variant in SpinnerVariant::ALL {
             let id_base = match variant {
                 SpinnerVariant::Comet => "comet",
-                SpinnerVariant::CometFluid => "comet-fluid",
                 SpinnerVariant::Orbit => "orbit",
             };
             let tile = v_flex()
@@ -892,7 +899,6 @@ impl GalleryFoundationView {
         for variant in SpinnerVariant::ALL {
             let id_base = match variant {
                 SpinnerVariant::Comet => "comet",
-                SpinnerVariant::CometFluid => "comet-fluid",
                 SpinnerVariant::Orbit => "orbit",
             };
             let pill = squircle_box(SquircleStyle::filled(self.theme.scaled(12.0), p.primary))
@@ -906,7 +912,7 @@ impl GalleryFoundationView {
                             &self.theme,
                             &SpinnerProps::new(format!("lab-spin-inv-{id_base}"))
                                 .variant(variant)
-                                .size(SpinnerSize::Sm)
+                                .size(SpinnerSize::Md)
                                 .color(p.on_primary),
                         ))
                         .child(

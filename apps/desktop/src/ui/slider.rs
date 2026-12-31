@@ -12,7 +12,8 @@ use gpui_kit::{
     AnimationExt as _, App, Bounds, DispatchPhase, ElementId, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Pixels, SharedString, SpringAnimation, SpringPlayback,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, hsla, px,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, canvas, deferred, div, hsla,
+    point, px,
 };
 
 use crate::theme::motion::spatial_control;
@@ -515,7 +516,9 @@ pub fn slider(
         .items_center()
         .child(synced_track);
     if dragging {
-        track_hit = track_hit.cursor_grabbing();
+        track_hit = track_hit
+            .cursor_grabbing()
+            .child(dragging_cursor_shield(window));
     }
     track_hit = track_hit.on_prepaint(move |b, window, _cx| {
         if bounds_sink.get() != b {
@@ -556,6 +559,16 @@ pub fn slider(
         container = container.child(header);
     }
     container.child(track_hit.test_support())
+}
+
+fn dragging_cursor_shield(window: &Window) -> impl IntoElement {
+    let vp = window.viewport_size();
+    deferred(
+        anchored()
+            .position(point(px(0.0), px(0.0)))
+            .child(div().w(vp.width).h(vp.height).cursor_grabbing()),
+    )
+    .with_priority(200)
 }
 
 fn render_slider_header(
@@ -663,6 +676,7 @@ fn build_window_drag_tracker(
                     let dx = (f32::from(ev.position.x) - f32::from(down_x_m.get())).abs();
                     if dx >= 3.0 {
                         phase_m.set(SliderDragPhase::Dragging);
+                        window.refresh();
                     }
                 }
                 if phase_m.get() == SliderDragPhase::Dragging

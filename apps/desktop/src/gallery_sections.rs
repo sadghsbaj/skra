@@ -690,8 +690,111 @@ impl GalleryFoundationView {
             .child(
                 v_flex()
                     .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Loading"))
+                    .child(self.render_button_loading_card(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
                     .child(self.subheading("Close Buttons"))
                     .child(self.render_close_buttons_card(window, cx)),
+            )
+    }
+
+    fn trigger_button_loading(
+        entity: gpui_kit::WeakEntity<Self>,
+        slot: usize,
+    ) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
+        use std::time::Duration;
+        move |_, window, cx| {
+            let Some(ent) = entity.upgrade() else {
+                return;
+            };
+            let mut epoch = 0;
+            ent.update(cx, |view, cx| {
+                view.lab.btn_loading_next_epoch = view.lab.btn_loading_next_epoch.wrapping_add(1);
+                epoch = view.lab.btn_loading_next_epoch;
+                if let Some(cell) = view.lab.btn_loading_epochs.get_mut(slot) {
+                    *cell = Some(epoch);
+                }
+                cx.notify();
+            });
+            let ent_done = entity.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1800))
+                        .await;
+                    let _ = cx.update(|_w, cx| {
+                        if let Some(e) = ent_done.upgrade() {
+                            e.update(cx, |view, cx| {
+                                if view.lab.btn_loading_epochs.get(slot) == Some(&Some(epoch)) {
+                                    view.lab.btn_loading_epochs[slot] = None;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                })
+                .detach();
+        }
+    }
+
+    fn render_button_loading_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity().downgrade();
+        let epochs = &self.lab.btn_loading_epochs;
+        let states = &self.lab.btn_loading_states;
+        let focuses = &self.lab.btn_loading_focuses;
+
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(12.0))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-load-primary", "Save Changes")
+                            .variant(ButtonVariant::Primary)
+                            .loading(epochs[0].is_some())
+                            .focus_handle(focuses[0].clone()),
+                        &states[0],
+                        window,
+                        Self::trigger_button_loading(entity.clone(), 0),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-load-secondary", "Sync Data")
+                            .variant(ButtonVariant::Secondary)
+                            .loading(epochs[1].is_some())
+                            .focus_handle(focuses[1].clone()),
+                        &states[1],
+                        window,
+                        Self::trigger_button_loading(entity.clone(), 1),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::labeled("lab-btn-load-ghost", "Refresh")
+                            .variant(ButtonVariant::Ghost)
+                            .loading(epochs[2].is_some())
+                            .focus_handle(focuses[2].clone()),
+                        &states[2],
+                        window,
+                        Self::trigger_button_loading(entity.clone(), 2),
+                    ))
+                    .child(skra_button(
+                        &self.theme,
+                        ButtonProps::icon_only("lab-btn-load-icon", UiIcon::Download)
+                            .variant(ButtonVariant::Secondary)
+                            .loading(epochs[3].is_some())
+                            .focus_handle(focuses[3].clone()),
+                        &states[3],
+                        window,
+                        Self::trigger_button_loading(entity, 3),
+                    )),
             )
     }
 

@@ -27,6 +27,7 @@ use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_can
 pub use crate::ui::close_button::{
     CloseButtonProps, CloseButtonSize, CloseButtonVariant, close_button,
 };
+use crate::ui::spinner::{SpinnerProps, SpinnerSize, SpinnerVariant, spinner};
 use crate::ui::{
     ControlSize, IconStroke, UiIcon, focus_ring_overlay, inverted_surface_fill, is_focus_visible,
     render_icon,
@@ -47,6 +48,17 @@ fn button_squash_spring() -> SpringConfig {
         stiffness: 540.0,
         damping_ratio: 0.64,
         duration_ms_fallback: 225,
+    })
+}
+
+/// Critically-damped smooth crossfade spring for loading morph (`k = 460, ζ = 1.0`, ~165 ms,
+/// zero overshoot, 100% interruptible in both directions).
+#[must_use]
+fn button_loading_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 460.0,
+        damping_ratio: 1.0,
+        duration_ms_fallback: 165,
     })
 }
 
@@ -290,6 +302,9 @@ pub struct ButtonProps {
     pub size: ControlSize,
     /// Whether interaction and focus are disabled.
     pub disabled: bool,
+    /// Whether the button is in an active loading state (locks clicks immediately, preserves
+    /// exact width, and smoothly morphs label/icon into a centered `Comet` spinner).
+    pub loading: bool,
     /// Optional caller-owned focus handle (enables keyboard tabbing and focus-visible ring).
     pub focus_handle: Option<FocusHandle>,
 }
@@ -306,6 +321,7 @@ impl ButtonProps {
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
             disabled: false,
+            loading: false,
             focus_handle: None,
         }
     }
@@ -321,6 +337,7 @@ impl ButtonProps {
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
             disabled: false,
+            loading: false,
             focus_handle: None,
         }
     }
@@ -357,6 +374,13 @@ impl ButtonProps {
     #[must_use]
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Marks the button loading (locks clicks and smoothly morphs into a centered `Comet` spinner).
+    #[must_use]
+    pub const fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
         self
     }
 
@@ -454,6 +478,88 @@ fn build_animated_button_content(
         .into_any_element()
 }
 
+fn wrap_loading_morph(
+    theme: &SkraTheme,
+    id_key: &str,
+    loading: bool,
+    size: ControlSize,
+    spinner_color: Hsla,
+    playback: SpringPlayback,
+    content: AnyElement,
+) -> AnyElement {
+    let target: f32 = if loading { 1.0 } else { 0.0 };
+    let spinner_sz = match size {
+        ControlSize::Sm => SpinnerSize::Sm,
+        ControlSize::Md | ControlSize::Lg => SpinnerSize::Md,
+    };
+    let reduced = theme.reduced_motion;
+    let theme_cl = theme.clone();
+    let spin_id = SharedString::from(format!("{id_key}-load-spin"));
+
+    // Staggered crossfade: content dissolves cleanly over t in [0.0..0.72] while the centered
+    // Comet spinner materializes over t in [0.22..1.0], preventing muddy double-exposure and
+    // keeping layout width 100% locked across the entire transition.
+    let content_layer = div().h_full().child(content).with_spring(
+        SharedString::from(format!("{id_key}-load-c")),
+        SpringAnimation::new(button_loading_spring())
+            .to(target)
+            .with_epsilon(0.004)
+            .playback(playback),
+        move |el, load_t: f32| {
+            let t = load_t.clamp(0.0, 1.0);
+            let alpha = if reduced {
+                1.0 - t
+            } else {
+                (1.0 - t / 0.72).clamp(0.0, 1.0)
+            };
+            el.opacity(alpha)
+        },
+    );
+
+    let spinner_layer = div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .with_spring(
+            SharedString::from(format!("{id_key}-load-s")),
+            SpringAnimation::new(button_loading_spring())
+                .to(target)
+                .with_epsilon(0.004)
+                .playback(playback),
+            move |el, load_t: f32| {
+                let t = load_t.clamp(0.0, 1.0);
+                let alpha = if reduced {
+                    t
+                } else {
+                    ((t - 0.22) / 0.78).clamp(0.0, 1.0)
+                };
+                if alpha <= 0.005 {
+                    el
+                } else {
+                    el.opacity(alpha).child(spinner(
+                        &theme_cl,
+                        &SpinnerProps::new(spin_id.clone())
+                            .variant(SpinnerVariant::Comet)
+                            .size(spinner_sz)
+                            .color(spinner_color),
+                    ))
+                }
+            },
+        );
+
+    div()
+        .relative()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(content_layer)
+        .child(spinner_layer)
+        .into_any_element()
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct AnimatedSurfaceSpec {
     pub base_style: SquircleStyle,
@@ -543,7 +649,7 @@ fn resolve_surface_spec(
     state: &ButtonInteractionState,
     playback: SpringPlayback,
 ) -> (AnimatedSurfaceSpec, Hsla, Hsla) {
-    let interactive = !props.disabled;
+    let interactive = !props.disabled && !props.loading;
     let hovered = interactive && state.hovered.get();
     let pressed = interactive && state.pressed.get();
     let press_visual = pressed || (interactive && state.squash_active.get());
@@ -576,8 +682,12 @@ fn resolve_surface_spec(
     if let Some((bc, bw)) = active_c.border {
         base_style = base_style.with_border(bc, px(bw));
     }
-    let use_squash =
-        props.label.is_some() && interactive && !theme.is_high_contrast && !theme.reduced_motion;
+    // Preserve in-flight click squash rebound when entering `loading`, so mouse click -> loading
+    // flows organically instead of snapping mid-rebound.
+    let use_squash = props.label.is_some()
+        && !props.disabled
+        && !theme.is_high_contrast
+        && !theme.reduced_motion;
     let keyboard_uniform_press = pressed && !state.squash_active.get();
     if (!use_squash || keyboard_uniform_press)
         && pressed
@@ -594,7 +704,11 @@ fn resolve_surface_spec(
         press_bg: press_c.bg,
         hover_target: if hovered { 1.0 } else { 0.0 },
         press_target: if press_visual { 1.0 } else { 0.0 },
-        squash_target: if state.squash_active.get() { 1.0 } else { 0.0 },
+        squash_target: if !props.disabled && state.squash_active.get() {
+            1.0
+        } else {
+            0.0
+        },
         stretch_x: if use_squash {
             f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult))
         } else {
@@ -622,8 +736,11 @@ pub fn skra_button(
 ) -> impl IntoElement {
     if props.disabled {
         state.reset();
+    } else if props.loading {
+        state.hovered.set(false);
+        state.pressed.set(false);
     }
-    let interactive = !props.disabled;
+    let interactive = !props.disabled && !props.loading;
     let playback = if props.disabled || theme.reduced_motion || theme.is_high_contrast {
         SpringPlayback::Completed
     } else {
@@ -647,6 +764,15 @@ pub fn skra_button(
         if fg_active { 1.0 } else { 0.0 },
         playback,
     );
+    let body = wrap_loading_morph(
+        theme,
+        &id_key,
+        !props.disabled && props.loading,
+        props.size,
+        bright_fg,
+        playback,
+        content_el,
+    );
     let h = theme.scaled(props.size.height_px());
     let mut root = div()
         .id(props.id)
@@ -656,7 +782,7 @@ pub fn skra_button(
         .items_center()
         .justify_center()
         .child(build_animated_surface(&id_key, surface_spec))
-        .child(content_el);
+        .child(body);
 
     if props.label.is_none() {
         root = root.w(h);

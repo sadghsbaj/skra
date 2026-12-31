@@ -1,4 +1,4 @@
-//! Skra Desktop GPU-rendered `Spinner` primitive (`Comet`, `CometFluid`, `Orbit`) with a calm
+//! Skra Desktop GPU-rendered `Spinner` primitive (`Comet` default, `Orbit` optional) with a calm
 //! `Reduced Motion` opacity-pulse fallback.
 //!
 //! Designed as a standalone, composable indicator that can be placed anywhere (loading states,
@@ -19,14 +19,12 @@ use crate::theme::squircle::scale_alpha;
 /// Curated visual style options for [`spinner`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpinnerVariant {
-    /// Open tapered ghost-veil comet arc (~270° sweep, 90° open gap, zero closed track ring)
-    /// gliding smoothly from a 0% ghost tail into a crisp 100% rounded head.
+    /// Open tapered ghost-veil comet arc (~266° sweep, ~94° open gap, zero closed track ring)
+    /// gliding at steady cadence from a 0% ghost tail into a crisp 100% rounded head.
     #[default]
     Comet,
-    /// Open ghost-veil comet arc whose tail organically stretches and gathers with subtle
-    /// rotational momentum while always keeping an open gap.
-    CometFluid,
-    /// Four harmonic dots orbiting with subtle phase compression and tapered opacity.
+    /// Four harmonic dots orbiting with subtle phase compression and tapered opacity
+    /// (reserved for standalone large loading states).
     Orbit,
 }
 
@@ -36,33 +34,34 @@ impl SpinnerVariant {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Comet => "Comet",
-            Self::CometFluid => "Comet Fluid",
             Self::Orbit => "Orbit",
         }
     }
 
     /// Exhaustive list of all curated variants.
-    pub const ALL: [Self; 3] = [Self::Comet, Self::CometFluid, Self::Orbit];
+    pub const ALL: [Self; 2] = [Self::Comet, Self::Orbit];
 
     #[must_use]
     const fn cycle_duration(self) -> Duration {
         match self {
-            Self::Comet => Duration::from_millis(860),
-            Self::CometFluid => Duration::from_millis(1120),
-            Self::Orbit => Duration::from_millis(1150),
+            Self::Comet => Duration::from_millis(800),
+            Self::Orbit => Duration::from_millis(1120),
         }
     }
 }
 
-/// Proportional sizing tiers for [`spinner`].
+/// Optically calibrated sizing tiers for [`spinner`].
+///
+/// Open circular rings carry ~25% less optical visual mass than square icon boxes of the same
+/// bounding dimension, so sizes sit ~15–20% above adjacent text/icon metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpinnerSize {
-    /// `14 px` — inline inside `Sm`/`Md` buttons and compact table cells.
+    /// `16 px` — inline inside compact `Sm` buttons and dense table cells.
     Sm,
-    /// `18 px` — default toolbar, `Lg` button, and card indicator.
+    /// `20 px` — default `Md`/`Lg` buttons, inverted pills, toolbars, and cards.
     #[default]
     Md,
-    /// `24 px` — prominent loading overlays and empty states.
+    /// `32 px` — prominent loading overlays and empty states (`2×` body scale).
     Lg,
 }
 
@@ -71,9 +70,9 @@ impl SpinnerSize {
     #[must_use]
     pub const fn px_size(self) -> f32 {
         match self {
-            Self::Sm => 14.0,
-            Self::Md => 18.0,
-            Self::Lg => 24.0,
+            Self::Sm => 16.0,
+            Self::Md => 20.0,
+            Self::Lg => 32.0,
         }
     }
 
@@ -81,9 +80,9 @@ impl SpinnerSize {
     #[must_use]
     const fn stroke_px(self) -> f32 {
         match self {
-            Self::Sm => 1.75,
-            Self::Md => 2.0,
-            Self::Lg => 2.35,
+            Self::Sm => 2.0,
+            Self::Md => 2.25,
+            Self::Lg => 2.75,
         }
     }
 }
@@ -175,7 +174,7 @@ pub fn spinner(theme: &SkraTheme, props: &SpinnerProps) -> AnyElement {
                             }
                             let cx = f32::from(bounds.origin.x) + w * 0.5;
                             let cy = f32::from(bounds.origin.y) + h * 0.5;
-                            let radius = (w.min(h) * 0.5 - stroke_w * 0.75).max(1.0);
+                            let radius = ((w.min(h) - stroke_w) * 0.5).max(1.0);
                             let frame = if reduced {
                                 let pulse = 0.38 + 0.50 * (0.5 - 0.5 * (d * TAU).cos());
                                 SpinnerFrame {
@@ -231,7 +230,6 @@ struct ArcSpec {
 fn paint_spinner_frame(window: &mut gpui_kit::Window, variant: SpinnerVariant, f: SpinnerFrame) {
     match variant {
         SpinnerVariant::Comet => paint_comet(window, f, TAU * 0.74, f.delta * TAU - PI * 0.5),
-        SpinnerVariant::CometFluid => paint_comet_fluid(window, f),
         SpinnerVariant::Orbit => paint_orbit(window, f),
     }
 }
@@ -318,19 +316,7 @@ fn paint_comet(window: &mut gpui_kit::Window, f: SpinnerFrame, total_sweep: f32,
     );
 }
 
-/// Variant 2: Open ghost-veil comet with subtle rotational momentum — the tail stretches slightly
-/// as the head pulls forward and gathers smoothly without ever closing the ring.
-fn paint_comet_fluid(window: &mut gpui_kit::Window, f: SpinnerFrame) {
-    let phase = f.delta * TAU;
-    let warped = f.delta + 0.095 * phase.sin();
-    let head_rad = warped * TAU - PI * 0.5;
-    // Sweep breathes between ~205° and ~285° (leaving a 75°..155° open gap at all times).
-    let velocity = 0.5 + 0.5 * phase.cos();
-    let sweep = TAU * (0.57 + 0.22 * velocity);
-    paint_comet(window, f, sweep, head_rad);
-}
-
-/// Variant 4: Four harmonic dots orbiting with subtle phase compression and tapered opacity.
+/// Four harmonic dots orbiting with subtle phase compression and tapered opacity.
 fn paint_orbit(window: &mut gpui_kit::Window, frame: SpinnerFrame) {
     let orbit_r = (frame.radius - frame.stroke_w * 0.6).max(frame.radius * 0.68);
     let dots: [(f32, f32, f32); 4] = [
@@ -364,7 +350,7 @@ mod tests {
 
     #[test]
     fn spinner_variants_and_sizes_have_valid_metrics() {
-        assert_eq!(SpinnerVariant::ALL.len(), 3);
+        assert_eq!(SpinnerVariant::ALL.len(), 2);
         for variant in SpinnerVariant::ALL {
             assert_ne!(variant.label(), "");
             assert!(variant.cycle_duration().as_millis() >= 600);
