@@ -20,35 +20,36 @@ const LAYER_IDLE: usize = 0;
 const LAYER_LOAD: usize = 1;
 const LAYER_OK: usize = 2;
 
-/// Snappy, critically-damped precision spring for status slot rolls (`k = 500, ζ = 0.95`,
-/// ~175 ms). Combined with the `0.90` landing window in [`slot_roll_frame`], every integer pixel
-/// step decelerates monotonically (`20 -> 20 -> 25 -> 25 -> 28 ms`) with zero late 1-px tail pop.
+/// Smooth, critically-damped spring for sequenced status slot rolls (`k = 420, ζ = 0.96`,
+/// ~200 ms). Outgoing clears completely in `[1.0..0.62]` (~65 ms) before incoming enters in
+/// `[0.40..0.92]` (~68..200 ms), guaranteeing zero double-exposure overlap (`alpha_out * alpha_in
+/// == 0`) and smooth monotonic pixel deceleration (`15 -> 16 -> 19 -> 23 -> 30 ms`) with zero
+/// late 1-px tail snap.
 #[must_use]
 fn button_loading_spring() -> SpringConfig {
     spring_from_token(SpringToken {
-        stiffness: 500.0,
-        damping_ratio: 0.95,
-        duration_ms_fallback: 175,
+        stiffness: 420.0,
+        damping_ratio: 0.96,
+        duration_ms_fallback: 200,
     })
 }
 
 #[must_use]
 const fn slot_roll_travel_px(size: ControlSize) -> f32 {
     match size {
-        ControlSize::Sm => 5.0,
-        ControlSize::Md => 6.0,
-        ControlSize::Lg => 7.0,
+        ControlSize::Sm => 6.0,
+        ControlSize::Md => 7.0,
+        ControlSize::Lg => 8.0,
     }
 }
 
-/// Computes `(alpha, y_offset_px)` for a continuous precision slot roll with exact $C^0$
-/// continuity and zero subpixel/integer-rounding tail snap:
-/// - `Entering` / `Settled`: glides along `+travel_px -> 0` over `[0.0..0.90]` so `y_px` lands at
-///   exact `0.0` while the spring still has momentum (eliminating Taffy's late 1-px rounding pop),
-///   fading in across `[0.18..0.80]`.
-/// - `ExitingUp`: glides upward `0 -> -travel_px` and fades out completely over the first `50%`
-///   of exit travel (`t: 1.0 -> 0.50`); if re-entered before disappearing, reverses smoothly down
-///   along the same upward curve with zero jump.
+/// Computes `(alpha, y_offset_px)` for a sequenced, zero-overlap precision slot roll with exact
+/// $C^0$ continuity and zero Taffy integer-rounding tail snap:
+/// - `ExitingUp`: glides upward `0 -> -travel_px` and fades out (`(1 - p)^2`) completely by
+///   `t <= 0.62` (~65 ms) so the outgoing label/spinner clears the slot before incoming appears.
+/// - `Entering` / `Settled`: stays invisible until `t >= 0.40` (exact baton pass after outgoing
+///   clears), then glides smoothly `+travel_px -> 0` over `[0.40..0.92]` so `y_px` lands at exact
+///   `0.0` while still in motion.
 #[must_use]
 fn slot_roll_frame(
     t: f32,
@@ -62,14 +63,15 @@ fn slot_roll_frame(
     }
     match roll_state {
         LayerRollState::Entering | LayerRollState::Settled => {
-            let alpha = ((clamped - 0.18) / 0.62).clamp(0.0, 1.0);
-            let y_u = (clamped / 0.90).clamp(0.0, 1.0);
-            let y_px = (1.0 - y_u) * travel_px;
+            let in_u = ((clamped - 0.40) / 0.52).clamp(0.0, 1.0);
+            let alpha = in_u.powf(0.75);
+            let y_px = (1.0 - in_u) * travel_px;
             (alpha, y_px)
         }
         LayerRollState::ExitingUp => {
-            let exit_p = ((1.0 - clamped) / 0.50).clamp(0.0, 1.0);
-            let alpha = (1.0 - exit_p).clamp(0.0, 1.0);
+            let exit_p = ((1.0 - clamped) / 0.38).clamp(0.0, 1.0);
+            let rem = 1.0 - exit_p;
+            let alpha = rem * rem;
             let y_px = -exit_p * travel_px;
             (alpha, y_px)
         }
@@ -311,36 +313,48 @@ mod tests {
             slot_roll_frame(0.55, r_abort, travel, false)
         );
 
-        // Settled layer exits upward; mid-exit re-entry at t = 0.65 stays on the same upward
+        // Zero double-exposure overlap: for symmetric outgoing (1 - p) and incoming (p),
+        // at least one layer is always 0.0 opacity.
+        for step in 0_u16..=100 {
+            let p = f32::from(step) / 100.0;
+            let a_out = slot_roll_frame(1.0 - p, LayerRollState::ExitingUp, travel, false).0;
+            let a_in = slot_roll_frame(p, LayerRollState::Entering, travel, false).0;
+            assert!(
+                a_out * a_in <= f32::EPSILON,
+                "layers overlapped at p={p}: a_out={a_out}, a_in={a_in}"
+            );
+        }
+
+        // Lands cleanly at exact y = 0.0 and alpha = 1.0 by t = 0.92 (zero late 1-px tail pop).
+        let (a_land, y_land) = slot_roll_frame(0.92, LayerRollState::Entering, travel, false);
+        assert!((a_land - 1.0).abs() < f32::EPSILON && y_land.abs() < f32::EPSILON);
+
+        // Settled layer exits upward; mid-exit re-entry at t = 0.80 stays on the same upward
         // curve (`ExitingUp`) so reversing before disappearing has zero jump.
         assert_eq!(
             st.advance_layer_roll(LAYER_OK, 1.0, true),
             LayerRollState::Settled
         );
-        let r_exit = st.advance_layer_roll(LAYER_OK, 0.65, false);
-        let r_reenter = st.advance_layer_roll(LAYER_OK, 0.65, true);
+        let r_exit = st.advance_layer_roll(LAYER_OK, 0.80, false);
+        let r_reenter = st.advance_layer_roll(LAYER_OK, 0.80, true);
         assert_eq!(r_exit, LayerRollState::ExitingUp);
         assert_eq!(r_reenter, LayerRollState::ExitingUp);
-        let (a_exit, y_exit) = slot_roll_frame(0.65, r_exit, travel, false);
-        let (a_re, y_re) = slot_roll_frame(0.65, r_reenter, travel, false);
+        let (a_exit, y_exit) = slot_roll_frame(0.80, r_exit, travel, false);
+        let (a_re, y_re) = slot_roll_frame(0.80, r_reenter, travel, false);
         assert!(y_exit < 0.0);
         assert!((y_exit - y_re).abs() < f32::EPSILON);
         assert!((a_exit - a_re).abs() < f32::EPSILON);
 
-        // Lands cleanly at exact y = 0.0 and alpha = 1.0 by t = 0.90 (zero late 1-px tail pop).
-        let (a_land, y_land) = slot_roll_frame(0.90, LayerRollState::Entering, travel, false);
-        assert!((a_land - 1.0).abs() < f32::EPSILON && y_land.abs() < f32::EPSILON);
-
-        // Across `(0.18, 0.50]`, stays in `ExitingUp` with `alpha == 0.0` (zero phantom flash!),
-        // then hands back to `Entering` at `t <= 0.18` where `Entering` is also `alpha == 0.0`.
-        for t in [0.50_f32, 0.35, 0.19] {
+        // Across `(0.40, 0.62]`, stays in `ExitingUp` with `alpha == 0.0` (zero phantom flash!),
+        // then hands back to `Entering` at `t <= 0.40` where `Entering` is also `alpha == 0.0`.
+        for t in [0.62_f32, 0.50, 0.41] {
             let r = st.advance_layer_roll(LAYER_OK, t, false);
             assert_eq!(r, LayerRollState::ExitingUp);
             assert_eq!(slot_roll_frame(t, r, travel, false).0, 0.0);
         }
-        let r_reset = st.advance_layer_roll(LAYER_OK, 0.18, false);
+        let r_reset = st.advance_layer_roll(LAYER_OK, 0.40, false);
         assert_eq!(r_reset, LayerRollState::Entering);
-        assert_eq!(slot_roll_frame(0.18, r_reset, travel, false).0, 0.0);
+        assert_eq!(slot_roll_frame(0.40, r_reset, travel, false).0, 0.0);
 
         let (a_red, y_red) = slot_roll_frame(0.5, LayerRollState::ExitingUp, travel, true);
         assert!((a_red - 0.5).abs() < f32::EPSILON && y_red.abs() < f32::EPSILON);
