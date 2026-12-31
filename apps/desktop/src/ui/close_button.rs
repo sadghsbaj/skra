@@ -3,19 +3,19 @@
 //! Uses a balanced `n = 3.4` squircle with smooth `effects_transition()` hover/press
 //! background and icon-tint animations, plus proportional Lucide `x.svg` sizing.
 
-use std::rc::Rc;
-
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, SharedString, SpringAnimation, SpringPlayback,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
+    IntoElement, ParentElement as _, SharedString, SpringAnimation, SpringPlayback, Styled as _,
+    Window, div, hsla, px,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::effects_transition;
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha};
-use crate::ui::button::{AnimatedSurfaceSpec, ButtonInteractionState, build_animated_surface};
+use crate::ui::button::{
+    AnimatedSurfaceSpec, ButtonInteractionState, attach_button_pointer, build_animated_surface,
+};
 use crate::ui::{IconStroke, UiIcon, focus_ring_overlay_custom, is_focus_visible, render_icon};
 
 /// Visual variants for [`close_button`].
@@ -193,7 +193,7 @@ pub fn close_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hovered = state.hovered.get();
-    let pressed = state.pressed.get();
+    let pressed = state.pressed.get() || state.squash_active.get();
     let (idle_bg, idle_tint) = resolve_close_colors(theme, props.variant, false, false);
     let (hover_bg, active_tint) = resolve_close_colors(theme, props.variant, true, false);
     let (press_bg, _) = resolve_close_colors(theme, props.variant, hovered, true);
@@ -206,19 +206,26 @@ pub fn close_button(
     if theme.is_high_contrast {
         base_style = base_style.with_border(theme.palette.outline, px(1.0));
     }
-    if pressed && !theme.is_high_contrast && !theme.reduced_motion {
-        base_style = base_style.with_inset(px(0.5));
-    }
 
     let show_focus = props
         .focus_handle
         .as_ref()
         .is_some_and(|fh| is_focus_visible(fh, window));
 
-    let playback = if theme.reduced_motion || theme.is_high_contrast {
-        SpringPlayback::Completed
-    } else {
+    let animate_press = !theme.reduced_motion && !theme.is_high_contrast;
+    let playback = if animate_press {
         SpringPlayback::Running
+    } else {
+        SpringPlayback::Completed
+    };
+    let press_inset = if animate_press {
+        let base_in = match props.size {
+            CloseButtonSize::Sm => 1.35,
+            CloseButtonSize::Md => 1.50,
+        };
+        f32::from(theme.scaled(base_in))
+    } else {
+        0.0
     };
     let id_key = format!("{:?}", props.id);
     let bg_layer = build_animated_surface(
@@ -230,9 +237,9 @@ pub fn close_button(
             press_bg,
             hover_target: if hovered { 1.0 } else { 0.0 },
             press_target: if pressed { 1.0 } else { 0.0 },
-            squash_target: 0.0,
-            stretch_x: 0.0,
-            squash_y: 0.0,
+            impulse_target: if state.squash_active.get() { 1.0 } else { 0.0 },
+            press_inset_x: press_inset,
+            press_inset_y: press_inset,
             playback,
         },
     );
@@ -250,39 +257,22 @@ pub fn close_button(
         },
     );
 
-    let hov = Rc::clone(&state.hovered);
-    let prs_d = Rc::clone(&state.pressed);
-    let prs_u = Rc::clone(&state.pressed);
-    let prs_o = Rc::clone(&state.pressed);
-
-    let mut el = div()
-        .id(props.id)
-        .relative()
-        .w(box_sz)
-        .h(box_sz)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(bg_layer)
-        .child(fg_icon)
-        .on_hover(move |is_hov, window, _cx| {
-            hov.set(*is_hov);
-            window.refresh();
-        })
-        .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
-            prs_d.set(true);
-            window.refresh();
-        })
-        .on_mouse_up(MouseButton::Left, move |_ev, window, _cx| {
-            prs_u.set(false);
-            window.refresh();
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
-            prs_o.set(false);
-            window.refresh();
-        })
-        .on_click(on_click);
+    let mut el = attach_button_pointer(
+        div()
+            .id(props.id)
+            .relative()
+            .w(box_sz)
+            .h(box_sz)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(bg_layer)
+            .child(fg_icon),
+        state,
+        animate_press,
+        on_click,
+    );
 
     if show_focus {
         el = el.child(focus_ring_overlay_custom(

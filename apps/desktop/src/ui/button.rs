@@ -43,12 +43,26 @@ const MIN_SQUASH_TAP_MS: u64 = 55;
 const BUTTON_STRETCH_X_PX: f32 = 2.1;
 const BUTTON_SQUASH_Y_PX: f32 = 1.35;
 
+/// Proportional uniform inward scale inset for square icon-only buttons (`~91%` at `Md`) and
+/// keyboard activations (`Enter`/`Space` with concentric focus ring).
+const ICON_ONLY_UNIFORM_INSET_PX: f32 = 1.6;
+const KEYBOARD_UNIFORM_INSET_PX: f32 = 1.35;
+
 #[must_use]
 fn button_squash_spring() -> SpringConfig {
     spring_from_token(SpringToken {
         stiffness: 540.0,
         damping_ratio: 0.64,
         duration_ms_fallback: 225,
+    })
+}
+
+#[must_use]
+fn button_uniform_press_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 560.0,
+        damping_ratio: 0.68,
+        duration_ms_fallback: 210,
     })
 }
 
@@ -123,14 +137,22 @@ impl ButtonStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PressModality {
+    #[default]
+    Mouse,
+    Keyboard,
+}
+
 /// Interactive state flags tracked per button instance.
 #[derive(Clone, Debug, Default)]
 pub struct ButtonInteractionState {
     pub(super) hovered: Rc<Cell<bool>>,
     pub(super) pressed: Rc<Cell<bool>>,
-    /// True ONLY while pressed by pointer (incl. brief tap-impulse hold) so keyboard activation
-    /// (`Enter`/`Space` with focus-visible ring) always stays on uniform press scale.
-    squash_active: Rc<Cell<bool>>,
+    /// Active spring press impulse (held at least `MIN_SQUASH_TAP_MS` for crisp tap feedback on
+    /// both mouse clicks and keyboard `Enter`/`Space` activations).
+    pub(super) squash_active: Rc<Cell<bool>>,
+    press_modality: Rc<Cell<PressModality>>,
     mouse_down_at: Rc<Cell<Option<Instant>>>,
     squash_epoch: Rc<Cell<u64>>,
     /// Preserves the last `Success` label while fading smoothly back to `Idle`.
@@ -795,17 +817,24 @@ pub(super) struct AnimatedSurfaceSpec {
     pub press_bg: Hsla,
     pub hover_target: f32,
     pub press_target: f32,
-    pub squash_target: f32,
-    pub stretch_x: f32,
-    pub squash_y: f32,
+    pub impulse_target: f32,
+    /// Horizontal inset delta when pressed (negative = squash-stretch outward, positive = uniform inward).
+    pub press_inset_x: f32,
+    /// Vertical inset delta when pressed (positive = inward).
+    pub press_inset_y: f32,
     pub playback: SpringPlayback,
 }
 
 pub(super) fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement {
     let hover_id = SharedString::from(format!("{id_key}-bg-h"));
     let press_id = SharedString::from(format!("{id_key}-bg-p"));
-    let squash_id = SharedString::from(format!("{id_key}-sq"));
-    let use_squash = spec.stretch_x > 0.0 || spec.squash_y > 0.0;
+    let impulse_id = SharedString::from(format!("{id_key}-sq"));
+    let has_impulse = spec.press_inset_x.abs() > 0.001 || spec.press_inset_y.abs() > 0.001;
+    let spring_cfg = if spec.press_inset_x < 0.0 {
+        button_squash_spring()
+    } else {
+        button_uniform_press_spring()
+    };
 
     div()
         .absolute()
@@ -820,7 +849,7 @@ pub(super) fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) ->
             move |el, h_t: f32| {
                 let bg_h = lerp_rgba(spec.idle_bg, spec.hover_bg, h_t.clamp(0.0, 1.0));
                 let p_id = press_id.clone();
-                let s_id = squash_id.clone();
+                let s_id = impulse_id.clone();
                 el.child(
                     div().absolute().inset_0().size_full().with_spring(
                         p_id,
@@ -832,19 +861,19 @@ pub(super) fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) ->
                             let bg = lerp_rgba(bg_h, spec.press_bg, p_t.clamp(0.0, 1.0));
                             let mut styled = spec.base_style;
                             styled.fill = Some(bg);
-                            if use_squash {
+                            if has_impulse {
                                 inner.child(
                                     div().absolute().inset_0().size_full().with_spring(
                                         s_id.clone(),
-                                        SpringAnimation::new(button_squash_spring())
-                                            .to(spec.squash_target)
+                                        SpringAnimation::new(spring_cfg)
+                                            .to(spec.impulse_target)
                                             .with_epsilon(0.004)
                                             .playback(spec.playback),
                                         move |sq_el, sq_t: f32| {
                                             let final_style = if sq_t.abs() > 0.002 {
                                                 styled.with_inset_xy(
-                                                    px(-spec.stretch_x * sq_t),
-                                                    px(spec.squash_y * sq_t),
+                                                    px(spec.press_inset_x * sq_t),
+                                                    px(spec.press_inset_y * sq_t),
                                                 )
                                             } else {
                                                 styled
@@ -909,21 +938,23 @@ fn resolve_surface_spec(
     if let Some((bc, bw)) = active_c.border {
         base_style = base_style.with_border(bc, px(bw));
     }
-    // Preserve in-flight click squash rebound when entering `loading`, so mouse click -> loading
-    // flows organically instead of snapping mid-rebound.
-    let use_squash = props.label.is_some()
-        && !props.disabled
-        && !theme.is_high_contrast
-        && !theme.reduced_motion;
-    let keyboard_uniform_press = pressed && !state.squash_active.get();
-    if (!use_squash || keyboard_uniform_press)
-        && pressed
-        && !theme.is_high_contrast
-        && !theme.reduced_motion
-    {
-        base_style = base_style.with_inset(px(0.6));
-    }
+    let animate_press = !props.disabled && !theme.is_high_contrast && !theme.reduced_motion;
     let mult = size_squash_multiplier(props.size);
+    let (press_inset_x, press_inset_y) = if !animate_press {
+        (0.0, 0.0)
+    } else if props.label.is_none() {
+        let u = f32::from(theme.scaled(ICON_ONLY_UNIFORM_INSET_PX * mult));
+        (u, u)
+    } else if state.press_modality.get() == PressModality::Keyboard {
+        let u = f32::from(theme.scaled(KEYBOARD_UNIFORM_INSET_PX * mult));
+        (u, u)
+    } else {
+        (
+            -f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult)),
+            f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult)),
+        )
+    };
+
     let spec = AnimatedSurfaceSpec {
         base_style,
         idle_bg: idle_c.bg,
@@ -931,21 +962,13 @@ fn resolve_surface_spec(
         press_bg: press_c.bg,
         hover_target: if hovered { 1.0 } else { 0.0 },
         press_target: if press_visual { 1.0 } else { 0.0 },
-        squash_target: if !props.disabled && state.squash_active.get() {
+        impulse_target: if !props.disabled && state.squash_active.get() {
             1.0
         } else {
             0.0
         },
-        stretch_x: if use_squash {
-            f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult))
-        } else {
-            0.0
-        },
-        squash_y: if use_squash {
-            f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult))
-        } else {
-            0.0
-        },
+        press_inset_x,
+        press_inset_y,
         playback,
     };
     (spec, base_fg, bright_fg)
@@ -1042,16 +1065,16 @@ pub fn skra_button(
         root = root.track_focus(&handle.tab_stop(!props.disabled));
     }
     if interactive {
-        let use_squash = surface_spec.stretch_x > 0.0 || surface_spec.squash_y > 0.0;
-        root = attach_button_pointer(root, state, use_squash, on_click);
+        let animate_press = !theme.is_high_contrast && !theme.reduced_motion;
+        root = attach_button_pointer(root, state, animate_press, on_click);
     }
     root.test_support()
 }
 
-fn attach_button_pointer(
+pub(super) fn attach_button_pointer(
     root: gpui_kit::Stateful<gpui_kit::Div>,
     state: &ButtonInteractionState,
-    use_squash: bool,
+    animate_press: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let hov = Rc::clone(&state.hovered);
@@ -1061,6 +1084,7 @@ fn attach_button_pointer(
     let sq_down = Rc::clone(&state.squash_active);
     let sq_up = Rc::clone(&state.squash_active);
     let sq_out = Rc::clone(&state.squash_active);
+    let mod_down = Rc::clone(&state.press_modality);
     let down_at_d = Rc::clone(&state.mouse_down_at);
     let down_at_u = Rc::clone(&state.mouse_down_at);
     let down_at_o = Rc::clone(&state.mouse_down_at);
@@ -1070,6 +1094,13 @@ fn attach_button_pointer(
 
     let key_press_down = Rc::clone(&state.pressed);
     let key_press_up = Rc::clone(&state.pressed);
+    let key_mod = Rc::clone(&state.press_modality);
+    let key_sq_d = Rc::clone(&state.squash_active);
+    let key_sq_u = Rc::clone(&state.squash_active);
+    let key_at_d = Rc::clone(&state.mouse_down_at);
+    let key_at_u = Rc::clone(&state.mouse_down_at);
+    let key_ep_d = Rc::clone(&state.squash_epoch);
+    let key_ep_u = Rc::clone(&state.squash_epoch);
 
     root.on_hover(move |is_hov, window, _cx| {
         hov.set(*is_hov);
@@ -1077,7 +1108,8 @@ fn attach_button_pointer(
     })
     .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
         prs_down.set(true);
-        if use_squash {
+        mod_down.set(PressModality::Mouse);
+        if animate_press {
             epoch_d.set(epoch_d.get().wrapping_add(1));
             down_at_d.set(Some(Instant::now()));
             sq_down.set(true);
@@ -1086,26 +1118,34 @@ fn attach_button_pointer(
     })
     .on_mouse_up(MouseButton::Left, move |_ev, window, cx| {
         prs_up.set(false);
-        if use_squash {
+        if animate_press {
             release_squash_with_tap_impulse(&sq_up, &down_at_u, &epoch_u, window, cx);
         }
         window.refresh();
     })
     .on_mouse_up_out(MouseButton::Left, move |_ev, window, cx| {
         prs_out.set(false);
-        if use_squash {
+        if animate_press {
             release_squash_with_tap_impulse(&sq_out, &down_at_o, &epoch_o, window, cx);
         }
         window.refresh();
     })
     .on_key_down(move |ev: &KeyDownEvent, window, _cx| {
-        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-            key_press_down.set(true);
+        if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !key_press_down.replace(true) {
+            key_mod.set(PressModality::Keyboard);
+            if animate_press {
+                key_ep_d.set(key_ep_d.get().wrapping_add(1));
+                key_at_d.set(Some(Instant::now()));
+                key_sq_d.set(true);
+            }
             window.refresh();
         }
     })
-    .on_key_up(move |ev: &KeyUpEvent, window, _cx| {
+    .on_key_up(move |ev: &KeyUpEvent, window, cx| {
         if matches!(ev.keystroke.key.as_str(), "enter" | "space") && key_press_up.replace(false) {
+            if animate_press {
+                release_squash_with_tap_impulse(&key_sq_u, &key_at_u, &key_ep_u, window, cx);
+            }
             window.refresh();
         }
     })
