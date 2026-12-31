@@ -73,16 +73,6 @@ pub enum ButtonVariant {
     Destructive,
 }
 
-/// Width sizing policy for [`skra_button`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ButtonWidth {
-    /// Hug content width (or square `h × h` when icon-only).
-    #[default]
-    Auto,
-    /// Stretch to fill parent container width (e.g. dialog footer or form submit actions).
-    Full,
-}
-
 /// Interactive state flags tracked per button instance.
 #[derive(Clone, Debug, Default)]
 pub struct ButtonInteractionState {
@@ -129,24 +119,21 @@ enum ButtonInteraction {
     Pressed,
 }
 
-#[derive(Clone, Copy)]
-struct ButtonColorQuery {
+#[must_use]
+fn resolve_button_colors(
+    theme: &SkraTheme,
     variant: ButtonVariant,
     interaction: ButtonInteraction,
-    selected: bool,
-}
-
-#[must_use]
-fn resolve_button_colors(theme: &SkraTheme, q: ButtonColorQuery) -> ButtonColors {
+) -> ButtonColors {
     let p = theme.palette;
     let hc = theme.is_high_contrast;
-    let disabled = q.interaction == ButtonInteraction::Disabled;
-    let hovered = q.interaction == ButtonInteraction::Hovered;
-    let pressed = q.interaction == ButtonInteraction::Pressed;
-    let (bg, fg, border) = match q.variant {
+    let disabled = interaction == ButtonInteraction::Disabled;
+    let hovered = interaction == ButtonInteraction::Hovered;
+    let pressed = interaction == ButtonInteraction::Pressed;
+    let (bg, fg, border) = match variant {
         ButtonVariant::Primary => resolve_primary_colors(theme, hovered, pressed),
-        ButtonVariant::Secondary => resolve_secondary_colors(theme, hovered, pressed, q.selected),
-        ButtonVariant::Ghost => resolve_ghost_colors(theme, hovered, pressed, q.selected),
+        ButtonVariant::Secondary => resolve_secondary_colors(theme, hovered, pressed),
+        ButtonVariant::Ghost => resolve_ghost_colors(theme, hovered, pressed),
         ButtonVariant::Destructive => resolve_destructive_colors(theme, hovered, pressed),
     };
 
@@ -186,43 +173,33 @@ fn resolve_secondary_colors(
     theme: &SkraTheme,
     hovered: bool,
     pressed: bool,
-    selected: bool,
 ) -> (Hsla, Hsla, Option<(Hsla, f32)>) {
     let p = theme.palette;
     if theme.is_high_contrast {
-        let bg = if pressed || selected {
+        let bg = if pressed {
             p.surface_container_highest
         } else {
             p.surface_container_high
         };
-        let border = if selected {
-            (p.primary, 1.5)
-        } else {
-            (p.outline, 1.25)
-        };
-        (bg, p.on_surface, Some(border))
+        (bg, p.on_surface, Some((p.outline, 1.25)))
     } else if theme.is_dark {
-        let a = match (selected, pressed, hovered) {
-            (true, true, _) => 0.200,
-            (true, false, true) => 0.172,
-            (true, false, false) => 0.145,
-            (false, true, _) => 0.158,
-            (false, false, true) => 0.125,
-            (false, false, false) => 0.085,
+        let a = if pressed {
+            0.158
+        } else if hovered {
+            0.125
+        } else {
+            0.085
         };
-        let border = selected.then_some((hsla(0.0, 0.0, 1.0, 0.18), 1.0));
-        (hsla(0.0, 0.0, 1.0, a), p.on_surface, border)
+        (hsla(0.0, 0.0, 1.0, a), p.on_surface, None)
     } else {
-        let a = match (selected, pressed, hovered) {
-            (true, true, _) => 0.172,
-            (true, false, true) => 0.145,
-            (true, false, false) => 0.118,
-            (false, true, _) => 0.135,
-            (false, false, true) => 0.102,
-            (false, false, false) => 0.068,
+        let a = if pressed {
+            0.135
+        } else if hovered {
+            0.102
+        } else {
+            0.068
         };
-        let border = selected.then_some((hsla(0.0, 0.0, 0.0, 0.15), 1.0));
-        (hsla(0.0, 0.0, 0.0, a), p.on_surface, border)
+        (hsla(0.0, 0.0, 0.0, a), p.on_surface, None)
     }
 }
 
@@ -231,42 +208,33 @@ fn resolve_ghost_colors(
     theme: &SkraTheme,
     hovered: bool,
     pressed: bool,
-    selected: bool,
 ) -> (Hsla, Hsla, Option<(Hsla, f32)>) {
     let p = theme.palette;
     let bg = if theme.is_dark {
-        let a = match (selected, pressed, hovered) {
-            (true, true, _) => 0.170,
-            (true, false, true) => 0.142,
-            (true, false, false) => 0.115,
-            (false, true, _) => 0.108,
-            (false, false, true) => 0.070,
-            (false, false, false) => 0.0,
+        let a = if pressed {
+            0.108
+        } else if hovered {
+            0.070
+        } else {
+            0.0
         };
         hsla(0.0, 0.0, 1.0, a)
     } else {
-        let a = match (selected, pressed, hovered) {
-            (true, true, _) => 0.142,
-            (true, false, true) => 0.118,
-            (true, false, false) => 0.095,
-            (false, true, _) => 0.092,
-            (false, false, true) => 0.055,
-            (false, false, false) => 0.0,
+        let a = if pressed {
+            0.092
+        } else if hovered {
+            0.055
+        } else {
+            0.0
         };
         hsla(0.0, 0.0, 0.0, a)
     };
-    let fg = if hovered || pressed || selected {
+    let fg = if hovered || pressed {
         p.on_surface
     } else {
         p.on_surface_variant
     };
-    let border = if theme.is_high_contrast && selected {
-        Some((p.primary, 1.5))
-    } else if theme.is_high_contrast && (hovered || pressed) {
-        Some((p.outline, 1.0))
-    } else {
-        None
-    };
+    let border = (theme.is_high_contrast && (hovered || pressed)).then_some((p.outline, 1.0));
     (bg, fg, border)
 }
 
@@ -320,12 +288,8 @@ pub struct ButtonProps {
     pub variant: ButtonVariant,
     /// Control size tier (`Sm`, `Md`, `Lg`).
     pub size: ControlSize,
-    /// Width sizing mode (`Auto` default or `Full`).
-    pub width: ButtonWidth,
     /// Whether interaction and focus are disabled.
     pub disabled: bool,
-    /// Persistent toggled-on state for toolbar/filter buttons (`Secondary` / `Ghost`).
-    pub selected: bool,
     /// Optional caller-owned focus handle (enables keyboard tabbing and focus-visible ring).
     pub focus_handle: Option<FocusHandle>,
 }
@@ -341,9 +305,7 @@ impl ButtonProps {
             trailing_icon: None,
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
-            width: ButtonWidth::Auto,
             disabled: false,
-            selected: false,
             focus_handle: None,
         }
     }
@@ -358,9 +320,7 @@ impl ButtonProps {
             trailing_icon: None,
             variant: ButtonVariant::Secondary,
             size: ControlSize::Md,
-            width: ButtonWidth::Auto,
             disabled: false,
-            selected: false,
             focus_handle: None,
         }
     }
@@ -393,28 +353,10 @@ impl ButtonProps {
         self
     }
 
-    /// Stretches the button to full container width when `true`.
-    #[must_use]
-    pub const fn full_width(mut self, full: bool) -> Self {
-        self.width = if full {
-            ButtonWidth::Full
-        } else {
-            ButtonWidth::Auto
-        };
-        self
-    }
-
     /// Marks the button disabled.
     #[must_use]
     pub const fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    /// Marks a toolbar/filter button toggled-on (`Secondary` / `Ghost`).
-    #[must_use]
-    pub const fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
         self
     }
 
@@ -606,28 +548,29 @@ fn resolve_surface_spec(
     let pressed = interactive && state.pressed.get();
     let press_visual = pressed || (interactive && state.squash_active.get());
 
-    let query = |interaction: ButtonInteraction, selected: bool| ButtonColorQuery {
-        variant: props.variant,
-        interaction: if props.disabled {
-            ButtonInteraction::Disabled
-        } else {
-            interaction
-        },
-        selected,
+    let resolve = |interaction: ButtonInteraction| {
+        resolve_button_colors(
+            theme,
+            props.variant,
+            if props.disabled {
+                ButtonInteraction::Disabled
+            } else {
+                interaction
+            },
+        )
     };
-    let idle_c = resolve_button_colors(theme, query(ButtonInteraction::Idle, props.selected));
-    let hover_c = resolve_button_colors(theme, query(ButtonInteraction::Hovered, props.selected));
-    let press_c = resolve_button_colors(theme, query(ButtonInteraction::Pressed, props.selected));
-    let active_inter = if press_visual {
+    let idle_c = resolve(ButtonInteraction::Idle);
+    let hover_c = resolve(ButtonInteraction::Hovered);
+    let press_c = resolve(ButtonInteraction::Pressed);
+    let active_c = resolve(if press_visual {
         ButtonInteraction::Pressed
     } else if hovered {
         ButtonInteraction::Hovered
     } else {
         ButtonInteraction::Idle
-    };
-    let active_c = resolve_button_colors(theme, query(active_inter, props.selected));
-    let base_fg = resolve_button_colors(theme, query(ButtonInteraction::Idle, false)).fg;
-    let bright_fg = resolve_button_colors(theme, query(ButtonInteraction::Hovered, false)).fg;
+    });
+    let base_fg = idle_c.fg;
+    let bright_fg = hover_c.fg;
 
     let mut base_style = SquircleStyle::filled(theme.scaled(props.size.radius_px()), idle_c.bg);
     if let Some((bc, bw)) = active_c.border {
@@ -687,8 +630,7 @@ pub fn skra_button(
         SpringPlayback::Running
     };
     let (surface_spec, base_fg, bright_fg) = resolve_surface_spec(theme, &props, state, playback);
-    let fg_active =
-        surface_spec.hover_target > 0.5 || surface_spec.press_target > 0.5 || props.selected;
+    let fg_active = surface_spec.hover_target > 0.5 || surface_spec.press_target > 0.5;
     let id_key = format!("{:?}", props.id);
     let content_el = build_animated_button_content(
         theme,
@@ -716,9 +658,7 @@ pub fn skra_button(
         .child(build_animated_surface(&id_key, surface_spec))
         .child(content_el);
 
-    if props.width == ButtonWidth::Full {
-        root = root.w_full();
-    } else if props.label.is_none() {
+    if props.label.is_none() {
         root = root.w(h);
     }
     let show_focus_ring = !props.disabled

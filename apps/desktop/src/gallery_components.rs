@@ -26,14 +26,6 @@ use crate::ui::switch::{SwitchProps, SwitchUiState, switch};
 use crate::ui::toast::{ToastAction, ToastHost, ToastSeverity, ToastSpec};
 use crate::ui::tooltip::{TooltipController, TooltipSide};
 
-/// Interactive state for the Buttons tab toggle showcase.
-pub struct ButtonLabDemoState {
-    pub filter_selected: bool,
-    pub pinned_selected: bool,
-    pub states: [ButtonInteractionState; 2],
-    pub focuses: [FocusHandle; 2],
-}
-
 /// Self-contained interactive demo state for all M5.1b UI primitives in the Design Lab.
 pub struct LabComponentsState {
     // Global top bar real animated segmented control measures
@@ -47,7 +39,6 @@ pub struct LabComponentsState {
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
     pub btn_focuses: [FocusHandle; 13],
-    pub btn_demo: ButtonLabDemoState,
 
     // Controls tab
     pub demo_seg_idx: usize,
@@ -126,12 +117,6 @@ impl LabComponentsState {
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            btn_demo: ButtonLabDemoState {
-                filter_selected: true,
-                pinned_selected: false,
-                states: core::array::from_fn(|_| ButtonInteractionState::new()),
-                focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            },
             demo_seg_idx: 0,
             demo_seg_sm_idx: 1,
             demo_seg_measure: SegmentedMeasureState::new(),
@@ -776,17 +761,30 @@ impl GalleryFoundationView {
             .child(card)
     }
 
+    pub(crate) fn section_spinners(&self) -> Div {
+        v_flex()
+            .w_full()
+            .gap(self.theme.scaled(24.0))
+            .child(self.section_title("Spinners"))
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Variants"))
+                    .child(self.render_spinners_card()),
+            )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("On Inverted Surface"))
+                    .child(self.render_spinners_inverted_card()),
+            )
+    }
+
     pub(crate) fn section_feedback(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         v_flex()
             .w_full()
             .gap(self.theme.scaled(24.0))
             .child(self.section_title("Feedback"))
-            .child(
-                v_flex()
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Loading Spinners"))
-                    .child(self.render_spinners_card()),
-            )
             .child(
                 v_flex()
                     .gap(self.theme.scaled(12.0))
@@ -809,6 +807,29 @@ impl GalleryFoundationView {
 
     fn render_spinners_card(&self) -> Div {
         let p = self.theme.palette;
+        let size_item =
+            |id: String, variant: SpinnerVariant, size: SpinnerSize, label: &'static str| {
+                v_flex()
+                    .items_center()
+                    .gap(self.theme.scaled(8.0))
+                    .child(
+                        div()
+                            .h(self.theme.scaled(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(spinner(
+                                &self.theme,
+                                &SpinnerProps::new(id).variant(variant).size(size),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.theme.scaled(12.0))
+                            .text_color(p.on_surface_variant)
+                            .child(label),
+                    )
+            };
         let mut grid = h_flex().w_full().flex_wrap().gap(self.theme.scaled(16.0));
         for variant in SpinnerVariant::ALL {
             let id_base = match variant {
@@ -818,46 +839,92 @@ impl GalleryFoundationView {
                 SpinnerVariant::Orbit => "orbit",
             };
             let tile = v_flex()
-                .flex_1()
-                .min_w(self.theme.scaled(168.0))
-                .gap(self.theme.scaled(14.0))
-                .p(self.theme.scaled(16.0))
+                .w_full()
+                .gap(self.theme.scaled(16.0))
+                .p(self.theme.scaled(18.0))
                 .child(
                     div()
-                        .text_size(self.theme.scaled(14.0))
+                        .text_size(self.theme.scaled(14.5))
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(p.on_surface)
                         .child(variant.label()),
                 )
                 .child(
                     h_flex()
-                        .items_center()
-                        .gap(self.theme.scaled(20.0))
-                        .child(spinner(
-                            &self.theme,
-                            &SpinnerProps::new(format!("lab-spin-{id_base}-sm"))
-                                .variant(variant)
-                                .size(SpinnerSize::Sm),
+                        .items_end()
+                        .gap(self.theme.scaled(22.0))
+                        .child(size_item(
+                            format!("lab-spin-{id_base}-sm"),
+                            variant,
+                            SpinnerSize::Sm,
+                            "Sm",
                         ))
-                        .child(spinner(
-                            &self.theme,
-                            &SpinnerProps::new(format!("lab-spin-{id_base}-md"))
-                                .variant(variant)
-                                .size(SpinnerSize::Md),
+                        .child(size_item(
+                            format!("lab-spin-{id_base}-md"),
+                            variant,
+                            SpinnerSize::Md,
+                            "Md",
                         ))
-                        .child(spinner(
-                            &self.theme,
-                            &SpinnerProps::new(format!("lab-spin-{id_base}-lg"))
-                                .variant(variant)
-                                .size(SpinnerSize::Lg),
+                        .child(size_item(
+                            format!("lab-spin-{id_base}-lg"),
+                            variant,
+                            SpinnerSize::Lg,
+                            "Lg",
                         )),
                 );
-            grid = grid.child(self.level2_surface(14.0).flex_1().child(tile));
+            grid = grid.child(
+                self.level2_surface(14.0)
+                    .flex_1()
+                    .min_w(self.theme.scaled(180.0))
+                    .child(tile),
+            );
         }
         self.level1_card(20.0)
             .w_full()
             .p(self.theme.scaled(20.0))
             .child(grid)
+    }
+
+    fn render_spinners_inverted_card(&self) -> Div {
+        use crate::theme::squircle::{SquircleStyle, squircle_box};
+
+        let p = self.theme.palette;
+        let mut row = h_flex().w_full().flex_wrap().gap(self.theme.scaled(14.0));
+        for variant in SpinnerVariant::ALL {
+            let id_base = match variant {
+                SpinnerVariant::Comet => "comet",
+                SpinnerVariant::BreathingArc => "breathing",
+                SpinnerVariant::Petal => "petal",
+                SpinnerVariant::Orbit => "orbit",
+            };
+            let pill = squircle_box(SquircleStyle::filled(self.theme.scaled(12.0), p.primary))
+                .px(self.theme.scaled(16.0))
+                .py(self.theme.scaled(11.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(self.theme.scaled(10.0))
+                        .child(spinner(
+                            &self.theme,
+                            &SpinnerProps::new(format!("lab-spin-inv-{id_base}"))
+                                .variant(variant)
+                                .size(SpinnerSize::Sm)
+                                .color(p.on_primary),
+                        ))
+                        .child(
+                            div()
+                                .text_size(self.theme.scaled(14.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.on_primary)
+                                .child(variant.label()),
+                        ),
+                );
+            row = row.child(pill);
+        }
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(20.0))
+            .child(row)
     }
 
     fn render_kbd_card(&self) -> Div {
