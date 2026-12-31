@@ -351,9 +351,9 @@ impl ButtonInteractionState {
                 }
             }
             LayerRollState::ExitingUp => {
-                // Only hand back to `Entering` at `t <= 0.24` where BOTH curves have `alpha == 0.0`
+                // Only hand back to `Entering` at `t <= 0.18` where BOTH curves have `alpha == 0.0`
                 // so crossing the exit tail never causes a phantom opacity flash below center.
-                if t <= 0.24 {
+                if t <= 0.18 {
                     LayerRollState::Entering
                 } else if entering && t >= 0.995 {
                     LayerRollState::Settled
