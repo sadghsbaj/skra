@@ -15,13 +15,62 @@ pub mod switch;
 pub mod toast;
 pub mod tooltip;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui_kit::{
-    Div, Hsla, LineCap, LineJoin, ParentElement as _, PathBuilder, PathStyle, Pixels,
-    StrokeOptions, Styled as _, canvas, div, hsla, point, px,
+    DispatchPhase, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap, LineJoin,
+    MouseDownEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, StrokeOptions, Styled as _,
+    Window, canvas, div, hsla, px, svg,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_canvas};
+
+static KEYBOARD_FOCUS_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether `focus_handle` should display a keyboard focus-visible ring.
+///
+/// Unlike GPUI's `window.last_input_was_keyboard()`, which clears on every `MouseMoveEvent`,
+/// this follows W3C `:focus-visible`: keyboard input (`KeyDown`) enables focus rings and keeps
+/// them visible across incidental pointer movement until an actual pointer click (`MouseDown`).
+#[must_use]
+pub fn is_focus_visible(focus_handle: &FocusHandle, window: &Window) -> bool {
+    if !focus_handle.is_focused(window) {
+        return false;
+    }
+    if window.last_input_was_keyboard() {
+        KEYBOARD_FOCUS_VISIBLE.store(true, Ordering::Relaxed);
+        return true;
+    }
+    KEYBOARD_FOCUS_VISIBLE.load(Ordering::Relaxed)
+}
+
+/// Zero-size window-level listener element that enables keyboard focus-visible mode on
+/// `KeyDownEvent` and clears it only on `MouseDownEvent` (never on `MouseMoveEvent`).
+#[must_use]
+pub fn focus_modality_tracker() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |_bounds, (), window, _cx| {
+            window.on_key_event(|_ev: &KeyDownEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Capture
+                    && !KEYBOARD_FOCUS_VISIBLE.swap(true, Ordering::Relaxed)
+                {
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event(|_ev: &MouseDownEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Capture
+                    && KEYBOARD_FOCUS_VISIBLE.swap(false, Ordering::Relaxed)
+                {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
 
 /// Shared desktop control sizing tiers calibrated at `100%` scale (`16 px` base body).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -246,216 +295,90 @@ pub enum UiIcon {
     Trash,
 }
 
-/// Renders a GPU-stroked [`UiIcon`] centered inside a square `size` box.
+impl UiIcon {
+    /// Canonical Lucide SVG path resolved via [`crate::assets::SkraAssets`].
+    #[must_use]
+    pub const fn asset_path(self) -> &'static str {
+        match self {
+            Self::Close => "icons/x.svg",
+            Self::Check => "icons/check.svg",
+            Self::ChevronDown => "icons/chevron-down.svg",
+            Self::ChevronRight => "icons/chevron-right.svg",
+            Self::ChevronLeft => "icons/chevron-left.svg",
+            Self::ChevronsUpDown => "icons/chevrons-up-down.svg",
+            Self::Plus => "icons/plus.svg",
+            Self::Search => "icons/search.svg",
+            Self::CheckCircle => "icons/circle-check.svg",
+            Self::InfoCircle => "icons/info.svg",
+            Self::AlertTriangle => "icons/triangle-alert.svg",
+            Self::AlertCircle => "icons/circle-alert.svg",
+            Self::Copy => "icons/copy.svg",
+            Self::Download => "icons/download.svg",
+            Self::Folder => "icons/folder.svg",
+            Self::Trash => "icons/trash.svg",
+        }
+    }
+
+    /// Exhaustive icon catalog verified by unit tests against embedded Lucide assets.
+    pub const ALL: [Self; 16] = [
+        Self::Close,
+        Self::Check,
+        Self::ChevronDown,
+        Self::ChevronRight,
+        Self::ChevronLeft,
+        Self::ChevronsUpDown,
+        Self::Plus,
+        Self::Search,
+        Self::CheckCircle,
+        Self::InfoCircle,
+        Self::AlertTriangle,
+        Self::AlertCircle,
+        Self::Copy,
+        Self::Download,
+        Self::Folder,
+        Self::Trash,
+    ];
+}
+
+/// Renders a crisp Lucide SVG [`UiIcon`] via GPUI's native vector asset pipeline.
 #[must_use]
-pub fn render_icon(icon: UiIcon, size: Pixels, stroke_px: f32, color: Hsla) -> Div {
-    div().w(size).h(size).flex_shrink_0().child(
-        canvas(
-            move |_bounds, _window, _cx| (),
-            move |bounds, (), window, _cx| {
-                let w = f32::from(bounds.size.width);
-                let h = f32::from(bounds.size.height);
-                if !w.is_finite() || !h.is_finite() || w <= 1.0 || h <= 1.0 {
-                    return;
-                }
-                let x0 = f32::from(bounds.origin.x);
-                let y0 = f32::from(bounds.origin.y);
-                let pt = |nx: f32, ny: f32| point(px(x0 + nx * w), px(y0 + ny * h));
-                let mut pb = rounded_stroke(stroke_px);
-                trace_icon(&mut pb, icon, pt);
-                if let Ok(path) = pb.build() {
-                    window.paint_path(path, color);
-                }
-            },
-        )
-        .size_full(),
-    )
+pub fn render_icon(icon: UiIcon, size: Pixels, _stroke_px: f32, color: Hsla) -> Div {
+    div()
+        .w(size)
+        .h(size)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(svg().path(icon.asset_path()).size(size).text_color(color))
 }
 
-fn trace_icon(
-    pb: &mut PathBuilder,
-    icon: UiIcon,
-    pt: impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
-) {
-    match icon {
-        UiIcon::Close
-        | UiIcon::Check
-        | UiIcon::ChevronDown
-        | UiIcon::ChevronRight
-        | UiIcon::ChevronLeft
-        | UiIcon::ChevronsUpDown
-        | UiIcon::Plus
-        | UiIcon::Search => trace_navigation_icon(pb, icon, &pt),
-        UiIcon::CheckCircle
-        | UiIcon::InfoCircle
-        | UiIcon::AlertTriangle
-        | UiIcon::AlertCircle
-        | UiIcon::Copy
-        | UiIcon::Download
-        | UiIcon::Folder
-        | UiIcon::Trash => trace_action_icon(pb, icon, &pt),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource as _;
 
-fn trace_navigation_icon(
-    pb: &mut PathBuilder,
-    icon: UiIcon,
-    pt: &impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
-) {
-    match icon {
-        UiIcon::Close => {
-            pb.move_to(pt(0.24, 0.24));
-            pb.line_to(pt(0.76, 0.76));
-            pb.move_to(pt(0.76, 0.24));
-            pb.line_to(pt(0.24, 0.76));
-        }
-        UiIcon::Check => {
-            pb.move_to(pt(0.20, 0.53));
-            pb.line_to(pt(0.42, 0.75));
-            pb.line_to(pt(0.82, 0.28));
-        }
-        UiIcon::ChevronDown => {
-            pb.move_to(pt(0.24, 0.38));
-            pb.line_to(pt(0.50, 0.64));
-            pb.line_to(pt(0.76, 0.38));
-        }
-        UiIcon::ChevronRight => {
-            pb.move_to(pt(0.38, 0.24));
-            pb.line_to(pt(0.64, 0.50));
-            pb.line_to(pt(0.38, 0.76));
-        }
-        UiIcon::ChevronLeft => {
-            pb.move_to(pt(0.62, 0.24));
-            pb.line_to(pt(0.36, 0.50));
-            pb.line_to(pt(0.62, 0.76));
-        }
-        UiIcon::ChevronsUpDown => {
-            pb.move_to(pt(0.30, 0.38));
-            pb.line_to(pt(0.50, 0.20));
-            pb.line_to(pt(0.70, 0.38));
-            pb.move_to(pt(0.30, 0.62));
-            pb.line_to(pt(0.50, 0.80));
-            pb.line_to(pt(0.70, 0.62));
-        }
-        UiIcon::Plus => {
-            pb.move_to(pt(0.50, 0.20));
-            pb.line_to(pt(0.50, 0.80));
-            pb.move_to(pt(0.20, 0.50));
-            pb.line_to(pt(0.80, 0.50));
-        }
-        UiIcon::Search => {
-            trace_circle(pb, 0.44, 0.44, 0.26, pt);
-            pb.move_to(pt(0.63, 0.63));
-            pb.line_to(pt(0.84, 0.84));
-        }
-        _ => {}
-    }
-}
+    use super::UiIcon;
+    use crate::assets::SkraAssets;
 
-fn trace_action_icon(
-    pb: &mut PathBuilder,
-    icon: UiIcon,
-    pt: &impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
-) {
-    match icon {
-        UiIcon::CheckCircle => {
-            trace_circle(pb, 0.50, 0.50, 0.39, pt);
-            pb.move_to(pt(0.33, 0.51));
-            pb.line_to(pt(0.45, 0.63));
-            pb.line_to(pt(0.68, 0.38));
-        }
-        UiIcon::InfoCircle => {
-            trace_circle(pb, 0.50, 0.50, 0.39, pt);
-            pb.move_to(pt(0.50, 0.46));
-            pb.line_to(pt(0.50, 0.68));
-            pb.move_to(pt(0.50, 0.32));
-            pb.line_to(pt(0.50, 0.33));
-        }
-        UiIcon::AlertTriangle => {
-            pb.move_to(pt(0.50, 0.14));
-            pb.line_to(pt(0.88, 0.82));
-            pb.line_to(pt(0.12, 0.82));
-            pb.close();
-            pb.move_to(pt(0.50, 0.40));
-            pb.line_to(pt(0.50, 0.58));
-            pb.move_to(pt(0.50, 0.70));
-            pb.line_to(pt(0.50, 0.71));
-        }
-        UiIcon::AlertCircle => {
-            trace_circle(pb, 0.50, 0.50, 0.39, pt);
-            pb.move_to(pt(0.50, 0.31));
-            pb.line_to(pt(0.50, 0.54));
-            pb.move_to(pt(0.50, 0.67));
-            pb.line_to(pt(0.50, 0.68));
-        }
-        UiIcon::Copy => {
-            pb.move_to(pt(0.22, 0.62));
-            pb.line_to(pt(0.18, 0.62));
-            pb.line_to(pt(0.18, 0.18));
-            pb.line_to(pt(0.62, 0.18));
-            pb.line_to(pt(0.62, 0.22));
-            pb.move_to(pt(0.38, 0.38));
-            pb.line_to(pt(0.82, 0.38));
-            pb.line_to(pt(0.82, 0.82));
-            pb.line_to(pt(0.38, 0.82));
-            pb.close();
-        }
-        UiIcon::Download => {
-            pb.move_to(pt(0.18, 0.64));
-            pb.line_to(pt(0.18, 0.80));
-            pb.line_to(pt(0.82, 0.80));
-            pb.line_to(pt(0.82, 0.64));
-            pb.move_to(pt(0.50, 0.18));
-            pb.line_to(pt(0.50, 0.60));
-            pb.move_to(pt(0.33, 0.44));
-            pb.line_to(pt(0.50, 0.61));
-            pb.line_to(pt(0.67, 0.44));
-        }
-        UiIcon::Folder => {
-            pb.move_to(pt(0.16, 0.24));
-            pb.line_to(pt(0.40, 0.24));
-            pb.line_to(pt(0.48, 0.34));
-            pb.line_to(pt(0.84, 0.34));
-            pb.line_to(pt(0.84, 0.78));
-            pb.line_to(pt(0.16, 0.78));
-            pb.close();
-        }
-        UiIcon::Trash => {
-            pb.move_to(pt(0.18, 0.28));
-            pb.line_to(pt(0.82, 0.28));
-            pb.move_to(pt(0.38, 0.28));
-            pb.line_to(pt(0.38, 0.18));
-            pb.line_to(pt(0.62, 0.18));
-            pb.line_to(pt(0.62, 0.28));
-            pb.move_to(pt(0.26, 0.28));
-            pb.line_to(pt(0.30, 0.82));
-            pb.line_to(pt(0.70, 0.82));
-            pb.line_to(pt(0.74, 0.28));
-            pb.move_to(pt(0.43, 0.44));
-            pb.line_to(pt(0.44, 0.68));
-            pb.move_to(pt(0.57, 0.44));
-            pb.line_to(pt(0.56, 0.68));
-        }
-        _ => {}
-    }
-}
-
-fn trace_circle(
-    pb: &mut PathBuilder,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    pt: &impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
-) {
-    let steps = 16usize;
-    for i in 0..=steps {
-        let t = (f32::from(u16::try_from(i).unwrap_or(0)) / 16.0) * core::f32::consts::TAU;
-        let (s, c) = t.sin_cos();
-        let p = pt(cx + radius * c, cy + radius * s);
-        if i == 0 {
-            pb.move_to(p);
-        } else {
-            pb.line_to(p);
+    #[test]
+    fn all_ui_icons_resolve_to_valid_embedded_lucide_svgs() {
+        for icon in UiIcon::ALL {
+            let loaded = SkraAssets.load(icon.asset_path());
+            assert!(
+                loaded.is_ok(),
+                "failed loading icon {:?} ({})",
+                icon,
+                icon.asset_path()
+            );
+            let bytes = loaded.ok().flatten();
+            assert!(
+                bytes
+                    .as_deref()
+                    .is_some_and(|b| b.windows(4).any(|w| w == b"<svg")),
+                "missing or invalid Lucide SVG payload for {:?} ({})",
+                icon,
+                icon.asset_path()
+            );
         }
     }
 }

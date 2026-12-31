@@ -20,18 +20,49 @@ const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsM
 const JETBRAINS_MONO_MEDIUM: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.otf");
 const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.otf");
 
-/// Unified asset source for `skra-desktop` delegating icon & built-in component assets
-/// to `gpui_kit::assets::Assets`.
+gpui_kit::assets::icon_assets!(
+    SkraLucideIcons,
+    [
+        X,
+        Check,
+        ChevronDown,
+        ChevronRight,
+        ChevronLeft,
+        ChevronsUpDown,
+        Plus,
+        Search,
+        CircleCheck,
+        Info,
+        TriangleAlert,
+        CircleAlert,
+        Copy,
+        Download,
+        Folder,
+        Trash,
+    ]
+);
+
+/// Unified asset source for `skra-desktop` serving Skra's curated Lucide SVG set with
+/// fallback to `gpui_kit::assets::Assets` for built-in component assets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SkraAssets;
 
 impl AssetSource for SkraAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = SkraLucideIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        gpui_kit::assets::Assets.list(path)
+        let mut items = SkraLucideIcons.list(path)?;
+        for extra in gpui_kit::assets::Assets.list(path)? {
+            if !items.contains(&extra) {
+                items.push(extra);
+            }
+        }
+        Ok(items)
     }
 }
 

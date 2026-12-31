@@ -701,29 +701,8 @@ impl ToastHost {
         )
     }
 
-    fn render_toast_copy(theme: &SkraTheme, rec: &ToastRecord) -> Div {
+    fn render_toast_layout(theme: &SkraTheme, rec: &ToastRecord, actions: Div) -> Div {
         let p = theme.palette;
-        let mut copy = v_flex().flex_1().min_w_0().gap(theme.scaled(2.0)).child(
-            div()
-                .text_size(theme.scaled(13.5))
-                .line_height(theme.scaled(18.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.on_surface)
-                .child(rec.title.clone()),
-        );
-        if let Some(desc) = &rec.description {
-            copy = copy.child(
-                div()
-                    .text_size(theme.scaled(12.5))
-                    .line_height(theme.scaled(16.5))
-                    .text_color(p.on_surface_variant)
-                    .child(desc.clone()),
-            );
-        }
-        copy
-    }
-
-    fn render_toast_inner_static(theme: &SkraTheme, rec: &ToastRecord, window: &Window) -> Div {
         let icon = render_icon(
             rec.severity.icon(),
             theme.scaled(16.0),
@@ -731,6 +710,48 @@ impl ToastHost {
             rec.severity.icon_color(theme),
         );
 
+        // Header row: icon, title, optional action button, and close button are ALWAYS
+        // pixel-centered along the exact same horizontal axis (for 1-line and multi-line toasts).
+        let header = h_flex()
+            .w_full()
+            .min_h(theme.scaled(24.0))
+            .items_center()
+            .gap(theme.scaled(10.0))
+            .child(icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme.scaled(13.5))
+                    .line_height(theme.scaled(18.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.on_surface)
+                    .child(rec.title.clone()),
+            )
+            .child(actions);
+
+        let mut body = v_flex().w_full().child(header);
+        if let Some(desc) = &rec.description {
+            // Description aligns flush left with the title (`16 px` icon + `10 px` gap = `26 px`)
+            // and clamps gracefully at 2 lines with ellipsis (`line_clamp(2)`).
+            body = body.child(
+                div()
+                    .w_full()
+                    .pl(theme.scaled(26.0))
+                    .pr(theme.scaled(6.0))
+                    .mt(theme.scaled(3.0))
+                    .line_clamp(2)
+                    .text_size(theme.scaled(12.5))
+                    .line_height(theme.scaled(17.0))
+                    .text_color(p.on_surface_variant)
+                    .child(desc.clone()),
+            );
+        }
+        body
+    }
+
+    fn render_toast_inner_static(theme: &SkraTheme, rec: &ToastRecord, window: &Window) -> Div {
         let mut actions = h_flex()
             .flex_shrink_0()
             .items_center()
@@ -761,13 +782,7 @@ impl ToastHost {
             |_, _, _| {},
         ));
 
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap(theme.scaled(10.0))
-            .child(icon)
-            .child(Self::render_toast_copy(theme, rec))
-            .child(actions)
+        Self::render_toast_layout(theme, rec, actions)
     }
 
     fn render_toast_inner(
@@ -777,13 +792,6 @@ impl ToastHost {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = rec.id;
-        let icon = render_icon(
-            rec.severity.icon(),
-            theme.scaled(16.0),
-            1.8,
-            rec.severity.icon_color(theme),
-        );
-
         let mut actions = h_flex()
             .flex_shrink_0()
             .items_center()
@@ -827,13 +835,7 @@ impl ToastHost {
             },
         ));
 
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap(theme.scaled(10.0))
-            .child(icon)
-            .child(Self::render_toast_copy(theme, rec))
-            .child(actions)
+        Self::render_toast_layout(theme, rec, actions)
     }
 }
 

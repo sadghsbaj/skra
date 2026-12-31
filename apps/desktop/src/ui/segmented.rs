@@ -23,7 +23,7 @@ use crate::theme::motion::spatial_control;
 use crate::theme::squircle::{
     DEFAULT_SQUIRCLE_EXPONENT, ShadowElevation, SquircleStyle, scale_alpha, squircle_box,
 };
-use crate::ui::focus_ring_overlay_custom;
+use crate::ui::{focus_ring_overlay_custom, is_focus_visible};
 
 /// Sizing tiers for [`segmented_control`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -316,7 +316,7 @@ pub fn segmented_control(
     let show_focus = props
         .focus_handle
         .as_ref()
-        .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+        .is_some_and(|fh| is_focus_visible(fh, window));
     let pill_focus_gap = match props.size {
         SegmentedSize::Sm => 1.0,
         SegmentedSize::Md => 1.5,

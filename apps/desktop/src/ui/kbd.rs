@@ -10,10 +10,11 @@
 
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    Div, FontWeight, Hsla, ParentElement as _, SharedString, Styled as _, div, hsla, px,
+    BoxShadow, Div, FontWeight, Hsla, ParentElement as _, SharedString, Styled as _, div, hsla,
+    point, px,
 };
 
-use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_box};
+use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_box};
 use crate::theme::{SkraTheme, tabular_nums};
 use crate::ui::{UiIcon, render_icon};
 
@@ -273,7 +274,7 @@ fn render_menu_shortcut(
         .flex_shrink_0()
         .whitespace_nowrap()
         .font_features(tabular_nums())
-        .text_size(theme.scaled(11.5))
+        .text_size(theme.scaled(12.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(shortcut.format(platform))
@@ -306,6 +307,7 @@ fn render_tooltip_caps(
         shortcut,
         platform,
         style,
+        None,
         text_color,
         (19.0, 5.5, 11.0, 3.0),
     )
@@ -320,33 +322,53 @@ fn render_inline_caps(
     let p = theme.palette;
     let hc = theme.is_high_contrast;
     let dim = if disabled { 0.42 } else { 1.0 };
-    let (style, fg) = if hc {
+    let (style, keycap_lip, fg) = if hc {
         (
             SquircleStyle::filled(theme.scaled(6.0), p.surface_container_high)
                 .with_exponent(3.2)
                 .with_border(p.outline, px(1.25)),
+            None,
             scale_alpha(p.on_surface, dim),
         )
     } else if theme.is_dark {
         (
-            SquircleStyle::filled(theme.scaled(6.0), hsla(0.0, 0.0, 1.0, 0.075 * dim))
+            SquircleStyle::filled(theme.scaled(6.0), hsla(0.0, 0.0, 1.0, 0.068 * dim))
                 .with_exponent(3.2)
-                .with_top_highlight(
-                    hsla(0.0, 0.0, 1.0, 0.13 * dim),
-                    hsla(0.0, 0.0, 1.0, 0.02 * dim),
-                )
-                .with_elevation_shadow(ShadowElevation::Micro, hsla(0.0, 0.0, 0.0, 0.32 * dim)),
-            scale_alpha(p.on_surface, 0.84 * dim),
+                .with_border(hsla(0.0, 0.0, 1.0, 0.11 * dim), px(1.0)),
+            Some(BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.42 * dim),
+                offset: point(px(0.0), px(1.5)),
+                blur_radius: px(0.5),
+                spread_radius: px(0.0),
+                inset: false,
+            }),
+            scale_alpha(p.on_surface, 0.86 * dim),
         )
     } else {
         (
-            SquircleStyle::filled(theme.scaled(6.0), hsla(0.0, 0.0, 0.0, 0.062 * dim))
-                .with_exponent(3.2),
-            scale_alpha(p.on_surface, 0.80 * dim),
+            SquircleStyle::filled(theme.scaled(6.0), scale_alpha(p.surface_bright, dim))
+                .with_exponent(3.2)
+                .with_border(hsla(0.0, 0.0, 0.0, 0.11 * dim), px(1.0)),
+            Some(BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, 0.08 * dim),
+                offset: point(px(0.0), px(1.5)),
+                blur_radius: px(0.5),
+                spread_radius: px(0.0),
+                inset: false,
+            }),
+            scale_alpha(p.on_surface, 0.84 * dim),
         )
     };
 
-    render_cap_group(theme, shortcut, platform, style, fg, (22.0, 6.5, 11.5, 4.0))
+    render_cap_group(
+        theme,
+        shortcut,
+        platform,
+        style,
+        keycap_lip.as_ref(),
+        fg,
+        (22.0, 6.5, 11.5, 4.0),
+    )
 }
 
 fn render_cap_group(
@@ -354,12 +376,13 @@ fn render_cap_group(
     shortcut: &Shortcut,
     platform: ShortcutPlatform,
     cap_style: SquircleStyle,
+    keycap_lip: Option<&BoxShadow>,
     fg: Hsla,
     metrics: (f32, f32, f32, f32),
 ) -> Div {
     let (h_px, px_px, font_px, gap_px) = metrics;
     let make_cap = |tok: SharedString| {
-        squircle_box(cap_style)
+        let mut cap = squircle_box(cap_style)
             .h(theme.scaled(h_px))
             .min_w(theme.scaled(h_px))
             .px(theme.scaled(px_px))
@@ -371,7 +394,11 @@ fn render_cap_group(
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
             .whitespace_nowrap()
-            .child(tok)
+            .child(tok);
+        if let Some(lip) = keycap_lip {
+            cap = cap.rounded(cap_style.radius).shadow(vec![lip.clone()]);
+        }
+        cap
     };
 
     let mut row = h_flex()

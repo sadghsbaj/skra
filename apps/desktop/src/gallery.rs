@@ -930,7 +930,8 @@ impl Render for GalleryFoundationView {
             .size_full()
             .bg(self.shell_canvas_bg())
             .font_family(self.theme.ui_font_family.clone())
-            .text_color(p.on_surface);
+            .text_color(p.on_surface)
+            .child(crate::ui::focus_modality_tracker());
 
         if show_csd_bar {
             root = root.child(self.render_csd_drag_bar(cx));

@@ -244,7 +244,6 @@ fn build_demo_dropdown_items() -> Vec<MenuItem> {
             icon: Some(UiIcon::Folder),
             mode: SubmenuMode::Morph,
             items: vec![
-                MenuItem::Header("Folders".into()),
                 MenuItem::Action {
                     id: "dir-projects".into(),
                     label: "Projects".into(),
@@ -1014,12 +1013,15 @@ impl GalleryFoundationView {
         let p = self.theme.palette;
         let row = |label: &'static str, sc: Shortcut| {
             h_flex()
+                .w_full()
                 .items_center()
-                .gap(self.theme.scaled(10.0))
+                .justify_between()
+                .py(self.theme.scaled(6.0))
                 .child(
                     div()
                         .text_size(self.theme.scaled(14.0))
-                        .text_color(p.on_surface_variant)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.on_surface)
                         .child(label),
                 )
                 .child(kbd(&self.theme, &sc, KbdVariant::Inline, false))
@@ -1028,19 +1030,18 @@ impl GalleryFoundationView {
             .w_full()
             .p(self.theme.scaled(22.0))
             .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(self.theme.scaled(24.0))
+                    .max_w(self.theme.scaled(360.0))
+                    .gap(self.theme.scaled(4.0))
                     .child(row("Command Palette", Shortcut::primary("K")))
-                    .child(row("Export", Shortcut::primary_shift("E")))
+                    .child(row("Export Bundle", Shortcut::primary_shift("E")))
                     .child(row(
                         "Go to Inbox",
                         Shortcut::key_only(KeyToken::Char("G".into()))
                             .then(KeyToken::Char("I".into())),
                     ))
-                    .child(row("Dismiss", Shortcut::key_only(KeyToken::Escape))),
+                    .child(row("Dismiss Overlay", Shortcut::key_only(KeyToken::Escape))),
             )
     }
 

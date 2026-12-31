@@ -20,7 +20,10 @@ use gpui_kit::{
 
 use crate::theme::SkraTheme;
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
-use crate::ui::{ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, render_icon};
+use crate::ui::{
+    ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, is_focus_visible,
+    render_icon,
+};
 
 /// Visual hierarchy variants for [`SkraButton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,16 +166,16 @@ fn resolve_primary_colors(
         p.primary
     } else if theme.is_dark {
         if pressed {
-            rgb(0xDC_DBD8).into()
-        } else if hovered {
             rgb(0xFF_FFFF).into()
+        } else if hovered {
+            rgb(0xF3_F4F6).into()
         } else {
-            p.primary
+            rgb(0xE4_E6EA).into()
         }
     } else if pressed {
-        rgb(0x08_090A).into()
+        rgb(0x34_3841).into()
     } else if hovered {
-        rgb(0x24_262A).into()
+        rgb(0x25_282F).into()
     } else {
         p.primary
     };
@@ -264,16 +267,16 @@ fn resolve_destructive_colors(
         p.error
     } else if theme.is_dark {
         if pressed {
-            rgb(0xBD_303F).into()
+            rgb(0xEC_5B6A).into()
         } else if hovered {
-            rgb(0xE2_4A59).into()
+            rgb(0xE1_4958).into()
         } else {
             rgb(0xD6_3B4B).into()
         }
     } else if pressed {
-        rgb(0x9D_3442).into()
+        rgb(0xE0_5263).into()
     } else if hovered {
-        rgb(0xB4_404F).into()
+        rgb(0xD4_4253).into()
     } else {
         p.error
     };
@@ -446,7 +449,7 @@ pub fn skra_button(
         && props
             .focus_handle
             .as_ref()
-            .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+            .is_some_and(|fh| is_focus_visible(fh, window));
     let content = build_button_content(theme, &props, colors.fg);
 
     let mut root = div()
@@ -637,7 +640,7 @@ pub fn close_button(
     let show_focus = props
         .focus_handle
         .as_ref()
-        .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+        .is_some_and(|fh| is_focus_visible(fh, window));
 
     let hov = Rc::clone(&state.hovered);
     let prs_d = Rc::clone(&state.pressed);

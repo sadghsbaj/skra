@@ -18,7 +18,7 @@ use gpui_kit::{
 use crate::theme::motion::spatial_control;
 use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_box};
 use crate::theme::{SkraTheme, tabular_nums};
-use crate::ui::focus_ring_overlay;
+use crate::ui::{focus_ring_overlay, is_focus_visible};
 
 /// Validated, panic-free slider range (`min <= max`, finite bounds, optional positive step).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -469,7 +469,7 @@ pub fn slider(
         && props
             .focus_handle
             .as_ref()
-            .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+            .is_some_and(|fh| is_focus_visible(fh, window));
 
     let ratio = props.range.normalize(props.value);
     let base_half_thumb = f32::from(theme.scaled(11.0));

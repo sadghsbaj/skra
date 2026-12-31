@@ -23,7 +23,7 @@ use crate::ui::menu::{
     OpenGesture, SubmenuMode, first_interactive_index, last_interactive_index,
     step_interactive_index,
 };
-use crate::ui::{UiIcon, focus_ring_overlay, overlay_panel_style, render_icon};
+use crate::ui::{UiIcon, focus_ring_overlay, is_focus_visible, overlay_panel_style, render_icon};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowVisualState {
@@ -36,18 +36,18 @@ enum RowVisualState {
 /// Estimated logical height per row used for smooth `Morph Submenu` height spring targeting.
 #[must_use]
 fn estimate_page_height(items: &[MenuItem], has_back_header: bool) -> f32 {
-    let mut h = 10.0_f32; // 5 px top + 5 px bottom outer padding
+    let mut h = 12.0_f32; // 6 px top + 6 px bottom outer padding
     if has_back_header {
-        h += 39.0;
+        h += 45.0;
     }
     for item in items {
         h += match item {
-            MenuItem::Action { .. } | MenuItem::Submenu { .. } => 30.0,
+            MenuItem::Action { .. } | MenuItem::Submenu { .. } => 34.0,
             MenuItem::Separator => 11.0,
-            MenuItem::Header(_) => 23.0,
+            MenuItem::Header(_) => 26.0,
         };
     }
-    h.min(360.0)
+    h.min(380.0)
 }
 
 impl MenuController {
@@ -121,7 +121,7 @@ impl MenuController {
             MenuTriggerKind::Dropdown => UiIcon::ChevronDown,
             MenuTriggerKind::Select => UiIcon::ChevronsUpDown,
         };
-        let show_focus = self.trigger_focus.is_focused(window) && window.last_input_was_keyboard();
+        let show_focus = is_focus_visible(&self.trigger_focus, window);
         let hov = Rc::clone(&self.trigger_hovered);
         let bounds_sink = Rc::clone(&self.trigger_bounds);
 
@@ -197,7 +197,7 @@ impl MenuController {
 
     fn build_animated_page(&self, theme: &SkraTheme, cx: &mut Context<Self>) -> AnyElement {
         let (back_title, page_items) = self.current_page();
-        let mut list = v_flex().w_full().p(theme.scaled(5.0));
+        let mut list = v_flex().w_full().p(theme.scaled(6.0));
         if let Some(title) = back_title {
             list = list.child(self.render_morph_back_header(theme, title, cx));
         }
@@ -238,9 +238,9 @@ impl MenuController {
     ) -> f32 {
         match self.kind {
             MenuTriggerKind::Select => {
-                f32::from(trigger_b.size.width).max(f32::from(theme.scaled(148.0)))
+                f32::from(trigger_b.size.width).max(f32::from(theme.scaled(176.0)))
             }
-            MenuTriggerKind::Dropdown => f32::from(theme.scaled(156.0)),
+            MenuTriggerKind::Dropdown => f32::from(theme.scaled(214.0)),
         }
     }
 
@@ -450,10 +450,12 @@ impl MenuController {
         let hovered = self.back_hovered.get();
         let pressed = self.back_pressed.get();
         let style = Self::morph_back_header_style(theme, hovered, pressed);
-        let sep_color = if theme.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.08)
+        let sep_color = if theme.is_high_contrast {
+            p.outline_variant
+        } else if theme.is_dark {
+            hsla(0.0, 0.0, 1.0, 0.11)
         } else {
-            hsla(0.0, 0.0, 0.0, 0.07)
+            hsla(0.0, 0.0, 0.0, 0.09)
         };
         let chevron_color = if hovered || pressed {
             p.on_surface
@@ -484,12 +486,12 @@ impl MenuController {
                         self.id
                     ))))
                     .w_full()
-                    .h(theme.scaled(32.0))
-                    .px(theme.scaled(8.0))
+                    .h(theme.scaled(34.0))
+                    .px(theme.scaled(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(theme.scaled(6.0))
+                    .gap(theme.scaled(8.0))
                     .on_hover(cx.listener(move |this, is_hov, window, cx| {
                         hov.set(*is_hov);
                         if *is_hov && this.highlighted.is_some() {
@@ -522,8 +524,8 @@ impl MenuController {
                             .left(theme.scaled(chevron_nudge))
                             .child(render_icon(
                                 UiIcon::ChevronLeft,
-                                theme.scaled(14.0),
-                                1.85,
+                                theme.scaled(15.0),
+                                1.8,
                                 chevron_color,
                             )),
                     )
@@ -540,8 +542,8 @@ impl MenuController {
             .child(
                 div()
                     .w_full()
-                    .px(theme.scaled(6.0))
-                    .py(theme.scaled(4.0))
+                    .px(theme.scaled(4.0))
+                    .py(theme.scaled(5.0))
                     .child(div().w_full().h(px(1.0)).bg(sep_color)),
             )
     }
@@ -564,7 +566,7 @@ impl MenuController {
             MenuItem::Submenu { icon, .. } => icon.is_some(),
             _ => false,
         });
-        let mut list = v_flex().w_full().p(theme.scaled(5.0));
+        let mut list = v_flex().w_full().p(theme.scaled(6.0));
         for (idx, item) in sub_items.iter().enumerate() {
             list = list.child(self.render_menu_item(theme, idx, item, has_leading, true, cx));
         }
@@ -645,26 +647,26 @@ impl MenuController {
                 let c = if theme.is_high_contrast {
                     p.outline_variant
                 } else if theme.is_dark {
-                    hsla(0.0, 0.0, 1.0, 0.085)
+                    hsla(0.0, 0.0, 1.0, 0.11)
                 } else {
-                    hsla(0.0, 0.0, 0.0, 0.075)
+                    hsla(0.0, 0.0, 0.0, 0.09)
                 };
                 div()
                     .w_full()
-                    .px(theme.scaled(10.0))
+                    .px(theme.scaled(4.0))
                     .py(theme.scaled(5.0))
                     .child(div().w_full().h(px(1.0)).bg(c))
                     .into_any_element()
             }
             MenuItem::Header(title) => div()
                 .w_full()
-                .h(theme.scaled(23.0))
-                .px(theme.scaled(9.0))
+                .h(theme.scaled(26.0))
+                .px(theme.scaled(10.0))
                 .pt(theme.scaled(5.0))
                 .whitespace_nowrap()
                 .text_size(theme.scaled(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(scale_alpha(p.on_surface_variant, 0.78))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(scale_alpha(p.on_surface_variant, 0.72))
                 .child(title.clone())
                 .into_any_element(),
             MenuItem::Action { .. } => {
@@ -728,17 +730,13 @@ impl MenuController {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(theme.scaled(13.5))
-                .font_weight(if is_selected {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
+                .text_size(theme.scaled(14.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(label_fg)
                 .child(label.clone()),
         );
         if let Some(sc) = shortcut {
-            row = row.child(div().pl(theme.scaled(18.0)).child(kbd(
+            row = row.child(div().pl(theme.scaled(22.0)).child(kbd(
                 theme,
                 sc,
                 KbdVariant::Menu,
@@ -832,14 +830,15 @@ impl MenuController {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .pr(theme.scaled(12.0))
-                    .text_size(theme.scaled(13.5))
+                    .pr(theme.scaled(14.0))
+                    .text_size(theme.scaled(14.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(label_fg)
                     .child(label.clone()),
             )
             .child(render_icon(
                 UiIcon::ChevronRight,
-                theme.scaled(13.5),
+                theme.scaled(14.0),
                 1.65,
                 if active || parent_trail {
                     theme.palette.on_surface
@@ -933,7 +932,7 @@ impl MenuController {
                 if active {
                     (p.error, p.error)
                 } else {
-                    (p.on_surface, scale_alpha(p.error, 0.88))
+                    (p.on_surface, p.on_surface_variant)
                 }
             }
         };
@@ -975,7 +974,7 @@ impl MenuController {
             hsla(0.0, 0.0, 0.0, alpha)
         };
 
-        let mut style = SquircleStyle::filled(theme.scaled(8.0), bg);
+        let mut style = SquircleStyle::filled(theme.scaled(8.5), bg);
         if matches!(state, RowVisualState::Active | RowVisualState::Pressed)
             && theme.is_high_contrast
         {
@@ -994,24 +993,24 @@ impl MenuController {
         squircle_box(style)
             .id(ElementId::from(SharedString::from(item_id)))
             .w_full()
-            .h(theme.scaled(30.0))
-            .px(theme.scaled(9.0))
+            .h(theme.scaled(34.0))
+            .px(theme.scaled(10.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(theme.scaled(9.0))
+            .gap(theme.scaled(10.0))
     }
 
     fn render_leading_slot(theme: &SkraTheme, icon: Option<UiIcon>, color: gpui_kit::Hsla) -> Div {
         let slot = div()
-            .w(theme.scaled(15.0))
-            .h(theme.scaled(15.0))
+            .w(theme.scaled(16.0))
+            .h(theme.scaled(16.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center();
         match icon {
-            Some(ic) => slot.child(render_icon(ic, theme.scaled(14.0), 1.65, color)),
+            Some(ic) => slot.child(render_icon(ic, theme.scaled(15.0), 1.65, color)),
             None => slot,
         }
     }

@@ -21,7 +21,7 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::motion::{spatial_control, spatial_exit};
 use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
-use crate::ui::{focus_ring_overlay, rounded_stroke};
+use crate::ui::{focus_ring_overlay, is_focus_visible, rounded_stroke};
 
 /// Tri-state value for [`checkbox`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -211,7 +211,7 @@ fn paint_checkbox_box(
 
     let glyph_alpha = (draw_t * 1.65).clamp(0.0, 1.0);
     let glyph_color = scale_alpha(p.on_primary, dim * glyph_alpha);
-    let stroke_w = f32::from(theme.scaled(3.3));
+    let stroke_w = f32::from(theme.scaled(2.45));
 
     div()
         .relative()
@@ -364,7 +364,7 @@ pub fn checkbox(
         && props
             .focus_handle
             .as_ref()
-            .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+            .is_some_and(|fh| is_focus_visible(fh, window));
 
     let mut box_slot = div()
         .relative()

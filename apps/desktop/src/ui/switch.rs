@@ -22,7 +22,7 @@ use crate::theme::motion::spatial_control;
 use crate::theme::squircle::{
     ShadowElevation, SquircleStyle, lerp_rgba, scale_alpha, squircle_box,
 };
-use crate::ui::focus_ring_overlay_custom;
+use crate::ui::{focus_ring_overlay_custom, is_focus_visible};
 
 /// Interactive hover/press state for a [`switch`] instance.
 #[derive(Clone, Debug, Default)]
@@ -166,7 +166,7 @@ fn build_switch_track(
         && props
             .focus_handle
             .as_ref()
-            .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+            .is_some_and(|fh| is_focus_visible(fh, window));
 
     let theme_copy = theme.clone();
     let checked = props.checked;
