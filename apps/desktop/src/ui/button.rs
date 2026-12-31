@@ -14,16 +14,16 @@ use std::time::{Duration, Instant};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
+    AnimationExt as _, AnyElement, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    ParentElement as _, SharedString, SpringAnimation, SpringConfig,
+    ParentElement as _, SharedString, SpringAnimation, SpringConfig, SpringPlayback,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgb,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::spring_from_token;
 use crate::theme::palette::generated::SpringToken;
-use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
+use crate::theme::squircle::{SquircleStyle, lerp_rgba, scale_alpha, squircle_canvas};
 use crate::ui::{
     ControlSize, IconStroke, UiIcon, focus_ring_overlay, focus_ring_overlay_custom,
     inverted_surface_fill, is_focus_visible, render_icon,
@@ -44,6 +44,17 @@ fn button_squash_spring() -> SpringConfig {
         stiffness: 540.0,
         damping_ratio: 0.64,
         duration_ms_fallback: 225,
+    })
+}
+
+/// Critically-damped smooth color transition spring (`k = 720, ζ = 1.0`, ~115 ms, zero overshoot)
+/// eliminating harsh 0-ms color flashes on hover and rapid clicks.
+#[must_use]
+fn button_color_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 720.0,
+        damping_ratio: 1.0,
+        duration_ms_fallback: 115,
     })
 }
 
@@ -81,12 +92,15 @@ pub enum CloseButtonVariant {
 }
 
 /// Compact size options for [`CloseButton`].
+///
+/// Lucide's `x.svg` draws its cross across `50%` of its `24×24` viewBox (`6..18`), so icon boxes
+/// are sized at `16 px` (`Sm`) / `19 px` (`Md`) to yield balanced `8.0 px` / `9.5 px` visible crosses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CloseButtonSize {
-    /// `24 × 24 px` visual (`r = 8.5 px`, `n = 2.8` smooth squircle, `11.5 px` glyph).
+    /// `24 × 24 px` visual (`r = 8.0 px`, `n = 3.4` squircle, `16 px` Lucide `x.svg`).
     #[default]
     Sm,
-    /// `28 × 28 px` visual (`r = 10.0 px`, `n = 2.8` smooth squircle, `13.5 px` glyph).
+    /// `28 × 28 px` visual (`r = 9.5 px`, `n = 3.4` squircle, `19 px` Lucide `x.svg`).
     Md,
 }
 
@@ -102,25 +116,23 @@ impl CloseButtonSize {
     #[must_use]
     const fn radius_px(self) -> f32 {
         match self {
-            Self::Sm => 8.5,
-            Self::Md => 10.0,
+            Self::Sm => 8.0,
+            Self::Md => 9.5,
         }
     }
 
     #[must_use]
     const fn glyph_px(self) -> f32 {
         match self {
-            Self::Sm => 13.0,
-            Self::Md => 15.0,
+            Self::Sm => 16.0,
+            Self::Md => 19.0,
         }
     }
 
     #[must_use]
     const fn stroke(self) -> IconStroke {
-        match self {
-            Self::Sm => IconStroke::CompactClose,
-            Self::Md => IconStroke::Semibold,
-        }
+        let _ = self;
+        IconStroke::Semibold
     }
 }
 
@@ -226,18 +238,18 @@ fn resolve_secondary_colors(
         (bg, p.on_surface, Some((p.outline, 1.25)))
     } else if theme.is_dark {
         let a = if pressed {
-            0.168
+            0.158
         } else if hovered {
-            0.128
+            0.125
         } else {
             0.085
         };
         (hsla(0.0, 0.0, 1.0, a), p.on_surface, None)
     } else {
         let a = if pressed {
-            0.145
+            0.135
         } else if hovered {
-            0.105
+            0.102
         } else {
             0.068
         };
@@ -254,7 +266,7 @@ fn resolve_ghost_colors(
     let p = theme.palette;
     let bg = if theme.is_dark {
         let a = if pressed {
-            0.115
+            0.108
         } else if hovered {
             0.070
         } else {
@@ -263,7 +275,7 @@ fn resolve_ghost_colors(
         hsla(0.0, 0.0, 1.0, a)
     } else {
         let a = if pressed {
-            0.095
+            0.092
         } else if hovered {
             0.055
         } else {
@@ -291,16 +303,16 @@ fn resolve_destructive_colors(
         p.error
     } else if theme.is_dark {
         if pressed {
-            rgb(0xEC_5B6A).into()
+            rgb(0xE8_5463).into()
         } else if hovered {
-            rgb(0xE1_4958).into()
+            rgb(0xDF_4756).into()
         } else {
             rgb(0xD6_3B4B).into()
         }
     } else if pressed {
-        rgb(0xE0_5263).into()
+        rgb(0xDC_4D5E).into()
     } else if hovered {
-        rgb(0xD4_4253).into()
+        rgb(0xD3_4051).into()
     } else {
         p.error
     };
@@ -443,8 +455,92 @@ fn build_button_content(theme: &SkraTheme, props: &ButtonProps, fg: Hsla) -> gpu
     content
 }
 
-/// Renders a cohesive Skra desktop button with GPU super-ellipse background, hover/press state,
-/// zero-reflow press squeeze, and keyboard `focus_visible` concentric ring.
+#[derive(Clone, Copy)]
+struct AnimatedSurfaceSpec {
+    base_style: SquircleStyle,
+    idle_bg: Hsla,
+    hover_bg: Hsla,
+    press_bg: Hsla,
+    hover_target: f32,
+    press_target: f32,
+    squash_target: f32,
+    stretch_x: f32,
+    squash_y: f32,
+    playback: SpringPlayback,
+}
+
+fn build_animated_surface(id_key: &str, spec: AnimatedSurfaceSpec) -> AnyElement {
+    let hover_id = SharedString::from(format!("{id_key}-bg-h"));
+    let press_id = SharedString::from(format!("{id_key}-bg-p"));
+    let squash_id = SharedString::from(format!("{id_key}-sq"));
+    let use_squash = spec.stretch_x > 0.0 || spec.squash_y > 0.0;
+
+    div()
+        .absolute()
+        .inset_0()
+        .size_full()
+        .with_spring(
+            hover_id,
+            SpringAnimation::new(button_color_spring())
+                .to(spec.hover_target)
+                .with_epsilon(0.005)
+                .playback(spec.playback),
+            move |el, h_t: f32| {
+                let bg_h = lerp_rgba(spec.idle_bg, spec.hover_bg, h_t.clamp(0.0, 1.0));
+                let p_id = press_id.clone();
+                let s_id = squash_id.clone();
+                el.child(
+                    div().absolute().inset_0().size_full().with_spring(
+                        p_id,
+                        SpringAnimation::new(button_color_spring())
+                            .to(spec.press_target)
+                            .with_epsilon(0.005)
+                            .playback(spec.playback),
+                        move |inner, p_t: f32| {
+                            let bg = lerp_rgba(bg_h, spec.press_bg, p_t.clamp(0.0, 1.0));
+                            let mut styled = spec.base_style;
+                            styled.fill = Some(bg);
+                            if use_squash {
+                                inner.child(
+                                    div().absolute().inset_0().size_full().with_spring(
+                                        s_id.clone(),
+                                        SpringAnimation::new(button_squash_spring())
+                                            .to(spec.squash_target)
+                                            .with_epsilon(0.004)
+                                            .playback(spec.playback),
+                                        move |sq_el, sq_t: f32| {
+                                            let final_style = if sq_t.abs() > 0.002 {
+                                                styled.with_inset_xy(
+                                                    px(-spec.stretch_x * sq_t),
+                                                    px(spec.squash_y * sq_t),
+                                                )
+                                            } else {
+                                                styled
+                                            };
+                                            sq_el.child(
+                                                squircle_canvas(final_style)
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .size_full(),
+                                            )
+                                        },
+                                    ),
+                                )
+                            } else {
+                                inner
+                                    .child(squircle_canvas(styled).absolute().inset_0().size_full())
+                            }
+                        },
+                    ),
+                )
+            },
+        )
+        .into_any_element()
+}
+
+/// Renders a cohesive Skra desktop button with GPU super-ellipse background, smooth hover/press
+/// color transitions, zero-reflow squash-and-stretch physics on mouse-clicked labeled buttons,
+/// and keyboard `focus_visible` concentric ring.
 pub fn skra_button(
     theme: &SkraTheme,
     props: ButtonProps,
@@ -453,18 +549,24 @@ pub fn skra_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     if props.disabled {
-        state.hovered.set(false);
-        state.pressed.set(false);
+        state.reset();
     }
     let hovered = !props.disabled && state.hovered.get();
     let pressed = !props.disabled && state.pressed.get();
-    let colors = resolve_button_colors(theme, props.variant, hovered, pressed, props.disabled);
+    let press_visual = pressed || (!props.disabled && state.squash_active.get());
+
+    let idle_c = resolve_button_colors(theme, props.variant, false, false, props.disabled);
+    let hover_c = resolve_button_colors(theme, props.variant, true, false, props.disabled);
+    let press_c = resolve_button_colors(theme, props.variant, hovered, true, props.disabled);
+    let active_c =
+        resolve_button_colors(theme, props.variant, hovered, press_visual, props.disabled);
+
     let r_px = props.size.radius_px();
     let h = theme.scaled(props.size.height_px());
 
-    let mut style = SquircleStyle::filled(theme.scaled(r_px), colors.bg);
-    if let Some((bc, bw)) = colors.border {
-        style = style.with_border(bc, px(bw));
+    let mut base_style = SquircleStyle::filled(theme.scaled(r_px), idle_c.bg);
+    if let Some((bc, bw)) = active_c.border {
+        base_style = base_style.with_border(bc, px(bw));
     }
 
     // Squash & Stretch is enabled by default for mouse-pressed labeled buttons under full motion.
@@ -481,7 +583,7 @@ pub fn skra_button(
         && !theme.is_high_contrast
         && !theme.reduced_motion
     {
-        style = style.with_inset(px(0.6));
+        base_style = base_style.with_inset(px(0.6));
     }
 
     let show_focus_ring = !props.disabled
@@ -489,40 +591,38 @@ pub fn skra_button(
             .focus_handle
             .as_ref()
             .is_some_and(|fh| is_focus_visible(fh, window));
-    let content = build_button_content(theme, &props, colors.fg);
+    let content = build_button_content(theme, &props, active_c.fg);
 
-    let bg_layer = if use_squash {
-        let target: f32 = if state.squash_active.get() { 1.0 } else { 0.0 };
-        let mult = size_squash_multiplier(props.size);
-        let stretch_x = f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult));
-        let squash_y = f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult));
-        let spring_id = SharedString::from(format!("{:?}-squash", props.id));
-        div()
-            .absolute()
-            .inset_0()
-            .size_full()
-            .with_spring(
-                spring_id,
-                SpringAnimation::new(button_squash_spring())
-                    .to(target)
-                    .with_epsilon(0.004),
-                move |el, t: f32| {
-                    let s = if t.abs() > 0.002 {
-                        style.with_inset_xy(px(-stretch_x * t), px(squash_y * t))
-                    } else {
-                        style
-                    };
-                    el.child(squircle_canvas(s).absolute().inset_0().size_full())
-                },
-            )
-            .into_any_element()
+    let mult = size_squash_multiplier(props.size);
+    let playback = if props.disabled || theme.reduced_motion || theme.is_high_contrast {
+        SpringPlayback::Completed
     } else {
-        squircle_canvas(style)
-            .absolute()
-            .inset_0()
-            .size_full()
-            .into_any_element()
+        SpringPlayback::Running
     };
+    let id_key = format!("{:?}", props.id);
+    let bg_layer = build_animated_surface(
+        &id_key,
+        AnimatedSurfaceSpec {
+            base_style,
+            idle_bg: idle_c.bg,
+            hover_bg: hover_c.bg,
+            press_bg: press_c.bg,
+            hover_target: if hovered { 1.0 } else { 0.0 },
+            press_target: if press_visual { 1.0 } else { 0.0 },
+            squash_target: if state.squash_active.get() { 1.0 } else { 0.0 },
+            stretch_x: if use_squash {
+                f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult))
+            } else {
+                0.0
+            },
+            squash_y: if use_squash {
+                f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult))
+            } else {
+                0.0
+            },
+            playback,
+        },
+    );
 
     let mut root = div()
         .id(props.id)
@@ -753,7 +853,7 @@ fn resolve_close_colors(
     let fg = if hovered || pressed || hc {
         p.on_surface
     } else if variant == CloseButtonVariant::Ghost {
-        scale_alpha(p.on_surface_variant, 0.78)
+        scale_alpha(p.on_surface_variant, 0.88)
     } else {
         p.on_surface_variant
     };
@@ -770,23 +870,49 @@ pub fn close_button(
 ) -> impl IntoElement {
     let hovered = state.hovered.get();
     let pressed = state.pressed.get();
-    let (bg, fg) = resolve_close_colors(theme, props.variant, hovered, pressed);
+    let (idle_bg, _) = resolve_close_colors(theme, props.variant, false, false);
+    let (hover_bg, _) = resolve_close_colors(theme, props.variant, true, false);
+    let (press_bg, _) = resolve_close_colors(theme, props.variant, hovered, true);
+    let (_, fg) = resolve_close_colors(theme, props.variant, hovered, pressed);
 
     let box_sz = theme.scaled(props.size.box_px());
     let r_px = props.size.radius_px();
-    let close_exp = 2.8_f32;
-    let mut style = SquircleStyle::filled(theme.scaled(r_px), bg).with_exponent(close_exp);
+    let close_exp = 3.4_f32;
+    let mut base_style =
+        SquircleStyle::filled(theme.scaled(r_px), idle_bg).with_exponent(close_exp);
     if theme.is_high_contrast {
-        style = style.with_border(theme.palette.outline, px(1.0));
+        base_style = base_style.with_border(theme.palette.outline, px(1.0));
     }
     if pressed && !theme.is_high_contrast && !theme.reduced_motion {
-        style = style.with_inset(px(0.5));
+        base_style = base_style.with_inset(px(0.5));
     }
 
     let show_focus = props
         .focus_handle
         .as_ref()
         .is_some_and(|fh| is_focus_visible(fh, window));
+
+    let playback = if theme.reduced_motion || theme.is_high_contrast {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+    let id_key = format!("{:?}", props.id);
+    let bg_layer = build_animated_surface(
+        &id_key,
+        AnimatedSurfaceSpec {
+            base_style,
+            idle_bg,
+            hover_bg,
+            press_bg,
+            hover_target: if hovered { 1.0 } else { 0.0 },
+            press_target: if pressed { 1.0 } else { 0.0 },
+            squash_target: 0.0,
+            stretch_x: 0.0,
+            squash_y: 0.0,
+            playback,
+        },
+    );
 
     let hov = Rc::clone(&state.hovered);
     let prs_d = Rc::clone(&state.pressed);
@@ -802,7 +928,7 @@ pub fn close_button(
         .flex()
         .items_center()
         .justify_center()
-        .child(squircle_canvas(style).absolute().inset_0().size_full())
+        .child(bg_layer)
         .child(render_icon(
             UiIcon::Close,
             theme.scaled(props.size.glyph_px()),
