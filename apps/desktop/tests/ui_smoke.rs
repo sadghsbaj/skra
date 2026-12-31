@@ -215,6 +215,21 @@ fn gallery_all_component_tabs_and_overlays_render_cleanly(cx: &mut TestAppContex
         window.render_frame(cx);
         let _ = window.find("lab-dropdown-actions-morph-back");
 
+        // Verify Checkmark tab renders all curve & tone icons with non-zero bounds.
+        view.update(cx, |g, cx| g.set_section(LabSection::Checkmark, cx));
+        window.render_frame(cx);
+        for tone_id in [
+            "lab-chk-tone-neutral",
+            "lab-chk-tone-success",
+            "lab-chk-tone-inv",
+        ] {
+            let b = window.find(tone_id).bounds().size;
+            assert!(
+                (f32::from(b.width) - 20.0).abs() < 1.0 && (f32::from(b.height) - 20.0).abs() < 1.0,
+                "tone checkmark `{tone_id}` collapsed: {b:?}"
+            );
+        }
+
         // Verify Tooltip + ToastHost overlays render cleanly.
         view.update(cx, |g, cx| g.prepare_feedback_preview(window, cx));
         window.render_frame(cx);

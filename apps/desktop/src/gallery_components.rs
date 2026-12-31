@@ -87,7 +87,9 @@ pub struct LabComponentsState {
     pub chk_state_seg: SegmentedMeasureState,
     pub chk_replay_btn: ButtonInteractionState,
     pub chk_replay_focus: FocusHandle,
-    pub chk_curve_gens: [u64; 3],
+    pub chk_replay_hidden: [bool; 4],
+    pub chk_replay_epochs: [u64; 4],
+    pub chk_replay_next_epoch: u64,
     pub chk_curve_states: [[CheckmarkMotionState; 4]; 3],
     pub chk_tone_states: [CheckmarkMotionState; 3],
 
@@ -171,7 +173,9 @@ impl LabComponentsState {
             chk_state_seg: SegmentedMeasureState::new(),
             chk_replay_btn: ButtonInteractionState::new(),
             chk_replay_focus: cx.focus_handle().tab_stop(true),
-            chk_curve_gens: [0; 3],
+            chk_replay_hidden: [false; 4],
+            chk_replay_epochs: [0; 4],
+            chk_replay_next_epoch: 0,
             chk_curve_states: core::array::from_fn(|_| {
                 core::array::from_fn(|_| CheckmarkMotionState::new())
             }),

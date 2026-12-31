@@ -16,7 +16,7 @@ use crate::ui::button::{
     CloseButtonVariant, close_button, skra_button,
 };
 use crate::ui::checkmark::{
-    CheckmarkCurve, CheckmarkMotionState, CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark,
+    CheckmarkCurve, CheckmarkProps, CheckmarkSize, CheckmarkState, checkmark,
 };
 use crate::ui::segmented::{SegmentedItem, SegmentedProps, SegmentedSize, segmented_control};
 use crate::ui::{ControlSize, UiIcon};
@@ -394,8 +394,62 @@ impl GalleryFoundationView {
                 v_flex()
                     .gap(self.theme.scaled(12.0))
                     .child(self.subheading("Tones"))
-                    .child(self.render_checkmark_tones_card()),
+                    .child(self.render_checkmark_tones_card(cx)),
             )
+    }
+
+    fn trigger_checkmark_replay(
+        entity: gpui_kit::WeakEntity<Self>,
+        slots: &'static [usize],
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        let Some(ent) = entity.upgrade() else {
+            return;
+        };
+        let mut was_hidden = false;
+        let mut epoch = 0_u64;
+        ent.update(cx, |this, cx| {
+            this.lab.chk_replay_next_epoch = this.lab.chk_replay_next_epoch.wrapping_add(1);
+            epoch = this.lab.chk_replay_next_epoch;
+            if this.lab.chk_state.is_visible() {
+                for &slot in slots {
+                    this.lab.chk_replay_hidden[slot] = true;
+                    this.lab.chk_replay_epochs[slot] = epoch;
+                }
+            } else {
+                was_hidden = true;
+                this.lab.chk_state = CheckmarkState::Checked;
+                for &slot in slots {
+                    this.lab.chk_replay_hidden[slot] = false;
+                    this.lab.chk_replay_epochs[slot] = epoch;
+                }
+            }
+            cx.notify();
+        });
+        if was_hidden {
+            return;
+        }
+        window
+            .spawn(cx, async move |cx| {
+                // Smoothly retract (~115 ms) + brief empty beat (~150 ms) before redrawing 0 -> 1.
+                cx.background_executor()
+                    .timer(Duration::from_millis(265))
+                    .await;
+                let _ = cx.update(|_w, cx| {
+                    if let Some(e) = entity.upgrade() {
+                        e.update(cx, |this, cx| {
+                            for &slot in slots {
+                                if this.lab.chk_replay_epochs[slot] == epoch {
+                                    this.lab.chk_replay_hidden[slot] = false;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
+            })
+            .detach();
     }
 
     fn render_checkmark_controls(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -436,6 +490,11 @@ impl GalleryFoundationView {
                     };
                     let _ = weak_seg.update(cx, |this, cx| {
                         this.lab.chk_state = next;
+                        this.lab.chk_replay_next_epoch =
+                            this.lab.chk_replay_next_epoch.wrapping_add(1);
+                        let ep = this.lab.chk_replay_next_epoch;
+                        this.lab.chk_replay_hidden = [false; 4];
+                        this.lab.chk_replay_epochs = [ep; 4];
                         cx.notify();
                     });
                 },
@@ -448,27 +507,8 @@ impl GalleryFoundationView {
                     .focus_handle(self.lab.chk_replay_focus.clone()),
                 &self.lab.chk_replay_btn,
                 window,
-                move |_, _w, cx| {
-                    let _ = weak_replay.update(cx, |this, cx| {
-                        if !this.lab.chk_state.is_visible() {
-                            this.lab.chk_state = CheckmarkState::Checked;
-                        }
-                        for (g, states) in this
-                            .lab
-                            .chk_curve_gens
-                            .iter_mut()
-                            .zip(this.lab.chk_curve_states.iter_mut())
-                        {
-                            *g = g.wrapping_add(1);
-                            for s in states.iter_mut() {
-                                *s = CheckmarkMotionState::new();
-                            }
-                        }
-                        for s in &mut this.lab.chk_tone_states {
-                            *s = CheckmarkMotionState::new();
-                        }
-                        cx.notify();
-                    });
+                move |_, window, cx| {
+                    Self::trigger_checkmark_replay(weak_replay.clone(), &[0, 1, 2, 3], window, cx);
                 },
             ))
     }
@@ -479,9 +519,14 @@ impl GalleryFoundationView {
         curve: CheckmarkCurve,
         cx: &mut Context<Self>,
     ) -> Div {
+        const TILE_SLOTS: [&[usize]; 3] = [&[0], &[1], &[2]];
         let p = self.theme.palette;
-        let epoch = self.lab.chk_curve_gens[c_idx];
         let weak_tile = cx.entity().downgrade();
+        let effective_state = if self.lab.chk_replay_hidden[c_idx] {
+            CheckmarkState::Hidden
+        } else {
+            self.lab.chk_state
+        };
         let sizes = [
             (CheckmarkSize::Sm, "Sm"),
             (CheckmarkSize::Md, "Md"),
@@ -490,11 +535,10 @@ impl GalleryFoundationView {
         ];
         let mut row = h_flex().items_end().gap(self.theme.scaled(16.0));
         for (s_idx, (sz, sz_lbl)) in sizes.iter().enumerate() {
-            let id = format!("lab-chk-{}-{s_idx}-{epoch}", curve.key());
-            let props = CheckmarkProps::new(id, self.lab.chk_state)
+            let id = format!("lab-chk-{}-{s_idx}", curve.key());
+            let props = CheckmarkProps::new(id, effective_state)
                 .size(*sz)
-                .curve(curve)
-                .animate_on_mount(epoch > 0);
+                .curve(curve);
             row = row.child(
                 v_flex()
                     .items_center()
@@ -520,21 +564,14 @@ impl GalleryFoundationView {
                     ),
             );
         }
+        let slots = TILE_SLOTS[c_idx];
         let tile = div()
             .id(format!("lab-chk-tile-{}", curve.key()))
+            .relative()
             .w_full()
             .p(self.theme.scaled(18.0))
-            .on_click(move |_, _w, cx| {
-                let _ = weak_tile.update(cx, |this, cx| {
-                    if !this.lab.chk_state.is_visible() {
-                        this.lab.chk_state = CheckmarkState::Checked;
-                    }
-                    this.lab.chk_curve_gens[c_idx] = this.lab.chk_curve_gens[c_idx].wrapping_add(1);
-                    for s in &mut this.lab.chk_curve_states[c_idx] {
-                        *s = CheckmarkMotionState::new();
-                    }
-                    cx.notify();
-                });
+            .on_click(move |_, window, cx| {
+                Self::trigger_checkmark_replay(weak_tile.clone(), slots, window, cx);
             })
             .child(
                 v_flex()
@@ -571,23 +608,38 @@ impl GalleryFoundationView {
             )
     }
 
-    fn render_checkmark_tones_card(&self) -> Div {
+    fn render_checkmark_tones_card(&self, cx: &mut Context<Self>) -> Div {
         let p = self.theme.palette;
-        let epoch = self.lab.chk_curve_gens[1];
-        let mk_tone = |id: String, color: Hsla, idx: usize| {
-            let props = CheckmarkProps::new(id, self.lab.chk_state)
+        let weak_tones = cx.entity().downgrade();
+        let effective_state = if self.lab.chk_replay_hidden[3] {
+            CheckmarkState::Hidden
+        } else {
+            self.lab.chk_state
+        };
+        let mk_tone = |id: &'static str, color: Hsla, idx: usize| {
+            let props = CheckmarkProps::new(id, effective_state)
                 .size(CheckmarkSize::Lg)
-                .color(color)
-                .animate_on_mount(epoch > 0);
-            checkmark(&self.theme, &props, &self.lab.chk_tone_states[idx])
+                .color(color);
+            div()
+                .w(self.theme.scaled(24.0))
+                .h(self.theme.scaled(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(checkmark(
+                    &self.theme,
+                    &props,
+                    &self.lab.chk_tone_states[idx],
+                ))
         };
 
-        let surface_sample = |label: &'static str, glyph: gpui_kit::AnyElement| {
+        let surface_sample = |label: &'static str, glyph: Div| {
             self.level2_surface(12.0)
                 .px(self.theme.scaled(16.0))
                 .py(self.theme.scaled(11.0))
                 .child(
                     h_flex()
+                        .relative()
                         .items_center()
                         .gap(self.theme.scaled(10.0))
                         .child(glyph)
@@ -606,13 +658,10 @@ impl GalleryFoundationView {
                 .py(self.theme.scaled(11.0))
                 .child(
                     h_flex()
+                        .relative()
                         .items_center()
                         .gap(self.theme.scaled(10.0))
-                        .child(mk_tone(
-                            format!("lab-chk-tone-inv-{epoch}"),
-                            p.on_primary,
-                            2,
-                        ))
+                        .child(mk_tone("lab-chk-tone-inv", p.on_primary, 2))
                         .child(
                             div()
                                 .text_size(self.theme.scaled(14.0))
@@ -626,19 +675,28 @@ impl GalleryFoundationView {
             .w_full()
             .p(self.theme.scaled(20.0))
             .child(
-                h_flex()
+                div()
+                    .id("lab-chk-tones-row")
+                    .relative()
                     .w_full()
-                    .flex_wrap()
-                    .gap(self.theme.scaled(14.0))
-                    .child(surface_sample(
-                        "Neutral",
-                        mk_tone(format!("lab-chk-tone-neutral-{epoch}"), p.on_surface, 0),
-                    ))
-                    .child(surface_sample(
-                        "Success",
-                        mk_tone(format!("lab-chk-tone-success-{epoch}"), p.success, 1),
-                    ))
-                    .child(inverted_sample),
+                    .on_click(move |_, window, cx| {
+                        Self::trigger_checkmark_replay(weak_tones.clone(), &[3], window, cx);
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap(self.theme.scaled(14.0))
+                            .child(surface_sample(
+                                "Neutral",
+                                mk_tone("lab-chk-tone-neutral", p.on_surface, 0),
+                            ))
+                            .child(surface_sample(
+                                "Success",
+                                mk_tone("lab-chk-tone-success", p.success, 1),
+                            ))
+                            .child(inverted_sample),
+                    ),
             )
     }
 }

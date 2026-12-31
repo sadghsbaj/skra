@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     AnimationExt as _, AnyElement, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Pixels, SharedString, SpringAnimation, SpringConfig, SpringPlayback,
@@ -277,6 +278,7 @@ pub fn paint_checkmark_frame(
     let paint_color = scale_alpha(color, alpha);
 
     div()
+        .relative()
         .w(box_sz)
         .h(box_sz)
         .flex_shrink_0()
@@ -310,6 +312,8 @@ pub fn paint_checkmark_frame(
                     }
                 },
             )
+            .absolute()
+            .inset_0()
             .size_full(),
         )
         .into_any_element()
@@ -495,7 +499,9 @@ fn build_checkmark_springs(
     let pop_seed = plan.draw_seed.map(|_| 0.88_f32);
 
     div()
-        .size_full()
+        .w(box_sz)
+        .h(box_sz)
+        .flex_shrink_0()
         .with_spring(
             SharedString::new_static("chk-draw"),
             draw_anim,
@@ -505,7 +511,7 @@ fn build_checkmark_springs(
                 } else {
                     raw_draw.clamp(0.0, 1.0)
                 };
-                el.child(div().size_full().with_spring(
+                el.child(div().w(box_sz).h(box_sz).with_spring(
                     SharedString::new_static("chk-morph"),
                     morph_anim.clone(),
                     move |m_el, morph_t: f32| {
@@ -525,7 +531,7 @@ fn build_checkmark_springs(
                         if let Some(seed) = pop_seed {
                             pop_anim = pop_anim.from(seed);
                         }
-                        m_el.child(div().size_full().with_spring(
+                        m_el.child(div().w(box_sz).h(box_sz).with_spring(
                             SharedString::new_static("chk-pop"),
                             pop_anim,
                             move |p_el, scale: f32| {
@@ -579,10 +585,12 @@ pub fn checkmark(
 
     div()
         .id(props.id.clone())
+        .relative()
         .w(box_sz)
         .h(box_sz)
         .flex_shrink_0()
         .child(inner)
+        .test_support()
         .into_any_element()
 }
 
