@@ -14,7 +14,7 @@ use crate::theme::squircle::{SquircleStyle, squircle_box};
 use crate::theme::tabular_nums;
 use crate::ui::button::{
     ButtonProps, ButtonVariant, CloseButtonProps, CloseButtonSize, CloseButtonVariant,
-    SquashPreset, close_button, skra_button,
+    close_button, skra_button,
 };
 use crate::ui::{ControlSize, UiIcon};
 
@@ -692,12 +692,6 @@ impl GalleryFoundationView {
                     .child(self.subheading("Close Buttons"))
                     .child(self.render_close_buttons_card(window, cx)),
             )
-            .child(
-                v_flex()
-                    .gap(self.theme.scaled(12.0))
-                    .child(self.subheading("Squash & Stretch"))
-                    .child(self.render_squash_stretch_card(window, cx)),
-            )
     }
 
     fn render_button_variants_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -813,7 +807,6 @@ impl GalleryFoundationView {
                             size: ControlSize::Md,
                             disabled: false,
                             focus_handle: Some(self.lab.btn_focuses[8].clone()),
-                            squash: None,
                         },
                         &self.lab.btn_states[8],
                         window,
@@ -892,102 +885,6 @@ impl GalleryFoundationView {
                             .text_color(self.theme.palette.on_surface_variant)
                             .child(format!("Clicks: {}", self.lab.btn_clicks)),
                     ),
-            )
-    }
-
-    fn render_squash_stretch_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let entity = cx.entity().downgrade();
-        let presets = [
-            ("lab-sq-crisp", SquashPreset::CRISP),
-            ("lab-sq-balanced", SquashPreset::BALANCED),
-            ("lab-sq-bouncy", SquashPreset::BOUNCY),
-            ("lab-sq-heavy", SquashPreset::HEAVY),
-        ];
-
-        let mut primary_row = h_flex()
-            .w_full()
-            .flex_wrap()
-            .items_end()
-            .gap(self.theme.scaled(16.0));
-        for (idx, (id, preset)) in presets.into_iter().enumerate() {
-            primary_row = primary_row.child(
-                v_flex()
-                    .items_center()
-                    .gap(self.theme.scaled(6.0))
-                    .child(
-                        div()
-                            .text_size(self.theme.scaled(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(self.theme.palette.on_surface_variant)
-                            .child(preset.name),
-                    )
-                    .child(skra_button(
-                        &self.theme,
-                        ButtonProps::labeled(id, "Primary")
-                            .variant(ButtonVariant::Primary)
-                            .leading_icon(UiIcon::Plus)
-                            .squash(preset)
-                            .focus_handle(self.lab.squash_focuses[idx].clone()),
-                        &self.lab.squash_btns[idx],
-                        window,
-                        Self::bump_clicks(entity.clone()),
-                    )),
-            );
-        }
-
-        let secondary_row = h_flex()
-            .w_full()
-            .flex_wrap()
-            .items_center()
-            .gap(self.theme.scaled(14.0))
-            .child(skra_button(
-                &self.theme,
-                ButtonProps::labeled("lab-sq-secondary", "Secondary")
-                    .variant(ButtonVariant::Secondary)
-                    .squash(SquashPreset::BALANCED)
-                    .focus_handle(self.lab.squash_focuses[4].clone()),
-                &self.lab.squash_btns[4],
-                window,
-                Self::bump_clicks(entity.clone()),
-            ))
-            .child(skra_button(
-                &self.theme,
-                ButtonProps::labeled("lab-sq-destructive", "Delete")
-                    .variant(ButtonVariant::Destructive)
-                    .squash(SquashPreset::BALANCED)
-                    .focus_handle(self.lab.squash_focuses[5].clone()),
-                &self.lab.squash_btns[5],
-                window,
-                Self::bump_clicks(entity.clone()),
-            ))
-            .child(skra_button(
-                &self.theme,
-                ButtonProps {
-                    id: "lab-sq-icon-only".into(),
-                    label: None,
-                    leading_icon: Some(UiIcon::Search),
-                    trailing_icon: None,
-                    variant: ButtonVariant::Secondary,
-                    size: ControlSize::Md,
-                    disabled: false,
-                    focus_handle: Some(self.lab.squash_focuses[6].clone()),
-                    // Explicitly passed to prove icon-only buttons stay on uniform scale.
-                    squash: Some(SquashPreset::BALANCED),
-                },
-                &self.lab.squash_btns[6],
-                window,
-                Self::bump_clicks(entity),
-            ));
-
-        self.level1_card(20.0)
-            .w_full()
-            .p(self.theme.scaled(22.0))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(self.theme.scaled(14.0))
-                    .child(primary_row)
-                    .child(secondary_row),
             )
     }
 }

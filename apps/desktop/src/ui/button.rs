@@ -33,68 +33,26 @@ use crate::ui::{
 /// peak before springing back into the rebound stretch.
 const MIN_SQUASH_TAP_MS: u64 = 55;
 
-/// Optional zero-reflow squash-and-stretch spring tuning for mouse-clicked labeled buttons.
-///
-/// Never applies to icon-only buttons, [`close_button`], keyboard-triggered activations,
-/// `High Contrast`, or `Reduced Motion`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SquashPreset {
-    /// Display name for interactive Lab comparisons.
-    pub name: &'static str,
-    /// Horizontal outward expansion per side in logical px at full press (`t = 1.0`).
-    pub stretch_x_px: f32,
-    /// Vertical inward compression per side in logical px at full press (`t = 1.0`).
-    pub squash_y_px: f32,
-    /// Spring stiffness `k` (higher = snappier).
-    pub stiffness: f32,
-    /// Spring damping ratio `zeta` (`< 1.0` produces a subtle organic rebound stretch on release).
-    pub damping_ratio: f32,
+/// Canonical zero-reflow squash-and-stretch tuning for mouse-clicked labeled buttons
+/// (`+2.1 px` X / `-1.35 px` Y at `Md`, `k = 540`, `ζ = 0.64` -> ~225 ms settle, ~7% rebound).
+const BUTTON_STRETCH_X_PX: f32 = 2.1;
+const BUTTON_SQUASH_Y_PX: f32 = 1.35;
+
+#[must_use]
+fn button_squash_spring() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 540.0,
+        damping_ratio: 0.64,
+        duration_ms_fallback: 225,
+    })
 }
 
-impl SquashPreset {
-    /// Subtle, disciplined Linear-style micro-squash (`+1.8 px` X / `-1.2 px` Y, `k=580, ζ=0.68`).
-    pub const CRISP: Self = Self {
-        name: "Crisp",
-        stretch_x_px: 1.8,
-        squash_y_px: 1.2,
-        stiffness: 580.0,
-        damping_ratio: 0.68,
-    };
-
-    /// Balanced Apple-tactile squash & stretch (`+2.6 px` X / `-1.6 px` Y, `k=460, ζ=0.58`).
-    pub const BALANCED: Self = Self {
-        name: "Balanced",
-        stretch_x_px: 2.6,
-        squash_y_px: 1.6,
-        stiffness: 460.0,
-        damping_ratio: 0.58,
-    };
-
-    /// Lively gel-like spring squash & stretch (`+3.5 px` X / `-2.1 px` Y, `k=390, ζ=0.48`).
-    pub const BOUNCY: Self = Self {
-        name: "Bouncy",
-        stretch_x_px: 3.5,
-        squash_y_px: 2.1,
-        stiffness: 390.0,
-        damping_ratio: 0.48,
-    };
-
-    /// Deeper, heavier mechanical cushion (`+2.8 px` X / `-1.8 px` Y, `k=320, ζ=0.60`).
-    pub const HEAVY: Self = Self {
-        name: "Heavy",
-        stretch_x_px: 2.8,
-        squash_y_px: 1.8,
-        stiffness: 320.0,
-        damping_ratio: 0.60,
-    };
-
-    #[must_use]
-    fn spring_config(self) -> SpringConfig {
-        spring_from_token(SpringToken {
-            stiffness: self.stiffness,
-            damping_ratio: self.damping_ratio,
-            duration_ms_fallback: 220,
-        })
+#[must_use]
+const fn size_squash_multiplier(size: ControlSize) -> f32 {
+    match size {
+        ControlSize::Sm => 0.80,
+        ControlSize::Md => 1.00,
+        ControlSize::Lg => 1.10,
     }
 }
 
@@ -376,9 +334,6 @@ pub struct ButtonProps {
     pub disabled: bool,
     /// Optional caller-owned focus handle (enables keyboard tabbing and focus-visible ring).
     pub focus_handle: Option<FocusHandle>,
-    /// Optional mouse-only squash-and-stretch spring preset (auto-disabled for icon-only buttons,
-    /// keyboard activations, `High Contrast`, and `Reduced Motion`).
-    pub squash: Option<SquashPreset>,
 }
 
 impl ButtonProps {
@@ -394,15 +349,7 @@ impl ButtonProps {
             size: ControlSize::Md,
             disabled: false,
             focus_handle: None,
-            squash: None,
         }
-    }
-
-    /// Enables mouse-only zero-reflow squash-and-stretch physics with the given [`SquashPreset`].
-    #[must_use]
-    pub const fn squash(mut self, preset: SquashPreset) -> Self {
-        self.squash = Some(preset);
-        self
     }
 
     /// Sets the [`ButtonVariant`].
@@ -520,15 +467,16 @@ pub fn skra_button(
         style = style.with_border(bc, px(bw));
     }
 
-    // Squash & Stretch applies ONLY to mouse-pressed buttons with a text label under full motion.
+    // Squash & Stretch is enabled by default for mouse-pressed labeled buttons under full motion.
     // Icon-only buttons, keyboard activations (`Enter`/`Space`), High Contrast, and Reduced Motion
     // strictly use the calm uniform press inset so focus rings stay concentric and square icons
     // never warp awkwardly.
-    let active_squash = props.squash.filter(|_| {
-        props.label.is_some() && !props.disabled && !theme.is_high_contrast && !theme.reduced_motion
-    });
+    let use_squash = props.label.is_some()
+        && !props.disabled
+        && !theme.is_high_contrast
+        && !theme.reduced_motion;
     let keyboard_uniform_press = pressed && !state.squash_active.get();
-    if (active_squash.is_none() || keyboard_uniform_press)
+    if (!use_squash || keyboard_uniform_press)
         && pressed
         && !theme.is_high_contrast
         && !theme.reduced_motion
@@ -543,10 +491,11 @@ pub fn skra_button(
             .is_some_and(|fh| is_focus_visible(fh, window));
     let content = build_button_content(theme, &props, colors.fg);
 
-    let bg_layer = if let Some(preset) = active_squash {
+    let bg_layer = if use_squash {
         let target: f32 = if state.squash_active.get() { 1.0 } else { 0.0 };
-        let stretch_x = f32::from(theme.scaled(preset.stretch_x_px));
-        let squash_y = f32::from(theme.scaled(preset.squash_y_px));
+        let mult = size_squash_multiplier(props.size);
+        let stretch_x = f32::from(theme.scaled(BUTTON_STRETCH_X_PX * mult));
+        let squash_y = f32::from(theme.scaled(BUTTON_SQUASH_Y_PX * mult));
         let spring_id = SharedString::from(format!("{:?}-squash", props.id));
         div()
             .absolute()
@@ -554,7 +503,7 @@ pub fn skra_button(
             .size_full()
             .with_spring(
                 spring_id,
-                SpringAnimation::new(preset.spring_config())
+                SpringAnimation::new(button_squash_spring())
                     .to(target)
                     .with_epsilon(0.004),
                 move |el, t: f32| {
@@ -599,7 +548,7 @@ pub fn skra_button(
         root = root.track_focus(&handle.tab_stop(!props.disabled));
     }
     if !props.disabled {
-        root = attach_button_pointer(root, state, active_squash.is_some(), on_click);
+        root = attach_button_pointer(root, state, use_squash, on_click);
     }
     root.test_support()
 }

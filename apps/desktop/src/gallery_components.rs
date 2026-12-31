@@ -38,8 +38,6 @@ pub struct LabComponentsState {
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
     pub btn_focuses: [FocusHandle; 13],
-    pub squash_btns: [ButtonInteractionState; 7],
-    pub squash_focuses: [FocusHandle; 7],
 
     // Controls tab
     pub demo_seg_idx: usize,
@@ -118,8 +116,6 @@ impl LabComponentsState {
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
             btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            squash_btns: core::array::from_fn(|_| ButtonInteractionState::new()),
-            squash_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             demo_seg_idx: 0,
             demo_seg_sm_idx: 1,
             demo_seg_measure: SegmentedMeasureState::new(),
