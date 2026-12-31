@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{
     DispatchPhase, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap, LineJoin,
-    MouseDownEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, StrokeOptions, Styled as _,
-    Window, canvas, div, hsla, px, rgb, svg,
+    MouseDownEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, SharedString,
+    StrokeOptions, Styled as _, Window, canvas, div, hsla, px, rgb, svg,
 };
 
 use crate::theme::SkraTheme;
@@ -345,6 +345,27 @@ impl UiIcon {
         }
     }
 
+    /// Asset path with an explicit Lucide `stroke-width` weight (in `24×24` viewBox units):
+    /// - `<= 2.0`: default Lucide `2.0`
+    /// - `<= 2.35`: `2.25` (paired with `FontWeight::MEDIUM` / 500)
+    /// - `<= 2.60`: `2.5` (paired with `FontWeight::SEMIBOLD` / 600 & `CloseButtonSize::Md`)
+    /// - `> 2.60`: `2.75` (compact `CloseButtonSize::Sm`)
+    #[must_use]
+    pub fn weighted_asset_path(self, stroke_width: f32) -> SharedString {
+        let base = self.asset_path();
+        if !stroke_width.is_finite() || stroke_width <= 2.05 {
+            return SharedString::from(base);
+        }
+        let weight = if stroke_width <= 2.35 {
+            "2.25"
+        } else if stroke_width <= 2.60 {
+            "2.5"
+        } else {
+            "2.75"
+        };
+        let filename = base.strip_prefix("icons/").unwrap_or(base);
+        SharedString::from(format!("icons@{weight}/{filename}"))
+    }
     /// Exhaustive icon catalog verified by unit tests against embedded Lucide assets.
     pub const ALL: [Self; 16] = [
         Self::Close,
@@ -366,9 +387,10 @@ impl UiIcon {
     ];
 }
 
-/// Renders a crisp Lucide SVG [`UiIcon`] via GPUI's native vector asset pipeline.
+/// Renders a crisp Lucide SVG [`UiIcon`] via GPUI's native vector asset pipeline with
+/// optional Lucide `stroke-width` weight (`2.0`, `2.25`, `2.5`, `2.75`).
 #[must_use]
-pub fn render_icon(icon: UiIcon, size: Pixels, _stroke_px: f32, color: Hsla) -> Div {
+pub fn render_icon(icon: UiIcon, size: Pixels, stroke_width: f32, color: Hsla) -> Div {
     div()
         .w(size)
         .h(size)
@@ -376,7 +398,12 @@ pub fn render_icon(icon: UiIcon, size: Pixels, _stroke_px: f32, color: Hsla) -> 
         .flex()
         .items_center()
         .justify_center()
-        .child(svg().path(icon.asset_path()).size(size).text_color(color))
+        .child(
+            svg()
+                .path(icon.weighted_asset_path(stroke_width))
+                .size(size)
+                .text_color(color),
+        )
 }
 
 #[cfg(test)]
@@ -406,5 +433,17 @@ mod tests {
                 icon.asset_path()
             );
         }
+
+        let weighted = SkraAssets
+            .load(UiIcon::Close.weighted_asset_path(2.75).as_ref())
+            .ok()
+            .flatten();
+        assert!(
+            weighted
+                .as_deref()
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .is_some_and(|s| s.contains("stroke-width=\"2.75\"")),
+            "weighted Lucide SVG must patch stroke-width cleanly"
+        );
     }
 }

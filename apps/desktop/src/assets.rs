@@ -47,8 +47,35 @@ gpui_kit::assets::icon_assets!(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SkraAssets;
 
+/// Rewrites a Lucide SVG's `stroke-width="2"` attribute for weighted icon paths of the form
+/// `"icons@2.25/x.svg"`, `"icons@2.5/x.svg"`, or `"icons@2.75/x.svg"`.
+fn load_weighted_lucide_icon(path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+    let Some(rest) = path.strip_prefix("icons@") else {
+        return Ok(None);
+    };
+    let Some((weight, filename)) = rest.split_once('/') else {
+        return Ok(None);
+    };
+    if !matches!(weight, "2.25" | "2.5" | "2.75") {
+        return Ok(None);
+    }
+    let base_path = format!("icons/{filename}");
+    let Some(raw) = SkraLucideIcons.load(&base_path)? else {
+        return Ok(None);
+    };
+    let Ok(svg_text) = core::str::from_utf8(raw.as_ref()) else {
+        return Ok(None);
+    };
+    let replacement = format!("stroke-width=\"{weight}\"");
+    let patched = svg_text.replacen("stroke-width=\"2\"", &replacement, 1);
+    Ok(Some(Cow::Owned(patched.into_bytes())))
+}
+
 impl AssetSource for SkraAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(weighted) = load_weighted_lucide_icon(path)? {
+            return Ok(Some(weighted));
+        }
         if let Some(bytes) = SkraLucideIcons.load(path)? {
             return Ok(Some(bytes));
         }

@@ -79,16 +79,16 @@ impl CloseButtonSize {
     #[must_use]
     const fn glyph_px(self) -> f32 {
         match self {
-            Self::Sm => 11.5,
-            Self::Md => 13.5,
+            Self::Sm => 13.0,
+            Self::Md => 15.0,
         }
     }
 
     #[must_use]
     const fn stroke_px(self) -> f32 {
         match self {
-            Self::Sm => 1.75,
-            Self::Md => 1.85,
+            Self::Sm => 2.75,
+            Self::Md => 2.5,
         }
     }
 }
