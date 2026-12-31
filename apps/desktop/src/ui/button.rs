@@ -21,8 +21,8 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
 use crate::ui::{
-    ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, inverted_surface_fill,
-    is_focus_visible, render_icon,
+    ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, icon_stroke_for_weight,
+    inverted_surface_fill, is_focus_visible, render_icon,
 };
 
 /// Visual hierarchy variants for [`SkraButton`].
@@ -384,8 +384,9 @@ fn build_button_content(theme: &SkraTheme, props: &ButtonProps, fg: Hsla) -> gpu
         .pl(pad_l)
         .pr(pad_r);
     let icon_sz = theme.scaled(props.size.icon_px());
+    let icon_stroke = icon_stroke_for_weight(weight);
     if let Some(icon) = props.leading_icon {
-        content = content.child(render_icon(icon, icon_sz, 1.85, fg));
+        content = content.child(render_icon(icon, icon_sz, icon_stroke, fg));
     }
     if let Some(label) = &props.label {
         content = content.child(
@@ -397,7 +398,7 @@ fn build_button_content(theme: &SkraTheme, props: &ButtonProps, fg: Hsla) -> gpu
         );
     }
     if let Some(icon) = props.trailing_icon {
-        content = content.child(render_icon(icon, icon_sz, 1.85, fg));
+        content = content.child(render_icon(icon, icon_sz, icon_stroke, fg));
     }
     content
 }

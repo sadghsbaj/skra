@@ -18,8 +18,8 @@ pub mod tooltip;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::{
-    DispatchPhase, Div, FocusHandle, Hsla, IntoElement, KeyDownEvent, LineCap, LineJoin,
-    MouseDownEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, SharedString,
+    DispatchPhase, Div, FocusHandle, FontWeight, Hsla, IntoElement, KeyDownEvent, LineCap,
+    LineJoin, MouseDownEvent, ParentElement as _, PathBuilder, PathStyle, Pixels, SharedString,
     StrokeOptions, Styled as _, Window, canvas, div, hsla, px, rgb, svg,
 };
 
@@ -385,6 +385,19 @@ impl UiIcon {
         Self::Folder,
         Self::Trash,
     ];
+}
+
+/// Maps typographic [`FontWeight`] to the optically balanced Lucide SVG `stroke-width`
+/// (`400 -> 2.0`, `500 -> 2.25`, `600+ -> 2.5`).
+#[must_use]
+pub fn icon_stroke_for_weight(weight: FontWeight) -> f32 {
+    if weight.0 >= FontWeight::SEMIBOLD.0 {
+        2.5
+    } else if weight.0 >= FontWeight::MEDIUM.0 {
+        2.25
+    } else {
+        2.0
+    }
 }
 
 /// Renders a crisp Lucide SVG [`UiIcon`] via GPUI's native vector asset pipeline with
