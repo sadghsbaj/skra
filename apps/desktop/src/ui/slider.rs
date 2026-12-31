@@ -11,8 +11,8 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     AnimationExt as _, App, Bounds, DispatchPhase, ElementId, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, SharedString, SpringAnimation, StatefulInteractiveElement as _,
-    Styled as _, Window, canvas, div, hsla, px,
+    ParentElement as _, Pixels, SharedString, SpringAnimation, SpringPlayback,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, hsla, px,
 };
 
 use crate::theme::motion::spatial_control;
@@ -218,11 +218,11 @@ pub struct SliderProps {
 
 fn build_slider_track_bar(
     theme: &SkraTheme,
-    props: &SliderProps,
+    tick_ratios: &[f32],
     ratio: f32,
     bounds_w: f32,
     usable_w: f32,
-    half_thumb_f: f32,
+    base_half_thumb: f32,
     dim: f32,
 ) -> gpui_kit::Div {
     let p = theme.palette;
@@ -246,23 +246,26 @@ fn build_slider_track_bar(
     } else {
         scale_alpha(p.primary, dim)
     };
-    let fill_w = px(usable_w * ratio + half_thumb_f);
+    let center_x = base_half_thumb + usable_w * ratio;
     let active_bar = squircle_box(SquircleStyle::filled(theme.scaled(3.0), active_bg))
         .absolute()
         .top_0()
         .left_0()
         .h_full()
-        .w(if bounds_w > 1.0 { fill_w } else { px(0.0) });
+        .w(if bounds_w > 1.0 {
+            px(center_x)
+        } else {
+            px(0.0)
+        });
 
     let mut bar = squircle_box(track_style)
         .w_full()
         .h(theme.scaled(6.0))
         .child(active_bar);
-    if props.show_ticks && bounds_w > 24.0 {
-        let thumb_cx = usable_w * ratio + half_thumb_f;
-        for tick_r in props.range.tick_ratios() {
-            let tick_x = usable_w * tick_r + half_thumb_f;
-            if (tick_x - thumb_cx).abs() < 12.0 {
+    if !tick_ratios.is_empty() && bounds_w > 24.0 {
+        for &tick_r in tick_ratios {
+            let tick_x = base_half_thumb + usable_w * tick_r;
+            if (tick_x - center_x).abs() < 12.0 {
                 continue;
             }
             let tick_color = match (dark, tick_r <= ratio) {
@@ -290,8 +293,7 @@ fn build_slider_track_bar(
 struct ThumbMetrics {
     hovered: bool,
     dragging: bool,
-    bounds_w: f32,
-    target_left: Pixels,
+    show_focus: bool,
     dim: f32,
 }
 
@@ -306,15 +308,14 @@ fn thumb_dimensions_px(theme: &SkraTheme, hovered: bool, dragging: bool) -> (f32
     } else {
         22.0
     };
-    let height_px = if hovered && !dragging { 17.0 } else { 16.0 };
+    let height_px = if hovered && !dragging { 17.5 } else { 16.0 };
     (width_px, height_px)
 }
 
-fn build_slider_thumb(
+fn build_animated_thumb(
     theme: &SkraTheme,
-    props: &SliderProps,
+    id: &'static str,
     m: ThumbMetrics,
-    window: &Window,
 ) -> gpui_kit::AnyElement {
     let p = theme.palette;
     let (width_px, height_px) = thumb_dimensions_px(theme, m.hovered, m.dragging);
@@ -333,38 +334,96 @@ fn build_slider_thumb(
             .with_elevation_shadow(ShadowElevation::Micro, hsla(0.0, 0.0, 0.0, 0.16 * m.dim))
     };
 
-    let show_focus = !props.disabled
-        && props
-            .focus_handle
-            .as_ref()
-            .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
-    let mut el = squircle_box(thumb_style)
-        .id(SharedString::from(format!("{}-thumb", props.id)))
-        .absolute()
-        .top(px(
-            (f32::from(theme.scaled(28.0)) - f32::from(thumb_h)) * 0.5
-        ))
-        .w(thumb_w)
-        .h(thumb_h);
-    if show_focus {
-        el = el.child(focus_ring_overlay(theme, 7.2, false));
+    let mut body = squircle_box(thumb_style).size_full();
+    if m.show_focus {
+        body = body.child(focus_ring_overlay(theme, 7.2, false));
     }
-    if m.dragging || m.bounds_w <= 1.0 {
-        el.left(m.target_left).into_any_element()
-    } else {
-        el.with_spring(
-            SharedString::from(format!("{}-thumb-x", props.id)),
+
+    let inner_h = body.with_spring(
+        SharedString::from(format!("{id}-thumb-h")),
+        SpringAnimation::new(spatial_control())
+            .to(thumb_h)
+            .with_epsilon(0.1),
+        gpui_kit::Styled::h,
+    );
+
+    div()
+        .id(SharedString::from(format!("{id}-thumb")))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(inner_h)
+        .with_spring(
+            SharedString::from(format!("{id}-thumb-w")),
             SpringAnimation::new(spatial_control())
-                .to(m.target_left)
-                .with_epsilon(0.15),
-            gpui_kit::Styled::left,
+                .to(thumb_w)
+                .with_epsilon(0.1),
+            gpui_kit::Styled::w,
         )
         .into_any_element()
-    }
 }
 
-/// Renders an interactive Skra `Slider` with 1:1 pointer drag, spring click-jump, elongated
-/// squircle thumb, optional step ticks, and keyboard navigation (`Left`/`Right`/`Shift`/`Home`/`End`).
+#[derive(Clone, Copy)]
+struct SyncedTrackConfig {
+    id: &'static str,
+    ratio: f32,
+    bounds_w: f32,
+    usable_w: f32,
+    base_half_thumb: f32,
+    thumb: ThumbMetrics,
+    playback: SpringPlayback,
+}
+
+fn build_synced_slider_track(
+    theme: &SkraTheme,
+    cfg: SyncedTrackConfig,
+    ticks: Vec<f32>,
+) -> gpui_kit::AnyElement {
+    let theme_copy = theme.clone();
+    div()
+        .relative()
+        .w_full()
+        .h_full()
+        .flex()
+        .items_center()
+        .with_spring(
+            SharedString::from(format!("{}-ratio", cfg.id)),
+            SpringAnimation::new(spatial_control())
+                .to(cfg.ratio)
+                .with_epsilon(0.001)
+                .playback(cfg.playback),
+            move |el, anim_ratio: f32| {
+                let r = anim_ratio.clamp(0.0, 1.0);
+                let center_x = cfg.base_half_thumb + cfg.usable_w * r;
+                let slot_sz = theme_copy.scaled(28.0);
+                let bar = build_slider_track_bar(
+                    &theme_copy,
+                    &ticks,
+                    r,
+                    cfg.bounds_w,
+                    cfg.usable_w,
+                    cfg.base_half_thumb,
+                    cfg.thumb.dim,
+                );
+                let thumb_slot = div()
+                    .absolute()
+                    .top_0()
+                    .left(px(center_x - f32::from(slot_sz) * 0.5))
+                    .w(slot_sz)
+                    .h(slot_sz)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(build_animated_thumb(&theme_copy, cfg.id, cfg.thumb));
+                el.child(bar).child(thumb_slot)
+            },
+        )
+        .into_any_element()
+}
+
+/// Renders an interactive Skra `Slider` with 1:1 pointer drag, spring click-jump, synchronized
+/// single-spring track/thumb alignment, smooth hover thumb sizing, optional step ticks, and
+/// keyboard navigation (`Left`/`Right`/`Shift`/`Home`/`End`).
 pub fn slider(
     theme: &SkraTheme,
     props: SliderProps,
@@ -372,7 +431,6 @@ pub fn slider(
     window: &Window,
     on_change: impl Fn(f32, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let p = theme.palette;
     if props.disabled {
         ui_state.hovered.set(false);
         ui_state.phase.set(SliderDragPhase::Idle);
@@ -384,27 +442,44 @@ pub fn slider(
     } else {
         1.0
     };
+    let show_focus = !props.disabled
+        && props
+            .focus_handle
+            .as_ref()
+            .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
 
     let ratio = props.range.normalize(props.value);
-    let (thumb_w_px, _) = thumb_dimensions_px(theme, hovered, dragging);
-    let half_thumb_f = f32::from(theme.scaled(thumb_w_px * 0.5));
+    let base_half_thumb = f32::from(theme.scaled(11.0));
     let bounds_w = f32::from(ui_state.track_bounds.get().size.width);
-    let usable_w = (bounds_w - half_thumb_f * 2.0).max(0.0);
-    let target_left = px(usable_w * ratio);
+    let usable_w = (bounds_w - base_half_thumb * 2.0).max(0.0);
+    let ticks = if props.show_ticks {
+        props.range.tick_ratios()
+    } else {
+        Vec::new()
+    };
 
-    let track_bar =
-        build_slider_track_bar(theme, &props, ratio, bounds_w, usable_w, half_thumb_f, dim);
-    let thumb_el = build_slider_thumb(
+    let playback = if dragging || bounds_w <= 1.0 {
+        SpringPlayback::Completed
+    } else {
+        SpringPlayback::Running
+    };
+    let synced_track = build_synced_slider_track(
         theme,
-        &props,
-        ThumbMetrics {
-            hovered,
-            dragging,
+        SyncedTrackConfig {
+            id: props.id,
+            ratio,
             bounds_w,
-            target_left,
-            dim,
+            usable_w,
+            base_half_thumb,
+            thumb: ThumbMetrics {
+                hovered,
+                dragging,
+                show_focus,
+                dim,
+            },
+            playback,
         },
-        window,
+        ticks,
     );
 
     let bounds_sink = Rc::clone(&ui_state.track_bounds);
@@ -416,8 +491,7 @@ pub fn slider(
         .h(theme.scaled(28.0))
         .flex()
         .items_center()
-        .child(track_bar)
-        .child(thumb_el)
+        .child(synced_track)
         .on_prepaint(move |b, window, _cx| {
             if bounds_sink.get() != b {
                 bounds_sink.set(b);
@@ -429,14 +503,14 @@ pub fn slider(
         track_hit = track_hit.child(build_window_drag_tracker(
             ui_state,
             props.range,
-            half_thumb_f,
+            base_half_thumb,
             &on_change,
         ));
         track_hit = attach_slider_pointer(
             track_hit,
             ui_state,
             props.range,
-            half_thumb_f,
+            base_half_thumb,
             props.focus_handle.clone(),
             &on_change,
         );
@@ -453,30 +527,43 @@ pub fn slider(
     }
 
     let mut container = v_flex().w_full().gap(theme.scaled(6.0));
-    if props.label.is_some() || props.value_label.is_some() {
-        container = container.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(theme.scaled(14.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(scale_alpha(p.on_surface, dim))
-                        .children(props.label),
-                )
-                .child(
-                    div()
-                        .font_features(tabular_nums())
-                        .text_size(theme.scaled(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(scale_alpha(p.on_surface_variant, dim))
-                        .children(props.value_label),
-                ),
-        );
+    if let Some(header) = render_slider_header(theme, props.label, props.value_label, dim) {
+        container = container.child(header);
     }
     container.child(track_hit.test_support())
+}
+
+fn render_slider_header(
+    theme: &SkraTheme,
+    label: Option<SharedString>,
+    value_label: Option<SharedString>,
+    dim: f32,
+) -> Option<gpui_kit::Div> {
+    if label.is_none() && value_label.is_none() {
+        return None;
+    }
+    let p = theme.palette;
+    Some(
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(theme.scaled(14.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(scale_alpha(p.on_surface, dim))
+                    .children(label),
+            )
+            .child(
+                div()
+                    .font_features(tabular_nums())
+                    .text_size(theme.scaled(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(scale_alpha(p.on_surface_variant, dim))
+                    .children(value_label),
+            ),
+    )
 }
 
 fn attach_slider_keyboard(

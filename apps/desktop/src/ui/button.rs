@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use crate::theme::SkraTheme;
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_canvas};
-use crate::ui::{ControlSize, UiIcon, focus_ring_overlay, render_icon};
+use crate::ui::{ControlSize, UiIcon, focus_ring_overlay, focus_ring_overlay_custom, render_icon};
 
 /// Visual hierarchy variants for [`SkraButton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,10 +49,10 @@ pub enum CloseButtonVariant {
 /// Compact size options for [`CloseButton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CloseButtonSize {
-    /// `22 × 22 px` visual (`r = 6.8 px`, `11 px` glyph).
+    /// `24 × 24 px` visual (`r = 8.5 px`, `n = 2.8` smooth squircle, `11.5 px` glyph).
     #[default]
     Sm,
-    /// `28 × 28 px` visual (`r = 8.8 px`, `13.5 px` glyph).
+    /// `28 × 28 px` visual (`r = 10.0 px`, `n = 2.8` smooth squircle, `13.5 px` glyph).
     Md,
 }
 
@@ -60,7 +60,7 @@ impl CloseButtonSize {
     #[must_use]
     const fn box_px(self) -> f32 {
         match self {
-            Self::Sm => 22.0,
+            Self::Sm => 24.0,
             Self::Md => 28.0,
         }
     }
@@ -68,15 +68,15 @@ impl CloseButtonSize {
     #[must_use]
     const fn radius_px(self) -> f32 {
         match self {
-            Self::Sm => 6.8,
-            Self::Md => 8.8,
+            Self::Sm => 8.5,
+            Self::Md => 10.0,
         }
     }
 
     #[must_use]
     const fn glyph_px(self) -> f32 {
         match self {
-            Self::Sm => 11.0,
+            Self::Sm => 11.5,
             Self::Md => 13.5,
         }
     }
@@ -625,7 +625,8 @@ pub fn close_button(
 
     let box_sz = theme.scaled(props.size.box_px());
     let r_px = props.size.radius_px();
-    let mut style = SquircleStyle::filled(theme.scaled(r_px), bg);
+    let close_exp = 2.8_f32;
+    let mut style = SquircleStyle::filled(theme.scaled(r_px), bg).with_exponent(close_exp);
     if theme.is_high_contrast {
         style = style.with_border(theme.palette.outline, px(1.0));
     }
@@ -678,7 +679,9 @@ pub fn close_button(
         .on_click(on_click);
 
     if show_focus {
-        el = el.child(focus_ring_overlay(theme, r_px, false));
+        el = el.child(focus_ring_overlay_custom(
+            theme, r_px, close_exp, 2.0, false,
+        ));
     }
     if let Some(fh) = props.focus_handle {
         el = el.track_focus(&fh.tab_stop(true));

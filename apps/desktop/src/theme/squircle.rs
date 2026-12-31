@@ -323,6 +323,28 @@ pub fn scale_alpha(color: Hsla, factor: f32) -> Hsla {
     out
 }
 
+/// Linearly interpolates two `Hsla` colors in sRGB (`Rgba`) space clamped to `t` in `0.0..=1.0`.
+///
+/// Avoids HSLA shortest-arc hue swings when blending neutral translucent tracks (`s = 0`) into
+/// tinted surfaces such as `#121315` or `#F4F3F1`.
+#[must_use]
+pub fn lerp_rgba(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let u = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ra = a.to_rgb();
+    let rb = b.to_rgb();
+    gpui_kit::Rgba {
+        r: ra.r + (rb.r - ra.r) * u,
+        g: ra.g + (rb.g - ra.g) * u,
+        b: ra.b + (rb.b - ra.b) * u,
+        a: ra.a + (rb.a - ra.a) * u,
+    }
+    .into()
+}
+
 /// Computes the vertical gradient fade-out stop (`0.28..=0.65`) so the Dark-Mode top Lichtkante
 /// dissolves smoothly over roughly ~56 logical pixels regardless of card height.
 #[must_use]
@@ -335,13 +357,12 @@ fn highlight_fade_stop(bounds: Bounds<Pixels>) -> f32 {
     }
 }
 
-/// Builds a two-layer analytical GPU Gaussian [`BoxShadow`] pair calibrated for
-/// [`ShadowElevation`].
+/// Builds analytical GPU Gaussian [`BoxShadow`] layers calibrated for [`ShadowElevation`].
 #[must_use]
-fn gaussian_shadows(elevation: ShadowElevation, shadow: Hsla) -> Option<[BoxShadow; 2]> {
+fn gaussian_shadows(elevation: ShadowElevation, shadow: Hsla) -> Vec<BoxShadow> {
     match elevation {
-        ShadowElevation::None => None,
-        ShadowElevation::Micro => Some([
+        ShadowElevation::None => Vec::new(),
+        ShadowElevation::Micro => vec![
             BoxShadow {
                 color: scale_alpha(shadow, 1.0),
                 offset: point(px(0.0), px(1.0)),
@@ -356,8 +377,8 @@ fn gaussian_shadows(elevation: ShadowElevation, shadow: Hsla) -> Option<[BoxShad
                 spread_radius: px(0.0),
                 inset: false,
             },
-        ]),
-        ShadowElevation::Card => Some([
+        ],
+        ShadowElevation::Card => vec![
             BoxShadow {
                 color: scale_alpha(shadow, 0.85),
                 offset: point(px(0.0), px(2.0)),
@@ -372,23 +393,31 @@ fn gaussian_shadows(elevation: ShadowElevation, shadow: Hsla) -> Option<[BoxShad
                 spread_radius: px(-1.0),
                 inset: false,
             },
-        ]),
-        ShadowElevation::Overlay => Some([
+        ],
+        // 3-layer borderless atmospheric elevation: contact halo + mid key + deep penumbra.
+        ShadowElevation::Overlay => vec![
             BoxShadow {
-                color: scale_alpha(shadow, 1.0),
-                offset: point(px(0.0), px(10.0)),
-                blur_radius: px(28.0),
-                spread_radius: px(-6.0),
+                color: scale_alpha(shadow, 0.65),
+                offset: point(px(0.0), px(0.5)),
+                blur_radius: px(2.0),
+                spread_radius: px(0.0),
                 inset: false,
             },
             BoxShadow {
-                color: scale_alpha(shadow, 0.60),
-                offset: point(px(0.0), px(3.0)),
-                blur_radius: px(8.0),
+                color: scale_alpha(shadow, 0.65),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
                 spread_radius: px(-2.0),
                 inset: false,
             },
-        ]),
+            BoxShadow {
+                color: scale_alpha(shadow, 0.90),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(36.0),
+                spread_radius: px(-6.0),
+                inset: false,
+            },
+        ],
     }
 }
 
@@ -411,17 +440,17 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
                 && origin_y.is_finite()
                 && box_w > 0.0
                 && box_h > 0.0;
-            if valid_shadow_bounds
-                && let Some(shadow) = style.shadow_color
-                && let Some(shadows) = gaussian_shadows(style.shadow_elevation, shadow)
-            {
-                let safe_r = if raw_r.is_finite() && raw_r > 0.0 {
-                    px(raw_r.min(box_w.min(box_h) * 0.5))
-                } else {
-                    px(0.0)
-                };
-                let radii = Corners::all(safe_r);
-                window.paint_drop_shadows(bounds, radii, &shadows);
+            if valid_shadow_bounds && let Some(shadow) = style.shadow_color {
+                let shadows = gaussian_shadows(style.shadow_elevation, shadow);
+                if !shadows.is_empty() {
+                    let safe_r = if raw_r.is_finite() && raw_r > 0.0 {
+                        px(raw_r.min(box_w.min(box_h) * 0.5))
+                    } else {
+                        px(0.0)
+                    };
+                    let radii = Corners::all(safe_r);
+                    window.paint_drop_shadows(bounds, radii, &shadows);
+                }
             }
 
             let base_inset: f32 = style.extra_inset.into();
@@ -494,13 +523,26 @@ pub fn squircle_canvas(style: SquircleStyle) -> Canvas<()> {
     )
 }
 
-/// Creates a positioned `Div` whose background, Gaussian shadow, gradient Lichtkante, and
-/// optional border are GPU-painted as a mathematical super-ellipse behind its children.
+/// Creates a positioned `Div` whose Gaussian shadow paints natively on the outer `Div`
+/// (outside GPUI's `with_content_mask` clip so shadows are never clipped into rectangles),
+/// while the mathematical super-ellipse fill, gradient Lichtkante, and optional border paint
+/// via GPU `PathBuilder` behind its children.
 #[must_use]
-pub fn squircle_box(style: SquircleStyle) -> Div {
-    div()
-        .relative()
-        .child(squircle_canvas(style).absolute().inset_0().size_full())
+pub fn squircle_box(mut style: SquircleStyle) -> Div {
+    let mut box_div = div().relative();
+    if let Some(shadow) = style.shadow_color.take() {
+        let shadows = gaussian_shadows(style.shadow_elevation, shadow);
+        if !shadows.is_empty() {
+            let raw_r = f32::from(style.radius);
+            let safe_r = if raw_r.is_finite() && raw_r > 0.0 {
+                px(raw_r)
+            } else {
+                px(0.0)
+            };
+            box_div = box_div.rounded(safe_r).shadow(shadows);
+        }
+    }
+    box_div.child(squircle_canvas(style).absolute().inset_0().size_full())
 }
 
 #[cfg(test)]

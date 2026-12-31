@@ -81,6 +81,17 @@ pub fn spatial_control() -> SpringConfig {
     })
 }
 
+/// Fast critically-damped retraction spring (`stiffness = 980`, `damping_ratio = 1.0`, ~105 ms,
+/// zero undershoot) for snappy uncheck/exit transitions.
+#[must_use]
+pub fn spatial_exit() -> SpringConfig {
+    spring_from_token(SpringToken {
+        stiffness: 980.0,
+        damping_ratio: 1.0,
+        duration_ms_fallback: 110,
+    })
+}
+
 /// Snappy critically-damped overlay spring (`stiffness = 640`, `damping_ratio = 0.92`, ~160 ms,
 /// zero bounce) for `DropdownMenu`, `Select`, and `Morph Submenu` height/slide transitions.
 #[must_use]

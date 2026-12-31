@@ -12,15 +12,17 @@ use std::rc::Rc;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
-    AnimationExt as _, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
+    AnimationExt as _, AnimationPhase, App, ClickEvent, ElementId, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
     SpringAnimation, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px, rgb,
 };
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::spatial_control;
-use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_box};
-use crate::ui::focus_ring_overlay;
+use crate::theme::squircle::{
+    ShadowElevation, SquircleStyle, lerp_rgba, scale_alpha, squircle_box,
+};
+use crate::ui::focus_ring_overlay_custom;
 
 /// Interactive hover/press state for a [`switch`] instance.
 #[derive(Clone, Debug, Default)]
@@ -145,6 +147,12 @@ pub struct SwitchProps {
     pub focus_handle: Option<FocusHandle>,
 }
 
+#[must_use]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn build_switch_track(
     theme: &SkraTheme,
     props: &SwitchProps,
@@ -152,65 +160,121 @@ fn build_switch_track(
     pressed: bool,
     window: &Window,
 ) -> gpui_kit::Div {
-    let sw = resolve_switch_palette(theme, props.checked, hovered, props.disabled);
-
-    let mut track_style = SquircleStyle::filled(theme.scaled(12.5), sw.track_bg);
-    if let Some((bc, bw)) = sw.track_border {
-        track_style = track_style.with_border(bc, px(bw));
-    }
-
-    let mut thumb_style = SquircleStyle::filled(theme.scaled(9.5), sw.thumb_bg);
-    if let Some(sc) = sw.thumb_shadow {
-        thumb_style = thumb_style.with_elevation_shadow(ShadowElevation::Micro, sc);
-    }
-    if let Some((bc, bw)) = sw.thumb_border {
-        thumb_style = thumb_style.with_border(bc, px(bw));
-    }
-
-    let thumb_w = theme.scaled(if pressed { 28.0 } else { 24.0 });
-    let thumb_x = theme.scaled(if props.checked {
-        if pressed { 19.0 } else { 23.0 }
-    } else {
-        3.0
-    });
-
-    let thumb_body = squircle_box(thumb_style).h_full().with_spring(
-        SharedString::from(format!("{}-thumb-w", props.id)),
-        SpringAnimation::new(spatial_control())
-            .to(thumb_w)
-            .with_epsilon(0.15),
-        gpui_kit::Styled::w,
-    );
-
-    let thumb = div()
-        .absolute()
-        .top(theme.scaled(3.0))
-        .h(theme.scaled(22.0))
-        .child(thumb_body)
-        .with_spring(
-            SharedString::from(format!("{}-thumb-x", props.id)),
-            SpringAnimation::new(spatial_control())
-                .to(thumb_x)
-                .with_epsilon(0.15),
-            gpui_kit::Styled::left,
-        );
-
+    let off_pal = resolve_switch_palette(theme, false, hovered, props.disabled);
+    let on_pal = resolve_switch_palette(theme, true, hovered, props.disabled);
     let show_focus = !props.disabled
         && props
             .focus_handle
             .as_ref()
             .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
 
-    let mut track = squircle_box(track_style)
-        .w(theme.scaled(50.0))
-        .h(theme.scaled(28.0))
+    let theme_copy = theme.clone();
+    let checked = props.checked;
+    let state_id = SharedString::from(format!("{}-phase", props.id));
+    let press_id = SharedString::from(format!("{}-press", props.id));
+
+    let animated = div()
+        .relative()
+        .w(theme.scaled(44.0))
+        .h(theme.scaled(24.0))
         .flex_shrink_0()
-        .child(thumb);
+        .with_spring(
+            state_id,
+            SpringAnimation::new(spatial_control())
+                .to(checked)
+                .with_epsilon(0.003),
+            move |el, phase: AnimationPhase| {
+                let t_inner = theme_copy.clone();
+                let pid = press_id.clone();
+                el.child(
+                    div().size_full().with_spring(
+                        pid,
+                        SpringAnimation::new(spatial_control())
+                            .to(pressed)
+                            .with_epsilon(0.005),
+                        move |inner, press_phase: AnimationPhase| {
+                            inner.child(paint_switch_frame(
+                                &t_inner,
+                                off_pal,
+                                on_pal,
+                                phase.0,
+                                press_phase.0.clamp(0.0, 1.0),
+                            ))
+                        },
+                    ),
+                )
+            },
+        );
+
+    let mut host = div()
+        .relative()
+        .w(theme.scaled(44.0))
+        .h(theme.scaled(24.0))
+        .flex_shrink_0()
+        .child(animated);
 
     if show_focus {
-        track = track.child(focus_ring_overlay(theme, 12.5, props.checked));
+        host = host.child(focus_ring_overlay_custom(theme, 8.5, 3.2, 2.0, checked));
     }
-    track
+    host
+}
+
+fn paint_switch_frame(
+    theme: &SkraTheme,
+    off_pal: SwitchPalette,
+    on_pal: SwitchPalette,
+    raw_t: f32,
+    press_t: f32,
+) -> gpui_kit::Div {
+    let t_c = raw_t.clamp(0.0, 1.0);
+    let track_bg = lerp_rgba(off_pal.track_bg, on_pal.track_bg, t_c);
+    let thumb_bg = lerp_rgba(
+        off_pal.thumb_bg,
+        on_pal.thumb_bg,
+        smoothstep(0.20, 0.80, t_c),
+    );
+
+    let mut track_style = SquircleStyle::filled(theme.scaled(8.5), track_bg).with_exponent(3.2);
+    if let Some((bc, bw)) = if t_c >= 0.5 {
+        on_pal.track_border
+    } else {
+        off_pal.track_border
+    } {
+        track_style = track_style.with_border(bc, px(bw));
+    }
+
+    let mut thumb_style = SquircleStyle::filled(theme.scaled(7.0), thumb_bg).with_exponent(3.2);
+    let off_sh = off_pal
+        .thumb_shadow
+        .unwrap_or_else(|| hsla(0.0, 0.0, 0.0, 0.0));
+    let on_sh = on_pal
+        .thumb_shadow
+        .unwrap_or_else(|| hsla(0.0, 0.0, 0.0, 0.0));
+    let sh = lerp_rgba(off_sh, on_sh, t_c);
+    if sh.a > 0.01 {
+        thumb_style = thumb_style.with_elevation_shadow(ShadowElevation::Micro, sh);
+    }
+    if let Some((bc, bw)) = if t_c >= 0.5 {
+        on_pal.thumb_border
+    } else {
+        off_pal.thumb_border
+    } {
+        thumb_style = thumb_style.with_border(bc, px(bw));
+    }
+
+    // Modern desktop wide-thumb geometry: 44x24 track, 24x20 thumb (+4 px inward press stretch).
+    let extra_w = 4.0 * press_t;
+    let cur_w = theme.scaled(24.0 + extra_w);
+    let cur_left = theme.scaled(2.0 + raw_t * (16.0 - extra_w));
+
+    squircle_box(track_style).size_full().child(
+        squircle_box(thumb_style)
+            .absolute()
+            .top(theme.scaled(2.0))
+            .left(cur_left)
+            .w(cur_w)
+            .h(theme.scaled(20.0)),
+    )
 }
 
 /// Renders a modern Skra `Switch` with horizontally stretched squircle thumb and press stretch.

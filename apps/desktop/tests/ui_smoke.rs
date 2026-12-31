@@ -465,27 +465,28 @@ fn toast_host_auto_dismiss_hover_pause_and_undo(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn toast_host_hover_handoff_and_queued_promotion(cx: &mut TestAppContext) {
+fn toast_host_hover_handoff_and_newest_first_eviction(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_empty_root, visual_cx) = cx.add_window_view(|_, _| gpui_kit::Empty);
     let host = visual_cx.update(|_, cx| cx.new(|_| ToastHost::new()));
 
-    // A -> B hover handoff must resume A's timer (never leave A immortal) and invisible queued
-    // toasts (#4+) must not expire while hidden behind 3 visible toasts.
+    // Newest toast is ALWAYS immediately visible at index 0, evicting the oldest transient toast
+    // cleanly when > 3 arrive; A -> B hover handoff must resume A's timer (never leave A immortal).
     visual_cx.update(|window, cx| {
         host.update(cx, |h, cx| {
-            let mk = |title: &'static str| ToastSpec {
-                title: title.into(),
-                description: None,
-                severity: ToastSeverity::Info,
-                dedupe_key: None,
-                action: None,
-            };
-            let _t1 = h.push(mk("First"), window, cx);
-            let a = h.push(mk("Toast A"), window, cx);
-            let b = h.push(mk("Toast B"), window, cx);
-            // Queued toast #4 (hidden behind First, A, B).
-            let _q4 = h.push(mk("Queued #4"), window, cx);
+            let _oldest = h.push(toast_spec("Oldest", ToastSeverity::Info, None), window, cx);
+            let a = h.push(toast_spec("Toast A", ToastSeverity::Info, None), window, cx);
+            let b = h.push(toast_spec("Toast B", ToastSeverity::Info, None), window, cx);
+            // Pushing 4th transient toast immediately shows "Newest" at index 0 & evicts "Oldest".
+            let _newest = h.push(toast_spec("Newest", ToastSeverity::Info, None), window, cx);
+            let vis: Vec<&str> = h
+                .queue()
+                .visible()
+                .iter()
+                .map(|t| t.title.as_ref())
+                .collect();
+            assert_eq!(vis, vec!["Newest", "Toast B", "Toast A"]);
+
             h.set_hovered(a, true, window, cx);
             // Move straight from A -> B before A receives hover(false).
             h.set_hovered(b, true, window, cx);
@@ -505,9 +506,7 @@ fn toast_host_hover_handoff_and_queued_promotion(cx: &mut TestAppContext) {
             .iter()
             .map(|t| t.title.as_ref())
             .collect();
-        assert!(titles.contains(&"Toast B"));
-        assert!(titles.contains(&"Queued #4"));
-        assert!(!titles.contains(&"Toast A"));
-        assert!(!titles.contains(&"First"));
+        // Newest and Toast A auto-dismissed (A was NOT stuck immortal!), Toast B stays hovered.
+        assert_eq!(titles, vec!["Toast B"]);
     });
 }

@@ -20,6 +20,7 @@ use crate::ui::button::{
 };
 use crate::ui::checkbox::{CheckboxProps, CheckboxState, CheckboxUiState, checkbox};
 use crate::ui::input::{TextInputProps, TextInputUiState, skra_text_input};
+use crate::ui::kbd::{KbdVariant, KeyToken, Shortcut, kbd};
 use crate::ui::menu::{MenuController, MenuItem, MenuItemTone, MenuTriggerKind, SubmenuMode};
 use crate::ui::segmented::{
     SegmentedItem, SegmentedMeasureState, SegmentedProps, SegmentedSize, segmented_control,
@@ -41,27 +42,27 @@ pub struct LabComponentsState {
     // Buttons tab
     pub btn_clicks: u32,
     pub btn_states: [ButtonInteractionState; 14],
-    pub btn_focus_primary: FocusHandle,
+    pub btn_focuses: [FocusHandle; 13],
 
     // Controls tab
     pub demo_seg_idx: usize,
     pub demo_seg_sm_idx: usize,
     pub demo_seg_measure: SegmentedMeasureState,
     pub demo_seg_sm_measure: SegmentedMeasureState,
-    pub demo_seg_focus: FocusHandle,
+    pub demo_seg_focuses: [FocusHandle; 2],
     pub cb_checked: CheckboxState,
     pub cb_indet: CheckboxState,
     pub cb_unchecked: CheckboxState,
     pub cb_ui: [CheckboxUiState; 4],
-    pub cb_focus: FocusHandle,
+    pub cb_focuses: [FocusHandle; 3],
     pub sw_on: bool,
     pub sw_off: bool,
     pub sw_ui: [SwitchUiState; 3],
-    pub sw_focus: FocusHandle,
+    pub sw_focuses: [FocusHandle; 3],
     pub slider_cont: f32,
     pub slider_stepped: f32,
     pub slider_ui: [SliderUiState; 2],
-    pub slider_focus: FocusHandle,
+    pub slider_focuses: [FocusHandle; 2],
 
     // Inputs tab
     pub input_name: Entity<InputState>,
@@ -119,25 +120,25 @@ impl LabComponentsState {
             backdrop_seg: SegmentedMeasureState::new(),
             btn_clicks: 0,
             btn_states: core::array::from_fn(|_| ButtonInteractionState::new()),
-            btn_focus_primary: cx.focus_handle().tab_stop(true),
+            btn_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             demo_seg_idx: 0,
             demo_seg_sm_idx: 1,
             demo_seg_measure: SegmentedMeasureState::new(),
             demo_seg_sm_measure: SegmentedMeasureState::new(),
-            demo_seg_focus: cx.focus_handle().tab_stop(true),
+            demo_seg_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             cb_checked: CheckboxState::Checked,
             cb_indet: CheckboxState::Indeterminate,
             cb_unchecked: CheckboxState::Unchecked,
             cb_ui: core::array::from_fn(|_| CheckboxUiState::new()),
-            cb_focus: cx.focus_handle().tab_stop(true),
+            cb_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             sw_on: true,
             sw_off: false,
             sw_ui: core::array::from_fn(|_| SwitchUiState::new()),
-            sw_focus: cx.focus_handle().tab_stop(true),
+            sw_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             slider_cont: 64.0,
             slider_stepped: 50.0,
             slider_ui: core::array::from_fn(|_| SliderUiState::new()),
-            slider_focus: cx.focus_handle().tab_stop(true),
+            slider_focuses: core::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             input_name,
             input_search,
             input_email,
@@ -181,7 +182,7 @@ fn build_demo_tooltips(cx: &mut Context<GalleryFoundationView>) -> [Entity<Toolt
             TooltipController::new(
                 "tt-new",
                 "New Record",
-                Some("Ctrl+N".into()),
+                Some(Shortcut::primary("N")),
                 TooltipSide::Top,
             )
         }),
@@ -189,7 +190,7 @@ fn build_demo_tooltips(cx: &mut Context<GalleryFoundationView>) -> [Entity<Toolt
             TooltipController::new(
                 "tt-filter",
                 "Filter View",
-                Some("Ctrl+F".into()),
+                Some(Shortcut::primary("F")),
                 TooltipSide::Top,
             )
         }),
@@ -197,7 +198,7 @@ fn build_demo_tooltips(cx: &mut Context<GalleryFoundationView>) -> [Entity<Toolt
             TooltipController::new(
                 "tt-export",
                 "Export Bundle",
-                Some("Ctrl+E".into()),
+                Some(Shortcut::primary_shift("E")),
                 TooltipSide::Top,
             )
         }),
@@ -205,7 +206,7 @@ fn build_demo_tooltips(cx: &mut Context<GalleryFoundationView>) -> [Entity<Toolt
             TooltipController::new(
                 "tt-palette",
                 "Command Palette",
-                Some("Ctrl+K".into()),
+                Some(Shortcut::primary("K")),
                 TooltipSide::Top,
             )
         }),
@@ -218,7 +219,7 @@ fn build_demo_dropdown_items() -> Vec<MenuItem> {
         MenuItem::Action {
             id: "duplicate".into(),
             label: "Duplicate".into(),
-            shortcut: Some("Ctrl+D".into()),
+            shortcut: Some(Shortcut::primary("D")),
             icon: Some(UiIcon::Plus),
             tone: MenuItemTone::Default,
             checked: false,
@@ -259,7 +260,7 @@ fn build_demo_dropdown_items() -> Vec<MenuItem> {
         MenuItem::Action {
             id: "delete".into(),
             label: "Delete Record".into(),
-            shortcut: Some("Del".into()),
+            shortcut: Some(Shortcut::key_only(KeyToken::Delete)),
             icon: Some(UiIcon::Close),
             tone: MenuItemTone::Destructive,
             checked: false,
@@ -321,7 +322,7 @@ impl GalleryFoundationView {
                         ButtonProps::labeled("lab-btn-primary", "Primary")
                             .variant(ButtonVariant::Primary)
                             .leading_icon(UiIcon::Plus)
-                            .focus_handle(self.lab.btn_focus_primary.clone()),
+                            .focus_handle(self.lab.btn_focuses[0].clone()),
                         &self.lab.btn_states[0],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -329,7 +330,8 @@ impl GalleryFoundationView {
                     .child(skra_button(
                         &self.theme,
                         ButtonProps::labeled("lab-btn-secondary", "Secondary")
-                            .variant(ButtonVariant::Secondary),
+                            .variant(ButtonVariant::Secondary)
+                            .focus_handle(self.lab.btn_focuses[1].clone()),
                         &self.lab.btn_states[1],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -337,7 +339,8 @@ impl GalleryFoundationView {
                     .child(skra_button(
                         &self.theme,
                         ButtonProps::labeled("lab-btn-ghost", "Ghost")
-                            .variant(ButtonVariant::Ghost),
+                            .variant(ButtonVariant::Ghost)
+                            .focus_handle(self.lab.btn_focuses[2].clone()),
                         &self.lab.btn_states[2],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -345,7 +348,8 @@ impl GalleryFoundationView {
                     .child(skra_button(
                         &self.theme,
                         ButtonProps::labeled("lab-btn-destructive", "Delete")
-                            .variant(ButtonVariant::Destructive),
+                            .variant(ButtonVariant::Destructive)
+                            .focus_handle(self.lab.btn_focuses[3].clone()),
                         &self.lab.btn_states[3],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -354,7 +358,8 @@ impl GalleryFoundationView {
                         &self.theme,
                         ButtonProps::labeled("lab-btn-disabled", "Disabled")
                             .variant(ButtonVariant::Secondary)
-                            .disabled(true),
+                            .disabled(true)
+                            .focus_handle(self.lab.btn_focuses[4].clone()),
                         &self.lab.btn_states[4],
                         window,
                         Self::bump_clicks(entity),
@@ -377,7 +382,8 @@ impl GalleryFoundationView {
                         &self.theme,
                         ButtonProps::labeled("lab-btn-sm", "Small")
                             .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Sm),
+                            .size(ControlSize::Sm)
+                            .focus_handle(self.lab.btn_focuses[5].clone()),
                         &self.lab.btn_states[5],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -386,7 +392,8 @@ impl GalleryFoundationView {
                         &self.theme,
                         ButtonProps::labeled("lab-btn-md", "Medium")
                             .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Md),
+                            .size(ControlSize::Md)
+                            .focus_handle(self.lab.btn_focuses[6].clone()),
                         &self.lab.btn_states[6],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -395,7 +402,8 @@ impl GalleryFoundationView {
                         &self.theme,
                         ButtonProps::labeled("lab-btn-lg", "Large")
                             .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Lg),
+                            .size(ControlSize::Lg)
+                            .focus_handle(self.lab.btn_focuses[7].clone()),
                         &self.lab.btn_states[7],
                         window,
                         Self::bump_clicks(entity.clone()),
@@ -410,7 +418,7 @@ impl GalleryFoundationView {
                             variant: ButtonVariant::Secondary,
                             size: ControlSize::Md,
                             disabled: false,
-                            focus_handle: None,
+                            focus_handle: Some(self.lab.btn_focuses[8].clone()),
                         },
                         &self.lab.btn_states[8],
                         window,
@@ -421,6 +429,10 @@ impl GalleryFoundationView {
 
     fn render_close_buttons_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
+        let mk_close = |id, var, sz, fh: &FocusHandle| CloseButtonProps {
+            focus_handle: Some(fh.clone()),
+            ..CloseButtonProps::new(id, var, sz)
+        };
         self.level1_card(20.0)
             .w_full()
             .p(self.theme.scaled(22.0))
@@ -432,10 +444,11 @@ impl GalleryFoundationView {
                     .gap(self.theme.scaled(18.0))
                     .child(close_button(
                         &self.theme,
-                        CloseButtonProps::new(
+                        mk_close(
                             "lab-close-ghost-sm",
                             CloseButtonVariant::Ghost,
                             CloseButtonSize::Sm,
+                            &self.lab.btn_focuses[9],
                         ),
                         &self.lab.btn_states[9],
                         window,
@@ -443,10 +456,11 @@ impl GalleryFoundationView {
                     ))
                     .child(close_button(
                         &self.theme,
-                        CloseButtonProps::new(
+                        mk_close(
                             "lab-close-ghost-md",
                             CloseButtonVariant::Ghost,
                             CloseButtonSize::Md,
+                            &self.lab.btn_focuses[10],
                         ),
                         &self.lab.btn_states[10],
                         window,
@@ -454,10 +468,11 @@ impl GalleryFoundationView {
                     ))
                     .child(close_button(
                         &self.theme,
-                        CloseButtonProps::new(
+                        mk_close(
                             "lab-close-soft-sm",
                             CloseButtonVariant::Soft,
                             CloseButtonSize::Sm,
+                            &self.lab.btn_focuses[11],
                         ),
                         &self.lab.btn_states[11],
                         window,
@@ -465,10 +480,11 @@ impl GalleryFoundationView {
                     ))
                     .child(close_button(
                         &self.theme,
-                        CloseButtonProps::new(
+                        mk_close(
                             "lab-close-soft-md",
                             CloseButtonVariant::Soft,
                             CloseButtonSize::Md,
+                            &self.lab.btn_focuses[12],
                         ),
                         &self.lab.btn_states[12],
                         window,
@@ -538,7 +554,7 @@ impl GalleryFoundationView {
                             size: SegmentedSize::Md,
                             items: &md_items,
                             selected: self.lab.demo_seg_idx,
-                            focus_handle: Some(self.lab.demo_seg_focus.clone()),
+                            focus_handle: Some(self.lab.demo_seg_focuses[0].clone()),
                         },
                         &self.lab.demo_seg_measure,
                         window,
@@ -556,7 +572,7 @@ impl GalleryFoundationView {
                             size: SegmentedSize::Sm,
                             items: &sm_items,
                             selected: self.lab.demo_seg_sm_idx,
-                            focus_handle: None,
+                            focus_handle: Some(self.lab.demo_seg_focuses[1].clone()),
                         },
                         &self.lab.demo_seg_sm_measure,
                         window,
@@ -600,7 +616,7 @@ impl GalleryFoundationView {
                     state: self.lab.cb_checked,
                     label: Some("Auto-save changes".into()),
                     disabled: false,
-                    focus_handle: Some(self.lab.cb_focus.clone()),
+                    focus_handle: Some(self.lab.cb_focuses[0].clone()),
                 },
                 &self.lab.cb_ui[0],
                 window,
@@ -618,7 +634,7 @@ impl GalleryFoundationView {
                     state: self.lab.cb_indet,
                     label: Some("Select all rows (cycle tri-state)".into()),
                     disabled: false,
-                    focus_handle: None,
+                    focus_handle: Some(self.lab.cb_focuses[1].clone()),
                 },
                 &self.lab.cb_ui[1],
                 window,
@@ -640,7 +656,7 @@ impl GalleryFoundationView {
                     state: self.lab.cb_unchecked,
                     label: Some("Include archived tables".into()),
                     disabled: false,
-                    focus_handle: None,
+                    focus_handle: Some(self.lab.cb_focuses[2].clone()),
                 },
                 &self.lab.cb_ui[2],
                 window,
@@ -667,7 +683,7 @@ impl GalleryFoundationView {
                     checked: self.lab.sw_on,
                     label: Some("Local-first encryption".into()),
                     disabled: false,
-                    focus_handle: Some(self.lab.sw_focus.clone()),
+                    focus_handle: Some(self.lab.sw_focuses[0].clone()),
                 },
                 &self.lab.sw_ui[0],
                 window,
@@ -685,7 +701,7 @@ impl GalleryFoundationView {
                     checked: self.lab.sw_off,
                     label: Some("LAN peer sync".into()),
                     disabled: false,
-                    focus_handle: None,
+                    focus_handle: Some(self.lab.sw_focuses[1].clone()),
                 },
                 &self.lab.sw_ui[1],
                 window,
@@ -703,7 +719,7 @@ impl GalleryFoundationView {
                     checked: true,
                     label: Some("Disabled switch".into()),
                     disabled: true,
-                    focus_handle: None,
+                    focus_handle: Some(self.lab.sw_focuses[2].clone()),
                 },
                 &self.lab.sw_ui[2],
                 window,
@@ -731,7 +747,7 @@ impl GalleryFoundationView {
                             value: self.lab.slider_cont,
                             show_ticks: false,
                             disabled: false,
-                            focus_handle: Some(self.lab.slider_focus.clone()),
+                            focus_handle: Some(self.lab.slider_focuses[0].clone()),
                         },
                         &self.lab.slider_ui[0],
                         window,
@@ -754,7 +770,7 @@ impl GalleryFoundationView {
                             value: self.lab.slider_stepped,
                             show_ticks: true,
                             disabled: false,
-                            focus_handle: None,
+                            focus_handle: Some(self.lab.slider_focuses[1].clone()),
                         },
                         &self.lab.slider_ui[1],
                         window,
@@ -956,6 +972,46 @@ impl GalleryFoundationView {
                     .child(self.subheading("Toasts"))
                     .child(self.render_toasts_card(window)),
             )
+            .child(
+                v_flex()
+                    .gap(self.theme.scaled(12.0))
+                    .child(self.subheading("Shortcuts (Kbd)"))
+                    .child(self.render_kbd_card()),
+            )
+    }
+
+    fn render_kbd_card(&self) -> Div {
+        let p = self.theme.palette;
+        let row = |label: &'static str, sc: Shortcut| {
+            h_flex()
+                .items_center()
+                .gap(self.theme.scaled(10.0))
+                .child(
+                    div()
+                        .text_size(self.theme.scaled(14.0))
+                        .text_color(p.on_surface_variant)
+                        .child(label),
+                )
+                .child(kbd(&self.theme, &sc, KbdVariant::Inline, false))
+        };
+        self.level1_card(20.0)
+            .w_full()
+            .p(self.theme.scaled(22.0))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(self.theme.scaled(24.0))
+                    .child(row("Command Palette", Shortcut::primary("K")))
+                    .child(row("Export", Shortcut::primary_shift("E")))
+                    .child(row(
+                        "Go to Inbox",
+                        Shortcut::key_only(KeyToken::Char("G".into()))
+                            .then(KeyToken::Char("I".into())),
+                    ))
+                    .child(row("Dismiss", Shortcut::key_only(KeyToken::Escape))),
+            )
     }
 
     fn render_tooltips_card(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -971,8 +1027,8 @@ impl GalleryFoundationView {
                 window,
                 |_, _, _| {},
             );
-            let wrapped =
-                self.lab.tooltips[idx].update(cx, |ctrl, cx| ctrl.wrap_target(&theme, btn, cx));
+            let wrapped = self.lab.tooltips[idx]
+                .update(cx, |ctrl, cx| ctrl.wrap_target(&theme, btn, window, cx));
             tt_row = tt_row.child(wrapped);
         }
         self.level1_card(20.0)

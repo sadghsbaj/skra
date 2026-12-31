@@ -539,10 +539,11 @@ impl GalleryFoundationView {
 
         self.level1_card(20.0)
             .w_full()
-            .overflow_hidden()
             .child(
                 v_flex()
                     .w_full()
+                    .h_full()
+                    .overflow_hidden()
                     .child(
                         h_flex()
                             .w_full()

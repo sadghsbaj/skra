@@ -19,9 +19,13 @@ use gpui_kit::{App, Bounds, Context, FocusHandle, Pixels, Point, SharedString, T
 pub(crate) const FLYOUT_HOVER_INTENT: Duration = Duration::from_millis(180);
 
 use crate::ui::UiIcon;
+use crate::ui::kbd::Shortcut;
 
 /// Maximum nested submenu depth to prevent cyclic or runaway stacks.
 pub const MAX_SUBMENU_DEPTH: usize = 4;
+
+/// Smooth exit fade/lift duration for closing menus (`95 ms`).
+pub(crate) const MENU_EXIT_DURATION: Duration = Duration::from_millis(95);
 
 /// How a submenu opens when activated or hovered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,8 +66,8 @@ pub enum MenuItem {
         id: SharedString,
         /// Display label.
         label: SharedString,
-        /// Optional trailing mono keyboard shortcut hint (e.g. `"Ctrl+D"`).
-        shortcut: Option<SharedString>,
+        /// Optional trailing cross-platform keyboard shortcut hint.
+        shortcut: Option<Shortcut>,
         /// Optional leading icon.
         icon: Option<UiIcon>,
         /// Standard or destructive visual tone.
@@ -196,6 +200,11 @@ pub struct MenuController {
     pub(crate) flyout_panel_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) flyout_close_gen: u64,
     pub(crate) flyout_close_task: Option<Task<()>>,
+    pub(crate) closing_epoch: Option<u64>,
+    pub(crate) close_anim_gen: u64,
+    pub(crate) close_anim_task: Option<Task<()>>,
+    pub(crate) back_hovered: Rc<Cell<bool>>,
+    pub(crate) back_pressed: Rc<Cell<bool>>,
     pub(crate) on_select: Option<MenuSelectCallback>,
 }
 
@@ -231,6 +240,11 @@ impl MenuController {
             flyout_panel_bounds: Rc::new(Cell::new(Bounds::default())),
             flyout_close_gen: 0,
             flyout_close_task: None,
+            closing_epoch: None,
+            close_anim_gen: 0,
+            close_anim_task: None,
+            back_hovered: Rc::new(Cell::new(false)),
+            back_pressed: Rc::new(Cell::new(false)),
             on_select: None,
         }
     }
@@ -269,14 +283,22 @@ impl MenuController {
         self.flyout_idx
     }
 
+    fn cancel_close_anim(&mut self) {
+        self.close_anim_gen = self.close_anim_gen.wrapping_add(1);
+        self.closing_epoch = None;
+        self.close_anim_task = None;
+    }
+
     /// Opens the menu in latched mode (for keyboard open or headless preview captures).
     pub fn open_latched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_close_anim();
+        self.back_hovered.set(false);
+        self.back_pressed.set(false);
         self.gesture = OpenGesture::Latched;
         self.open_epoch = self.open_epoch.wrapping_add(1);
         self.morph_path.clear();
         self.morph_dir = MorphDirection::None;
-        self.flyout_idx = None;
-        self.flyout_highlighted = None;
+        self.clear_flyout();
         self.highlighted = first_interactive_index(&self.items);
         self.menu_focus.focus(window, cx);
         cx.notify();
@@ -293,6 +315,9 @@ impl MenuController {
             self.close(false, window, cx);
             return;
         }
+        self.cancel_close_anim();
+        self.back_hovered.set(false);
+        self.back_pressed.set(false);
         self.gesture = OpenGesture::PressHold {
             origin,
             entered_item: false,
@@ -300,8 +325,7 @@ impl MenuController {
         self.open_epoch = self.open_epoch.wrapping_add(1);
         self.morph_path.clear();
         self.morph_dir = MorphDirection::None;
-        self.flyout_idx = None;
-        self.flyout_highlighted = None;
+        self.clear_flyout();
         self.highlighted = None;
         self.menu_focus.focus(window, cx);
         cx.notify();
@@ -383,20 +407,42 @@ impl MenuController {
         cx.notify();
     }
 
-    /// Closes the menu, resets submenu stacks, and optionally restores focus to the trigger.
+    /// Closes the menu immediately (logically), starts a short non-interactive ghost fade-out
+    /// animation, and optionally restores focus to the trigger.
     pub fn close(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_open() {
             return;
         }
         self.gesture = OpenGesture::Closed;
-        self.morph_path.clear();
-        self.morph_dir = MorphDirection::None;
+        self.back_hovered.set(false);
+        self.back_pressed.set(false);
         self.clear_flyout();
         self.flyout_row_bounds.borrow_mut().clear();
         self.highlighted = None;
         if restore_focus {
             self.trigger_focus.focus(window, cx);
         }
+
+        self.close_anim_gen = self.close_anim_gen.wrapping_add(1);
+        let epoch = self.close_anim_gen;
+        self.closing_epoch = Some(epoch);
+        let dur = if cx.reduce_motion() {
+            Duration::from_millis(75)
+        } else {
+            MENU_EXIT_DURATION
+        };
+        self.close_anim_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(dur).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.close_anim_gen == epoch {
+                    this.closing_epoch = None;
+                    this.close_anim_task = None;
+                    this.morph_path.clear();
+                    this.morph_dir = MorphDirection::None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 

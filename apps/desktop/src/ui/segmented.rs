@@ -20,8 +20,10 @@ use gpui_kit::{
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::spatial_control;
-use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_box};
-use crate::ui::focus_ring_overlay;
+use crate::theme::squircle::{
+    DEFAULT_SQUIRCLE_EXPONENT, ShadowElevation, SquircleStyle, scale_alpha, squircle_box,
+};
+use crate::ui::focus_ring_overlay_custom;
 
 /// Sizing tiers for [`segmented_control`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -212,6 +214,7 @@ fn build_segmented_row(
     props: &SegmentedProps<'_>,
     pill_style: SquircleStyle,
     has_measured: bool,
+    show_focus: bool,
     measure: &SegmentedMeasureState,
     on_select: &SegSelectFn,
 ) -> gpui_kit::Div {
@@ -233,7 +236,21 @@ fn build_segmented_row(
         };
 
         let mut cell = if active && !has_measured {
-            squircle_box(pill_style)
+            let mut fallback_pill = squircle_box(pill_style);
+            if show_focus {
+                let focus_gap = match props.size {
+                    SegmentedSize::Sm => 1.0,
+                    SegmentedSize::Md => 1.5,
+                };
+                fallback_pill = fallback_pill.child(focus_ring_overlay_custom(
+                    theme,
+                    props.size.pill_r(),
+                    DEFAULT_SQUIRCLE_EXPONENT,
+                    focus_gap,
+                    false,
+                ));
+            }
+            fallback_pill
         } else {
             div()
         }
@@ -296,9 +313,28 @@ pub fn segmented_control(
         None
     };
 
+    let show_focus = props
+        .focus_handle
+        .as_ref()
+        .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
+    let pill_focus_gap = match props.size {
+        SegmentedSize::Sm => 1.0,
+        SegmentedSize::Md => 1.5,
+    };
+
     let mut inner = div().relative().h_full().flex().items_center();
     if let Some((pill_left, pill_w)) = pill_geom {
-        let inner_pill = squircle_box(pill_style).h_full().with_spring(
+        let mut pill_box = squircle_box(pill_style).h_full();
+        if show_focus {
+            pill_box = pill_box.child(focus_ring_overlay_custom(
+                theme,
+                props.size.pill_r(),
+                DEFAULT_SQUIRCLE_EXPONENT,
+                pill_focus_gap,
+                false,
+            ));
+        }
+        let inner_pill = pill_box.with_spring(
             SharedString::from(format!("{}-pill-w", props.id_prefix)),
             SpringAnimation::new(spatial_control())
                 .to(pill_w)
@@ -325,14 +361,10 @@ pub fn segmented_control(
         &props,
         pill_style,
         pill_geom.is_some(),
+        show_focus,
         measure,
         &on_select,
     ));
-
-    let show_focus = props
-        .focus_handle
-        .as_ref()
-        .is_some_and(|fh| fh.is_focused(window) && window.last_input_was_keyboard());
 
     let mut root = squircle_box(track_style)
         .id(SharedString::from(format!("{}-track", props.id_prefix)))
@@ -342,23 +374,23 @@ pub fn segmented_control(
         .items_center()
         .child(inner);
 
-    if show_focus {
-        root = root.child(focus_ring_overlay(theme, props.size.track_r(), false));
-    }
     if let Some(fh) = props.focus_handle {
         let items_owned = props.items.to_vec();
         let selected = props.selected;
         root = root.track_focus(&fh.tab_stop(true)).on_key_down(
             move |ev: &KeyDownEvent, window, cx| {
-                let is_nav = matches!(ev.keystroke.key.as_str(), "left" | "right" | "home" | "end");
+                let is_nav = matches!(
+                    ev.keystroke.key.as_str(),
+                    "left" | "right" | "up" | "down" | "home" | "end" | "space"
+                );
                 if !is_nav {
                     return;
                 }
                 cx.stop_propagation();
                 window.prevent_default();
                 let next = match ev.keystroke.key.as_str() {
-                    "left" => next_enabled_segment(&items_owned, selected, -1),
-                    "right" => next_enabled_segment(&items_owned, selected, 1),
+                    "left" | "up" => next_enabled_segment(&items_owned, selected, -1),
+                    "right" | "down" => next_enabled_segment(&items_owned, selected, 1),
                     "home" => items_owned.iter().position(|it| !it.disabled),
                     "end" => items_owned.iter().rposition(|it| !it.disabled),
                     _ => None,

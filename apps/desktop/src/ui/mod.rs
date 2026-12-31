@@ -7,6 +7,7 @@
 pub mod button;
 pub mod checkbox;
 pub mod input;
+pub mod kbd;
 pub mod menu;
 pub mod segmented;
 pub mod slider;
@@ -96,25 +97,41 @@ impl ControlSize {
     }
 }
 
-/// Builds a concentric GPU super-ellipse focus-visible ring overlay positioned `2 px` outside
-/// its parent element without shifting layout.
+/// Builds a WCAG 2.2 SC 2.4.13 double-ring GPU super-ellipse focus-visible overlay (`2 px`
+/// clear canvas gap + `2 px` high-contrast outer ring) without shifting layout.
 #[must_use]
 pub fn focus_ring_overlay(theme: &SkraTheme, radius_px: f32, on_inverted: bool) -> Div {
+    focus_ring_overlay_custom(
+        theme,
+        radius_px,
+        crate::theme::squircle::DEFAULT_SQUIRCLE_EXPONENT,
+        2.0,
+        on_inverted,
+    )
+}
+
+/// Customizable variant of [`focus_ring_overlay`] supporting custom super-ellipse `exponent`
+/// and `gap_px` (used by `CloseButton`, `Switch`, and flush-track `SegmentedControl` pills).
+#[must_use]
+pub fn focus_ring_overlay_custom(
+    theme: &SkraTheme,
+    radius_px: f32,
+    exponent: f32,
+    gap_px: f32,
+    on_inverted: bool,
+) -> Div {
     let p = theme.palette;
     let ring_color = if theme.is_high_contrast {
         p.primary
     } else if theme.is_dark {
-        scale_alpha(p.primary, 0.44)
+        scale_alpha(p.primary, 0.88)
     } else {
-        scale_alpha(p.primary, 0.34)
+        scale_alpha(p.primary, 0.82)
     };
-    let ring_width = if theme.is_high_contrast {
-        px(2.5)
-    } else {
-        px(2.0)
-    };
-    let outer_r = theme.scaled(radius_px + 2.5);
-    let offset = theme.scaled(2.5);
+    let ring_w_px = if theme.is_high_contrast { 2.5 } else { 2.0 };
+    let total_off_px = gap_px + ring_w_px;
+    let outer_r = theme.scaled(radius_px + total_off_px);
+    let offset = theme.scaled(total_off_px);
 
     let mut ring = div()
         .absolute()
@@ -123,30 +140,33 @@ pub fn focus_ring_overlay(theme: &SkraTheme, radius_px: f32, on_inverted: bool) 
         .left(-offset)
         .right(-offset)
         .child(
-            squircle_canvas(SquircleStyle::outline(outer_r, ring_color, ring_width))
-                .absolute()
-                .inset_0()
-                .size_full(),
+            squircle_canvas(
+                SquircleStyle::outline(outer_r, ring_color, px(ring_w_px)).with_exponent(exponent),
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
         );
 
-    if on_inverted && !theme.is_high_contrast {
-        let sep = if theme.is_dark {
-            hsla(0.0, 0.0, 0.04, 0.85)
+    if on_inverted {
+        let sep = if theme.is_high_contrast {
+            p.surface
+        } else if theme.is_dark {
+            hsla(0.0, 0.0, 0.035, 0.92)
         } else {
-            hsla(0.0, 0.0, 1.0, 0.90)
+            hsla(0.0, 0.0, 1.0, 0.95)
         };
-        let inner_offset = theme.scaled(1.0);
+        let moat_inset = theme.scaled(ring_w_px);
         ring = ring.child(
-            squircle_canvas(SquircleStyle::outline(
-                theme.scaled(radius_px + 1.0),
-                sep,
-                px(1.0),
-            ))
+            squircle_canvas(
+                SquircleStyle::outline(theme.scaled(radius_px + gap_px), sep, px(1.5))
+                    .with_exponent(exponent),
+            )
             .absolute()
-            .top(inner_offset)
-            .bottom(inner_offset)
-            .left(inner_offset)
-            .right(inner_offset),
+            .top(moat_inset)
+            .bottom(moat_inset)
+            .left(moat_inset)
+            .right(moat_inset),
         );
     }
 
@@ -154,6 +174,9 @@ pub fn focus_ring_overlay(theme: &SkraTheme, radius_px: f32, on_inverted: bool) 
 }
 
 /// Builds Skra's elevated solid overlay surface style for `DropdownMenu`, `Select`, and `Toast`.
+///
+/// Light Mode (Standard) uses pure white + our 3-layer analytical Gaussian elevation shadow with
+/// **zero border lines**; Dark Mode uses stepped graphite + subtle top-lit Lichtkante.
 #[must_use]
 pub fn overlay_panel_style(theme: &SkraTheme, radius_px: f32) -> SquircleStyle {
     let p = theme.palette;
@@ -166,8 +189,7 @@ pub fn overlay_panel_style(theme: &SkraTheme, radius_px: f32) -> SquircleStyle {
             .with_top_highlight(hsla(0.0, 0.0, 1.0, 0.13), hsla(0.0, 0.0, 1.0, 0.055))
     } else {
         SquircleStyle::filled(r, p.surface_bright)
-            .with_elevation_shadow(ShadowElevation::Overlay, hsla(0.0, 0.0, 0.0, 0.11))
-            .with_border(hsla(0.0, 0.0, 0.0, 0.08), px(1.0))
+            .with_elevation_shadow(ShadowElevation::Overlay, hsla(0.0, 0.0, 0.0, 0.14))
     }
 }
 
@@ -206,6 +228,14 @@ pub enum UiIcon {
     Plus,
     /// Magnifying glass search glyph.
     Search,
+    /// Circled checkmark (`ToastSeverity::Success`).
+    CheckCircle,
+    /// Circled `i` (`ToastSeverity::Info` / `Neutral`).
+    InfoCircle,
+    /// Rounded warning triangle (`ToastSeverity::Warning`).
+    AlertTriangle,
+    /// Circled exclamation (`ToastSeverity::Error`).
+    AlertCircle,
 }
 
 /// Renders a GPU-stroked [`UiIcon`] centered inside a square `size` box.
@@ -281,20 +311,59 @@ fn trace_icon(
             pb.line_to(pt(0.80, 0.50));
         }
         UiIcon::Search => {
-            // 12-segment circle centered at (0.44, 0.44), r = 0.26, plus handle.
-            let steps = 12usize;
-            for i in 0..=steps {
-                let t = (f32::from(u16::try_from(i).unwrap_or(0)) / 12.0) * core::f32::consts::TAU;
-                let (s, c) = t.sin_cos();
-                let p = pt(0.44 + 0.26 * c, 0.44 + 0.26 * s);
-                if i == 0 {
-                    pb.move_to(p);
-                } else {
-                    pb.line_to(p);
-                }
-            }
+            trace_circle(pb, 0.44, 0.44, 0.26, &pt);
             pb.move_to(pt(0.63, 0.63));
             pb.line_to(pt(0.84, 0.84));
+        }
+        UiIcon::CheckCircle => {
+            trace_circle(pb, 0.50, 0.50, 0.39, &pt);
+            pb.move_to(pt(0.33, 0.51));
+            pb.line_to(pt(0.45, 0.63));
+            pb.line_to(pt(0.68, 0.38));
+        }
+        UiIcon::InfoCircle => {
+            trace_circle(pb, 0.50, 0.50, 0.39, &pt);
+            pb.move_to(pt(0.50, 0.46));
+            pb.line_to(pt(0.50, 0.68));
+            pb.move_to(pt(0.50, 0.32));
+            pb.line_to(pt(0.50, 0.33));
+        }
+        UiIcon::AlertTriangle => {
+            pb.move_to(pt(0.50, 0.14));
+            pb.line_to(pt(0.88, 0.82));
+            pb.line_to(pt(0.12, 0.82));
+            pb.close();
+            pb.move_to(pt(0.50, 0.40));
+            pb.line_to(pt(0.50, 0.58));
+            pb.move_to(pt(0.50, 0.70));
+            pb.line_to(pt(0.50, 0.71));
+        }
+        UiIcon::AlertCircle => {
+            trace_circle(pb, 0.50, 0.50, 0.39, &pt);
+            pb.move_to(pt(0.50, 0.31));
+            pb.line_to(pt(0.50, 0.54));
+            pb.move_to(pt(0.50, 0.67));
+            pb.line_to(pt(0.50, 0.68));
+        }
+    }
+}
+
+fn trace_circle(
+    pb: &mut PathBuilder,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    pt: &impl Fn(f32, f32) -> gpui_kit::Point<Pixels>,
+) {
+    let steps = 16usize;
+    for i in 0..=steps {
+        let t = (f32::from(u16::try_from(i).unwrap_or(0)) / 16.0) * core::f32::consts::TAU;
+        let (s, c) = t.sin_cos();
+        let p = pt(cx + radius * c, cy + radius * s);
+        if i == 0 {
+            pb.move_to(p);
+        } else {
+            pb.line_to(p);
         }
     }
 }

@@ -53,12 +53,24 @@ impl TextInputUiState {
     }
 }
 
+/// Surface border style for [`skra_text_input`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputVariant {
+    /// Clean borderless recessed surface (focus/error ring appears only when active).
+    #[default]
+    Borderless,
+    /// Subtle hairline-bordered recessed surface.
+    Outlined,
+}
+
 /// Configuration for [`skra_text_input`].
 pub struct TextInputProps {
     /// Stable element ID prefix.
     pub id: &'static str,
     /// Optional label displayed above the field.
     pub label: Option<SharedString>,
+    /// Visual surface style (`Borderless` default or `Outlined`).
+    pub variant: InputVariant,
     /// Size tier (`Sm`, `Md`, `Lg`).
     pub size: ControlSize,
     /// Optional leading [`UiIcon`] (e.g. `UiIcon::Search`).
@@ -72,12 +84,13 @@ pub struct TextInputProps {
 }
 
 impl TextInputProps {
-    /// Creates standard `Md` clearable [`TextInputProps`].
+    /// Creates standard `Md` clearable borderless [`TextInputProps`].
     #[must_use]
     pub const fn new(id: &'static str) -> Self {
         Self {
             id,
             label: None,
+            variant: InputVariant::Borderless,
             size: ControlSize::Md,
             leading_icon: None,
             clearable: true,
@@ -90,6 +103,7 @@ impl TextInputProps {
 #[must_use]
 fn resolve_input_surface(
     theme: &SkraTheme,
+    variant: InputVariant,
     focused: bool,
     hovered: bool,
     has_error: bool,
@@ -98,7 +112,7 @@ fn resolve_input_surface(
 ) -> SquircleStyle {
     let p = theme.palette;
     let dark = theme.is_dark;
-    let (bg, border_color, border_w) = if theme.is_high_contrast {
+    let (bg, border) = if theme.is_high_contrast {
         let bc = if has_error {
             p.error
         } else if focused || hovered {
@@ -106,41 +120,44 @@ fn resolve_input_surface(
         } else {
             p.outline
         };
-        (p.surface, bc, if focused || has_error { 2.0 } else { 1.5 })
+        (
+            p.surface,
+            Some((bc, if focused || has_error { 2.0 } else { 1.5 })),
+        )
     } else if has_error {
         let fill = if dark {
-            hsla(0.0, 0.0, 1.0, if focused { 0.082 } else { 0.056 })
+            hsla(0.0, 0.0, 1.0, if focused { 0.088 } else { 0.062 })
         } else if focused {
             p.surface_bright
         } else {
-            hsla(0.0, 0.0, 0.0, 0.045)
+            hsla(0.0, 0.0, 0.0, 0.052)
         };
-        (fill, p.error, 1.5)
+        (fill, Some((p.error, 1.5)))
     } else if focused {
         if dark {
             (
-                hsla(0.0, 0.0, 1.0, 0.082),
-                scale_alpha(p.primary, 0.72),
-                1.5,
+                hsla(0.0, 0.0, 1.0, 0.088),
+                Some((scale_alpha(p.primary, 0.82), 1.5)),
             )
         } else {
-            (p.surface_bright, scale_alpha(p.primary, 0.65), 1.5)
+            (p.surface_bright, Some((scale_alpha(p.primary, 0.78), 1.5)))
         }
     } else if dark {
-        (
-            hsla(0.0, 0.0, 1.0, if hovered { 0.072 } else { 0.052 }),
-            hsla(0.0, 0.0, 1.0, if hovered { 0.16 } else { 0.10 }),
-            1.0,
-        )
+        let bg = hsla(0.0, 0.0, 1.0, if hovered { 0.085 } else { 0.062 });
+        let border = (variant == InputVariant::Outlined)
+            .then_some((hsla(0.0, 0.0, 1.0, if hovered { 0.16 } else { 0.10 }), 1.0));
+        (bg, border)
     } else {
-        (
-            hsla(0.0, 0.0, 0.0, if hovered { 0.062 } else { 0.045 }),
-            hsla(0.0, 0.0, 0.0, if hovered { 0.16 } else { 0.10 }),
-            1.0,
-        )
+        let bg = hsla(0.0, 0.0, 0.0, if hovered { 0.072 } else { 0.052 });
+        let border = (variant == InputVariant::Outlined)
+            .then_some((hsla(0.0, 0.0, 0.0, if hovered { 0.16 } else { 0.10 }), 1.0));
+        (bg, border)
     };
-    SquircleStyle::filled(theme.scaled(r_px), scale_alpha(bg, dim))
-        .with_border(scale_alpha(border_color, dim), px(border_w))
+    let mut style = SquircleStyle::filled(theme.scaled(r_px), scale_alpha(bg, dim));
+    if let Some((bc, bw)) = border {
+        style = style.with_border(scale_alpha(bc, dim), px(bw));
+    }
+    style
 }
 
 fn build_error_pulse_halo(
@@ -300,7 +317,8 @@ pub fn skra_text_input(
     } else {
         1.0
     };
-    let box_style = resolve_input_surface(theme, focused, hovered, has_error, dim, r_px);
+    let box_style =
+        resolve_input_surface(theme, props.variant, focused, hovered, has_error, dim, r_px);
     let show_clear = props.clearable && has_value && !props.disabled;
     if !show_clear {
         ui_state.clear_btn.reset();
@@ -342,6 +360,7 @@ pub fn skra_text_input(
     if !props.disabled {
         let hov = Rc::clone(&ui_state.hovered);
         let fh = focus_handle;
+        let fh_out = fh.clone();
         field = field
             .on_hover(move |is_hov, window, _cx| {
                 hov.set(*is_hov);
@@ -349,6 +368,11 @@ pub fn skra_text_input(
             })
             .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
                 fh.focus(window, cx);
+            })
+            .on_mouse_down_out(move |_ev, window, cx| {
+                if fh_out.is_focused(window) {
+                    window.blur(cx);
+                }
             });
     }
 

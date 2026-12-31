@@ -26,7 +26,8 @@ use gpui_kit::{
 
 use crate::theme::SkraTheme;
 use crate::theme::motion::{REDUCED_FADE_MS, ease_out_cubic};
-use crate::theme::squircle::{ShadowElevation, SquircleStyle, scale_alpha, squircle_box};
+use crate::theme::squircle::{ShadowElevation, SquircleStyle, squircle_box};
+use crate::ui::kbd::{KbdVariant, Shortcut, kbd};
 
 /// Cold hover delay before showing a tooltip (`420 ms`).
 pub const TOOLTIP_COLD_DELAY: Duration = Duration::from_millis(420);
@@ -36,6 +37,9 @@ pub const TOOLTIP_FOCUS_DELAY: Duration = Duration::from_millis(200);
 
 /// Warm cooldown window (`300 ms`) during which adjacent tooltips open instantaneously (`0 ms`).
 pub const TOOLTIP_WARM_COOLDOWN: Duration = Duration::from_millis(300);
+
+/// Smooth exit fade/slide duration when leaving a tooltip without warm-switching (`85 ms`).
+pub const TOOLTIP_EXIT_DURATION: Duration = Duration::from_millis(85);
 
 /// Preferred side relative to the trigger element (auto-flips cleanly near viewport edges).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +74,14 @@ impl TooltipWarmGroup {
         cx.try_global::<Self>()
             .and_then(|g| g.windows.get(&window_id))
             .is_some_and(|w| w.warm || w.active_id.is_some())
+    }
+
+    /// Returns the ID of the currently active tooltip in `window_id`, if any.
+    #[must_use]
+    pub fn active_id(window_id: WindowId, cx: &App) -> Option<SharedString> {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(&window_id))
+            .and_then(|w| w.active_id.clone())
     }
 
     /// Marks `tooltip_id` as actively shown in `window_id` (cancelling any pending cooldown).
@@ -132,22 +144,24 @@ impl TooltipWarmGroup {
 pub struct TooltipController {
     id: SharedString,
     text: SharedString,
-    shortcut: Option<SharedString>,
+    shortcut: Option<Shortcut>,
     side: TooltipSide,
     visible: bool,
     opened_warm: bool,
     open_gen: u64,
     delay_task: Option<Task<()>>,
+    closing_gen: Option<u64>,
+    close_task: Option<Task<()>>,
     trigger_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl TooltipController {
-    /// Creates a new [`TooltipController`] with label and optional mono shortcut hint.
+    /// Creates a new [`TooltipController`] with label and optional cross-platform [`Shortcut`].
     #[must_use]
     pub fn new(
         id: impl Into<SharedString>,
         text: impl Into<SharedString>,
-        shortcut: Option<SharedString>,
+        shortcut: Option<Shortcut>,
         side: TooltipSide,
     ) -> Self {
         Self {
@@ -159,6 +173,8 @@ impl TooltipController {
             opened_warm: false,
             open_gen: 0,
             delay_task: None,
+            closing_gen: None,
+            close_task: None,
             trigger_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
@@ -180,6 +196,8 @@ impl TooltipController {
         self.visible = visible;
         self.opened_warm = false;
         self.delay_task = None;
+        self.closing_gen = None;
+        self.close_task = None;
         cx.notify();
     }
 
@@ -206,6 +224,8 @@ impl TooltipController {
         self.delay_task = None;
 
         if active {
+            self.closing_gen = None;
+            self.close_task = None;
             if TooltipWarmGroup::is_warm(win_id, cx) {
                 self.visible = true;
                 self.opened_warm = true;
@@ -229,15 +249,33 @@ impl TooltipController {
         } else if self.visible {
             self.visible = false;
             TooltipWarmGroup::mark_hidden(win_id, self.id.as_ref(), cx);
+            let exit_dur = if cx.reduce_motion() {
+                Duration::from_millis(75)
+            } else {
+                TOOLTIP_EXIT_DURATION
+            };
+            self.closing_gen = Some(epoch);
+            self.close_task = Some(cx.spawn_in(window, async move |weak, cx| {
+                cx.background_executor().timer(exit_dur).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.closing_gen == Some(epoch) {
+                        this.closing_gen = None;
+                        this.close_task = None;
+                        cx.notify();
+                    }
+                });
+            }));
             cx.notify();
         }
     }
 
-    /// Immediately dismisses the tooltip (called on click, scroll, or `Escape`).
+    /// Immediately dismisses the tooltip in `0 ms` (called on click, scroll, or `Escape`).
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let win_id = window.window_handle().window_id();
         self.open_gen = self.open_gen.wrapping_add(1);
         self.delay_task = None;
+        self.closing_gen = None;
+        self.close_task = None;
         if self.visible {
             self.visible = false;
             TooltipWarmGroup::reset_window(win_id, cx);
@@ -250,6 +288,7 @@ impl TooltipController {
         &self,
         theme: &SkraTheme,
         child: impl IntoElement,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
         let bounds_sink = Rc::clone(&self.trigger_bounds);
@@ -294,26 +333,36 @@ impl TooltipController {
             .absolute()
             .inset_0()
             .size_0();
-            wrapper = wrapper.child(esc_listener).child(self.render_popup(theme));
+            wrapper = wrapper
+                .child(esc_listener)
+                .child(self.render_popup(theme, None));
+        } else if let Some(closing_epoch) = self.closing_gen {
+            // Suppress outgoing ghost instantaneously when another tooltip took over via warm switch.
+            let win_id = window.window_handle().window_id();
+            let other_active =
+                TooltipWarmGroup::active_id(win_id, cx).is_some_and(|other| other != self.id);
+            if !other_active {
+                wrapper = wrapper.child(self.render_popup(theme, Some(closing_epoch)));
+            }
         }
         wrapper
     }
 
-    fn render_popup(&self, theme: &SkraTheme) -> impl IntoElement {
+    fn render_popup(&self, theme: &SkraTheme, closing_epoch: Option<u64>) -> impl IntoElement {
         let p = theme.palette;
         let hc = theme.is_high_contrast;
         let dark = theme.is_dark;
 
-        let (bg, fg, shortcut_fg) = if hc {
-            (p.primary, p.on_primary, scale_alpha(p.on_primary, 0.72))
+        let (bg, fg) = if hc {
+            (p.primary, p.on_primary)
         } else if dark {
             // Elevated graphite (never glaring white in Dark Mode).
             let fill: gpui_kit::Hsla = rgb(0x28_2A2E).into();
-            (fill, p.on_surface, scale_alpha(p.on_surface, 0.55))
+            (fill, p.on_surface)
         } else {
             let fill: gpui_kit::Hsla = rgb(0x17_181B).into();
             let text: gpui_kit::Hsla = rgb(0xF4_F3F1).into();
-            (fill, text, scale_alpha(text, 0.58))
+            (fill, text)
         };
 
         let mut style = SquircleStyle::filled(theme.scaled(9.0), bg);
@@ -325,11 +374,12 @@ impl TooltipController {
                 .with_top_highlight(hsla(0.0, 0.0, 1.0, 0.14), hsla(0.0, 0.0, 1.0, 0.065));
         } else {
             style =
-                style.with_elevation_shadow(ShadowElevation::Overlay, hsla(0.0, 0.0, 0.0, 0.14));
+                style.with_elevation_shadow(ShadowElevation::Overlay, hsla(0.0, 0.0, 0.0, 0.18));
         }
 
         let mut body = h_flex().items_center().gap(theme.scaled(8.0)).child(
             div()
+                .whitespace_nowrap()
                 .text_size(theme.scaled(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg)
@@ -337,35 +387,51 @@ impl TooltipController {
         );
 
         if let Some(sc) = &self.shortcut {
-            body = body.child(
-                div()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(theme.scaled(12.0))
-                    .text_color(shortcut_fg)
-                    .child(sc.clone()),
-            );
+            body = body.child(kbd(theme, sc, KbdVariant::Tooltip { fg }, false));
         }
 
         let bubble = squircle_box(style)
             .id(SharedString::from(format!("{}-popup", self.id)))
-            .max_w(theme.scaled(260.0))
+            .max_w(theme.scaled(280.0))
             .px(theme.scaled(10.0))
             .py(theme.scaled(6.0))
             .child(body);
 
         let (attach_anchor, self_anchor, offset_y, slide_sign) = match self.side {
-            TooltipSide::Top => (Anchor::TopCenter, Anchor::BottomCenter, -7.0_f32, 3.0_f32),
-            TooltipSide::Bottom => (Anchor::BottomCenter, Anchor::TopCenter, 7.0_f32, -3.0_f32),
+            TooltipSide::Top => (Anchor::TopCenter, Anchor::BottomCenter, -7.0_f32, 3.5_f32),
+            TooltipSide::Bottom => (Anchor::BottomCenter, Anchor::TopCenter, 7.0_f32, -3.5_f32),
         };
 
-        let animated = if self.opened_warm {
+        let reduced = theme.reduced_motion;
+        let animated = if let Some(epoch) = closing_epoch {
+            let dur = if reduced {
+                Duration::from_millis(75)
+            } else {
+                TOOLTIP_EXIT_DURATION
+            };
+            let exit_slide = if self.side == TooltipSide::Top {
+                2.5
+            } else {
+                -2.5
+            };
+            bubble
+                .with_animation(
+                    SharedString::from(format!("{}-out-{epoch}", self.id)),
+                    Animation::new(dur),
+                    move |el, delta: f32| {
+                        let eased = ease_out_cubic(delta);
+                        let dy = if reduced { 0.0 } else { exit_slide * eased };
+                        el.opacity((1.0 - eased).clamp(0.0, 1.0)).top(px(dy))
+                    },
+                )
+                .into_any_element()
+        } else if self.opened_warm {
             bubble.test_support().into_any_element()
         } else {
-            let reduced = theme.reduced_motion;
             let dur = if reduced {
                 Duration::from_millis(REDUCED_FADE_MS)
             } else {
-                Duration::from_millis(120)
+                Duration::from_millis(110)
             };
             let anim_id = SharedString::from(format!("{}-in-{}", self.id, self.open_gen));
             bubble

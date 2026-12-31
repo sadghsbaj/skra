@@ -46,6 +46,9 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
     println!("==> [Desktop] Checking desktop UI cursor hygiene (no cursor_pointer on controls)");
     check_desktop_cursor_hygiene(root, &desktop_dir)?;
 
+    println!("==> [Desktop] Checking squircle shadow/overflow hygiene");
+    check_desktop_squircle_overflow_hygiene(root, &desktop_dir)?;
+
     println!("==> [Desktop] Checking offline SPDX licenses against root deny.toml");
     guardrails::check_offline_licenses_for_dir(root, &desktop_dir, "desktop")?;
 
@@ -251,6 +254,83 @@ fn scan_forbidden_cursor_pointer(src: &str) -> Vec<(usize, String)> {
     out
 }
 
+fn check_desktop_squircle_overflow_hygiene(root: &Path, desktop_dir: &Path) -> Result<(), String> {
+    let mut rs_files = Vec::new();
+    collect_rs_files(&desktop_dir.join("src"), &mut rs_files)?;
+    rs_files.sort();
+
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        for (line_no, snippet) in scan_squircle_overflow_chains(&content) {
+            violations.push(format!(
+                "  {}:{line_no}: forbidden `.overflow_*()` directly on a squircle container ({snippet})",
+                rel.display()
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "desktop squircle overflow guardrail failed (put `.overflow_*()` on an inner child div so drop shadows & squircle backgrounds are never clipped or scrolled):\n{}",
+            violations.join("\n")
+        ));
+    }
+    println!(
+        "    verified squircle shadow/overflow hygiene across {} desktop production source files",
+        rs_files.len()
+    );
+    Ok(())
+}
+
+/// Detects `.overflow_hidden(` / `.overflow_*_scroll(` chained directly on a squircle container
+/// builder (`squircle_box(`, `level1_card(`, `level1_surface_with_fill(`, `workspace_frame(`)
+/// before `.child(` or `;`.
+fn scan_squircle_overflow_chains(src: &str) -> Vec<(usize, String)> {
+    const STARTERS: [&str; 4] = [
+        "squircle_box(",
+        "level1_card(",
+        "level1_surface_with_fill(",
+        "workspace_frame(",
+    ];
+    const FORBIDDEN: [&str; 6] = [
+        ".overflow_hidden(",
+        ".overflow_x_hidden(",
+        ".overflow_y_hidden(",
+        ".overflow_scroll(",
+        ".overflow_x_scroll(",
+        ".overflow_y_scroll(",
+    ];
+
+    let mut out = Vec::new();
+    let mut in_chain = false;
+    for (idx, line) in src.lines().enumerate() {
+        let code = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        if STARTERS.iter().any(|s| code.contains(s)) {
+            in_chain = true;
+        }
+        if in_chain {
+            let child_pos = code.find(".child(");
+            let check_slice = match child_pos {
+                Some(p) => &code[..p],
+                None => code,
+            };
+            if FORBIDDEN.iter().any(|f| check_slice.contains(f)) {
+                out.push((idx + 1, line.trim().to_owned()));
+            }
+            if child_pos.is_some() || code.contains(';') {
+                in_chain = false;
+            }
+        }
+    }
+    out
+}
+
 fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = Command::new(cargo_bin())
         .current_dir(dir)
@@ -271,7 +351,7 @@ fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::scan_forbidden_cursor_pointer;
+    use super::{scan_forbidden_cursor_pointer, scan_squircle_overflow_chains};
 
     #[test]
     fn cursor_guardrail_flags_controls_and_ignores_comments_and_external_links() {
@@ -283,5 +363,21 @@ let link = div().cursor_pointer().child("Docs"); // skra-allow-external-link-cur
         let hits = scan_forbidden_cursor_pointer(src);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 3);
+    }
+
+    #[test]
+    fn squircle_overflow_guardrail_flags_outer_clip_and_allows_inner_child() {
+        let src = r"
+let bad = squircle_box(style)
+    .w_full()
+    .overflow_hidden()
+    .child(div());
+let good = self.level1_card(20.0)
+    .w_full()
+    .child(div().overflow_hidden());
+";
+        let hits = scan_squircle_overflow_chains(src);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 4);
     }
 }

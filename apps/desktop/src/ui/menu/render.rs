@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     Anchor, Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -17,9 +17,11 @@ use gpui_kit::{
 use crate::theme::SkraTheme;
 use crate::theme::motion::{REDUCED_FADE_MS, ease_out_cubic, spatial_overlay};
 use crate::theme::squircle::{SquircleStyle, scale_alpha, squircle_box, squircle_canvas};
+use crate::ui::kbd::{KbdVariant, kbd};
 use crate::ui::menu::{
-    MenuController, MenuItem, MenuItemTone, MenuTriggerKind, MorphDirection, OpenGesture,
-    SubmenuMode, first_interactive_index, last_interactive_index, step_interactive_index,
+    MENU_EXIT_DURATION, MenuController, MenuItem, MenuItemTone, MenuTriggerKind, MorphDirection,
+    OpenGesture, SubmenuMode, first_interactive_index, last_interactive_index,
+    step_interactive_index,
 };
 use crate::ui::{UiIcon, focus_ring_overlay, overlay_panel_style, render_icon};
 
@@ -28,7 +30,7 @@ use crate::ui::{UiIcon, focus_ring_overlay, overlay_panel_style, render_icon};
 fn estimate_page_height(items: &[MenuItem], has_back_header: bool) -> f32 {
     let mut h = 10.0_f32; // 5 px top + 5 px bottom outer padding
     if has_back_header {
-        h += 37.0;
+        h += 41.0;
     }
     for item in items {
         h += match item {
@@ -48,6 +50,8 @@ impl MenuController {
             .child(self.render_trigger(theme, window, cx));
         if self.is_open() {
             root = root.child(self.render_popover(theme, cx));
+        } else if let Some(closing_epoch) = self.closing_epoch {
+            root = root.child(self.render_closing_popover(theme, closing_epoch, cx));
         }
         root
     }
@@ -203,8 +207,8 @@ impl MenuController {
             return list.into_any_element();
         }
         let start_x = match self.morph_dir {
-            MorphDirection::Forward => 20.0_f32,
-            MorphDirection::Backward => -20.0_f32,
+            MorphDirection::Forward => 16.0_f32,
+            MorphDirection::Backward => -16.0_f32,
             MorphDirection::None => 0.0,
         };
         list.with_animation(
@@ -219,13 +223,80 @@ impl MenuController {
         .into_any_element()
     }
 
+    fn popover_min_width(
+        &self,
+        theme: &SkraTheme,
+        trigger_b: gpui_kit::Bounds<gpui_kit::Pixels>,
+    ) -> f32 {
+        match self.kind {
+            MenuTriggerKind::Select => {
+                f32::from(trigger_b.size.width).max(f32::from(theme.scaled(148.0)))
+            }
+            MenuTriggerKind::Dropdown => f32::from(theme.scaled(156.0)),
+        }
+    }
+
+    fn render_closing_popover(
+        &self,
+        theme: &SkraTheme,
+        closing_epoch: u64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (back_title, page_items) = self.current_page();
+        let target_h = theme.scaled(estimate_page_height(page_items, back_title.is_some()));
+        let trigger_b = self.trigger_bounds.get();
+        let min_w = self.popover_min_width(theme, trigger_b);
+        let animated_list = self.build_animated_page(theme, cx);
+        let scroll_body = div()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(animated_list);
+
+        let panel_box = squircle_box(overlay_panel_style(theme, 14.0))
+            .min_w(px(min_w))
+            .max_w(theme.scaled(320.0))
+            .h(target_h)
+            .flex()
+            .flex_col()
+            .child(scroll_body);
+
+        let reduced = theme.reduced_motion;
+        let exit_dur = if reduced {
+            Duration::from_millis(75)
+        } else {
+            MENU_EXIT_DURATION
+        };
+        let exit_wrapped = div().child(panel_box).with_animation(
+            SharedString::from(format!("{}-close-{closing_epoch}", self.id)),
+            Animation::new(exit_dur),
+            move |el, d: f32| {
+                let eased = ease_out_cubic(d);
+                let dy = if reduced { 0.0 } else { -3.5 * eased };
+                el.opacity((1.0 - eased).clamp(0.0, 1.0)).top(px(dy))
+            },
+        );
+
+        deferred(
+            anchored()
+                .attach(trigger_b, Anchor::BottomLeft)
+                .anchor(Anchor::TopLeft)
+                .offset(point(px(0.0), theme.scaled(6.0)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(exit_wrapped),
+        )
+        .with_priority(10)
+    }
+
     fn render_popover(&self, theme: &SkraTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let (back_title, page_items) = self.current_page();
         let target_h = theme.scaled(estimate_page_height(page_items, back_title.is_some()));
         let trigger_b = self.trigger_bounds.get();
-        let min_w = f32::from(trigger_b.size.width).max(f32::from(theme.scaled(248.0)));
+        let min_w = self.popover_min_width(theme, trigger_b);
         let animated_list = self.build_animated_page(theme, cx);
 
+        // Keep overflow clipping strictly on the inner scroll child so outer `squircle_box`
+        // Gaussian shadows are NEVER clipped into a rectangle!
         let scroll_body = div()
             .id(ElementId::from(SharedString::from(format!(
                 "{}-scroll",
@@ -233,7 +304,6 @@ impl MenuController {
             ))))
             .flex_1()
             .min_h_0()
-            .w_full()
             .overflow_y_scroll()
             .child(animated_list);
 
@@ -243,10 +313,9 @@ impl MenuController {
                 self.id
             ))))
             .min_w(px(min_w))
-            .max_w(theme.scaled(340.0))
+            .max_w(theme.scaled(320.0))
             .flex()
             .flex_col()
-            .overflow_hidden()
             .occlude()
             .track_focus(&self.menu_focus)
             .on_key_down(cx.listener(Self::handle_menu_key_down))
@@ -296,7 +365,7 @@ impl MenuController {
             Animation::new(open_dur),
             move |el, d: f32| {
                 let eased = ease_out_cubic(d);
-                let dy = if reduced { 0.0 } else { -4.0 * (1.0 - eased) };
+                let dy = if reduced { 0.0 } else { -5.0 * (1.0 - eased) };
                 el.opacity(0.15 + 0.85 * eased).top(px(dy))
             },
         );
@@ -318,6 +387,51 @@ impl MenuController {
         overlay
     }
 
+    fn morph_back_header_style(theme: &SkraTheme, hovered: bool, pressed: bool) -> SquircleStyle {
+        let p = theme.palette;
+        let bg = if theme.is_high_contrast {
+            if hovered || pressed {
+                p.surface_container_highest
+            } else {
+                hsla(0.0, 0.0, 0.0, 0.0)
+            }
+        } else if theme.is_dark {
+            hsla(
+                0.0,
+                0.0,
+                1.0,
+                if pressed {
+                    0.125
+                } else if hovered {
+                    0.075
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            hsla(
+                0.0,
+                0.0,
+                0.0,
+                if pressed {
+                    0.095
+                } else if hovered {
+                    0.055
+                } else {
+                    0.0
+                },
+            )
+        };
+        let mut style = SquircleStyle::filled(theme.scaled(9.0), bg);
+        if theme.is_high_contrast && (hovered || pressed) {
+            style = style.with_border(p.outline, px(1.0));
+        }
+        if pressed && !theme.is_high_contrast && !theme.reduced_motion {
+            style = style.with_inset(px(0.5));
+        }
+        style
+    }
+
     fn render_morph_back_header(
         &self,
         theme: &SkraTheme,
@@ -325,15 +439,38 @@ impl MenuController {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme.palette;
+        let hovered = self.back_hovered.get();
+        let pressed = self.back_pressed.get();
+        let style = Self::morph_back_header_style(theme, hovered, pressed);
         let sep_color = if theme.is_dark {
             hsla(0.0, 0.0, 1.0, 0.08)
         } else {
             hsla(0.0, 0.0, 0.0, 0.07)
         };
+        let chevron_color = if hovered || pressed {
+            p.on_surface
+        } else {
+            p.on_surface_variant
+        };
+        let chevron_nudge = if theme.reduced_motion {
+            0.0
+        } else if pressed {
+            -3.0
+        } else if hovered {
+            -2.0
+        } else {
+            0.0
+        };
+
+        let hov = Rc::clone(&self.back_hovered);
+        let prs_d = Rc::clone(&self.back_pressed);
+        let prs_u = Rc::clone(&self.back_pressed);
+        let prs_o = Rc::clone(&self.back_pressed);
+
         v_flex()
             .w_full()
             .child(
-                h_flex()
+                squircle_box(style)
                     .id(ElementId::from(SharedString::from(format!(
                         "{}-morph-back",
                         self.id
@@ -341,21 +478,47 @@ impl MenuController {
                     .w_full()
                     .h(theme.scaled(32.0))
                     .px(theme.scaled(8.0))
+                    .flex()
+                    .flex_row()
                     .items_center()
                     .gap(theme.scaled(6.0))
+                    .on_hover(cx.listener(move |this, is_hov, window, cx| {
+                        hov.set(*is_hov);
+                        if *is_hov && this.highlighted.is_some() {
+                            this.highlighted = None;
+                            cx.notify();
+                        } else {
+                            window.refresh();
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, move |_ev, window, _cx| {
+                        prs_d.set(true);
+                        window.refresh();
+                    })
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _ev, _window, cx| {
+                        cx.listener(move |this, _ev, _window, cx| {
+                            prs_u.set(false);
                             cx.stop_propagation();
                             this.pop_morph(cx);
                         }),
                     )
-                    .child(render_icon(
-                        UiIcon::ChevronLeft,
-                        theme.scaled(14.0),
-                        1.85,
-                        p.on_surface_variant,
-                    ))
+                    .on_mouse_up_out(MouseButton::Left, move |_ev, window, _cx| {
+                        if prs_o.replace(false) {
+                            window.refresh();
+                        }
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .left(theme.scaled(chevron_nudge))
+                            .child(render_icon(
+                                UiIcon::ChevronLeft,
+                                theme.scaled(14.0),
+                                1.85,
+                                chevron_color,
+                            )),
+                    )
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -369,9 +532,9 @@ impl MenuController {
             .child(
                 div()
                     .w_full()
-                    .h(px(1.0))
-                    .my(theme.scaled(2.0))
-                    .bg(sep_color),
+                    .px(theme.scaled(6.0))
+                    .py(theme.scaled(4.0))
+                    .child(div().w_full().h(px(1.0)).bg(sep_color)),
             )
     }
 
@@ -405,14 +568,23 @@ impl MenuController {
         } else {
             Duration::from_millis(120)
         };
+        let flyout_scroll = div()
+            .id(ElementId::from(SharedString::from(format!(
+                "{}-flyout-scroll",
+                self.id
+            ))))
+            .w_full()
+            .max_h(theme.scaled(360.0))
+            .overflow_y_scroll()
+            .child(list);
+
         let panel = squircle_box(overlay_panel_style(theme, 14.0))
             .id(ElementId::from(SharedString::from(format!(
                 "{}-flyout",
                 self.id
             ))))
-            .min_w(theme.scaled(196.0))
-            .max_h(theme.scaled(360.0))
-            .overflow_y_scroll()
+            .min_w(theme.scaled(144.0))
+            .max_w(theme.scaled(280.0))
             .occlude()
             .on_prepaint(move |b, _window, _cx| {
                 bounds_sink.set(b);
@@ -428,13 +600,13 @@ impl MenuController {
                     this.latch_if_press_hold();
                 }),
             )
-            .child(list)
+            .child(flyout_scroll)
             .with_animation(
                 SharedString::from(format!("{}-fly-in-{fly_idx}", self.id)),
                 Animation::new(dur),
                 move |el, d: f32| {
                     let eased = ease_out_cubic(d);
-                    let dx = if reduced { 0.0 } else { -4.0 * (1.0 - eased) };
+                    let dx = if reduced { 0.0 } else { -5.0 * (1.0 - eased) };
                     el.opacity(0.15 + 0.85 * eased).left(px(dx))
                 },
             );
@@ -481,6 +653,7 @@ impl MenuController {
                 .h(theme.scaled(24.0))
                 .px(theme.scaled(10.0))
                 .pt(theme.scaled(5.0))
+                .whitespace_nowrap()
                 .text_size(theme.scaled(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.on_surface_variant)
@@ -538,7 +711,7 @@ impl MenuController {
             div()
                 .flex_1()
                 .min_w_0()
-                .whitespace_nowrap()
+                .truncate()
                 .text_size(theme.scaled(14.5))
                 .font_weight(if is_selected {
                     FontWeight::MEDIUM
@@ -549,16 +722,12 @@ impl MenuController {
                 .child(label.clone()),
         );
         if let Some(sc) = shortcut {
-            row = row.child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .pl(theme.scaled(18.0))
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(theme.scaled(12.5))
-                    .text_color(scale_alpha(theme.palette.on_surface_variant, 0.78))
-                    .child(sc.clone()),
-            );
+            row = row.child(div().pl(theme.scaled(18.0)).child(kbd(
+                theme,
+                sc,
+                KbdVariant::Menu,
+                *disabled,
+            )));
         }
         if !*disabled {
             let action_id = id.clone();
@@ -611,7 +780,7 @@ impl MenuController {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .whitespace_nowrap()
+                    .truncate()
                     .pr(theme.scaled(12.0))
                     .text_size(theme.scaled(14.5))
                     .text_color(fg)
