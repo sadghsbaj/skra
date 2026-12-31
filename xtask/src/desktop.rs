@@ -3,6 +3,7 @@
 //! Enforces the same quality, license, file-size, and lint-suppression standards on
 //! `apps/desktop` that `cargo tier1` / `tier2` enforce on the root Rust core workspace.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -48,6 +49,9 @@ pub(crate) fn run_desktop_check(root: &Path) -> Result<(), String> {
 
     println!("==> [Desktop] Checking squircle shadow/overflow hygiene");
     check_desktop_squircle_overflow_hygiene(root, &desktop_dir)?;
+
+    println!("==> [Desktop] Checking UI component docs against apps/desktop/src/ui/ (anti-drift)");
+    check_desktop_component_docs(root, &desktop_dir)?;
 
     println!("==> [Desktop] Checking offline SPDX licenses against root deny.toml");
     guardrails::check_offline_licenses_for_dir(root, &desktop_dir, "desktop")?;
@@ -331,6 +335,286 @@ fn scan_squircle_overflow_chains(src: &str) -> Vec<(usize, String)> {
     out
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ComponentMeta {
+    module: String,
+    source: String,
+    symbols: Vec<String>,
+}
+
+fn check_desktop_component_docs(root: &Path, desktop_dir: &Path) -> Result<(), String> {
+    let agents_path = desktop_dir.join("AGENTS.md");
+    let agents_md = fs::read_to_string(&agents_path)
+        .map_err(|e| format!("missing {}: {e}", agents_path.display()))?;
+    if !agents_md.contains("11-ui-components.md") {
+        return Err(
+            "apps/desktop/AGENTS.md must reference specs/architecture/11-ui-components.md"
+                .to_owned(),
+        );
+    }
+
+    let doc_path = root
+        .join("specs")
+        .join("architecture")
+        .join("11-ui-components.md");
+    let doc = fs::read_to_string(&doc_path)
+        .map_err(|e| format!("missing {}: {e}", doc_path.display()))?;
+
+    let (metas, pending) = parse_component_doc_markers(&doc)?;
+    let discovered = discover_ui_modules(&desktop_dir.join("src").join("ui"))?;
+    validate_component_doc_sync(root, &metas, &pending, &discovered)?;
+
+    println!(
+        "    verified {} documented + {} pending desktop UI component modules against src/ui/",
+        metas.len(),
+        pending.len()
+    );
+    Ok(())
+}
+
+fn discover_ui_modules(ui_dir: &Path) -> Result<BTreeSet<String>, String> {
+    let mut modules = BTreeSet::new();
+    let entries =
+        fs::read_dir(ui_dir).map_err(|e| format!("failed to read {}: {e}", ui_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && stem != "mod"
+        {
+            modules.insert(stem.to_owned());
+        } else if path.is_dir()
+            && path.join("mod.rs").is_file()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        {
+            modules.insert(name.to_owned());
+        }
+    }
+    Ok(modules)
+}
+
+fn parse_component_doc_markers(
+    doc: &str,
+) -> Result<(Vec<ComponentMeta>, BTreeSet<String>), String> {
+    let mut metas = Vec::new();
+    let mut pending = BTreeSet::new();
+
+    for (idx, line) in doc.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("<!-- ui-modules-pending:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            for item in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                pending.insert(item.to_owned());
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("<!-- component-meta:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            let mut module = None;
+            let mut source = None;
+            let mut symbols = Vec::new();
+            for token in rest.split_whitespace() {
+                if let Some(v) = token.strip_prefix("module=") {
+                    module = Some(v.to_owned());
+                } else if let Some(v) = token.strip_prefix("source=") {
+                    source = Some(v.to_owned());
+                } else if let Some(v) = token.strip_prefix("symbols=") {
+                    symbols = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                } else {
+                    return Err(format!(
+                        "11-ui-components.md:{}: unknown component-meta field `{token}`",
+                        idx + 1
+                    ));
+                }
+            }
+            let Some(module) = module else {
+                return Err(format!(
+                    "11-ui-components.md:{}: component-meta missing `module=`",
+                    idx + 1
+                ));
+            };
+            let Some(source) = source else {
+                return Err(format!(
+                    "11-ui-components.md:{}: component-meta for `{module}` missing `source=`",
+                    idx + 1
+                ));
+            };
+            if symbols.is_empty() {
+                return Err(format!(
+                    "11-ui-components.md:{}: component-meta for `{module}` must list at least one public symbol",
+                    idx + 1
+                ));
+            }
+            metas.push(ComponentMeta {
+                module,
+                source,
+                symbols,
+            });
+        }
+    }
+
+    Ok((metas, pending))
+}
+
+fn validate_component_doc_sync(
+    root: &Path,
+    metas: &[ComponentMeta],
+    pending: &BTreeSet<String>,
+    discovered: &BTreeSet<String>,
+) -> Result<(), String> {
+    let mut violations = Vec::new();
+    let mut documented = BTreeSet::new();
+
+    for meta in metas {
+        if !documented.insert(meta.module.clone()) {
+            violations.push(format!(
+                "  duplicate component-meta entry for module `{}`",
+                meta.module
+            ));
+            continue;
+        }
+        if pending.contains(&meta.module) {
+            violations.push(format!(
+                "  module `{}` is listed in both component-meta and ui-modules-pending",
+                meta.module
+            ));
+        }
+        let source_path = root.join(&meta.source);
+        if !source_path.is_file() {
+            violations.push(format!(
+                "  module `{}` references missing source `{}`",
+                meta.module, meta.source
+            ));
+            continue;
+        }
+        let bundle = read_module_source_bundle(&source_path)?;
+        for sym in &meta.symbols {
+            if !has_public_symbol(&bundle, sym) {
+                violations.push(format!(
+                    "  module `{}` (`{}`) is missing documented public symbol `{sym}`",
+                    meta.module, meta.source
+                ));
+            }
+        }
+    }
+
+    for module in discovered {
+        if !documented.contains(module) && !pending.contains(module) {
+            violations.push(format!(
+                "  undocumented UI module `apps/desktop/src/ui/{module}` (add component-meta or ui-modules-pending in specs/architecture/11-ui-components.md)"
+            ));
+        }
+    }
+    for module in documented.union(pending) {
+        if !discovered.contains(module) {
+            violations.push(format!(
+                "  stale UI module `{module}` in 11-ui-components.md no longer exists under apps/desktop/src/ui/"
+            ));
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "desktop UI component docs drifted from apps/desktop/src/ui/:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+fn read_module_source_bundle(source_path: &Path) -> Result<String, String> {
+    if source_path.file_name().and_then(|s| s.to_str()) == Some("mod.rs")
+        && let Some(dir) = source_path.parent()
+    {
+        let mut files = Vec::new();
+        collect_rs_files(dir, &mut files)?;
+        files.sort();
+        let mut combined = String::new();
+        for f in files {
+            let text = fs::read_to_string(&f)
+                .map_err(|e| format!("failed reading {}: {e}", f.display()))?;
+            combined.push_str(&text);
+            combined.push('\n');
+        }
+        return Ok(combined);
+    }
+    fs::read_to_string(source_path)
+        .map_err(|e| format!("failed reading {}: {e}", source_path.display()))
+}
+
+fn has_public_symbol(src: &str, sym: &str) -> bool {
+    let decl_prefixes = [
+        format!("pub fn {sym}"),
+        format!("pub const fn {sym}"),
+        format!("pub struct {sym}"),
+        format!("pub enum {sym}"),
+        format!("pub type {sym}"),
+        format!("pub const {sym}"),
+        format!("pub {sym}:"),
+    ];
+    for line in src.lines() {
+        let code = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        }
+        .trim();
+        if decl_prefixes
+            .iter()
+            .any(|p| starts_with_ident_decl(code, p))
+        {
+            return true;
+        }
+        if code.starts_with("pub use ") && contains_whole_ident(code, sym) {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_ident_decl(code: &str, prefix: &str) -> bool {
+    let Some(rest) = code.strip_prefix(prefix) else {
+        return false;
+    };
+    if prefix.ends_with(':') {
+        return true;
+    }
+    rest.chars()
+        .next()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn contains_whole_ident(haystack: &str, ident: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(ident) {
+        let abs = start + offset;
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        let after = abs + ident.len();
+        let after_ok = haystack[after..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
 fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
     let status = Command::new(cargo_bin())
         .current_dir(dir)
@@ -351,7 +635,12 @@ fn run_cargo_in_dir(dir: &Path, args: &[&str]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{scan_forbidden_cursor_pointer, scan_squircle_overflow_chains};
+    use std::collections::BTreeSet;
+
+    use super::{
+        has_public_symbol, parse_component_doc_markers, scan_forbidden_cursor_pointer,
+        scan_squircle_overflow_chains,
+    };
 
     #[test]
     fn cursor_guardrail_flags_controls_and_ignores_comments_and_external_links() {
@@ -379,5 +668,37 @@ let good = self.level1_card(20.0)
         let hits = scan_squircle_overflow_chains(src);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, 4);
+    }
+
+    #[test]
+    fn component_doc_parser_and_symbol_matcher_detect_drift() {
+        let doc = r"
+<!-- ui-modules-pending: checkbox, slider -->
+<!-- component-meta: module=button source=apps/desktop/src/ui/button/mod.rs symbols=skra_button,ButtonProps,full_width -->
+";
+        let parsed = parse_component_doc_markers(doc);
+        assert!(parsed.is_ok(), "valid markers failed: {parsed:?}");
+        let Ok((metas, pending)) = parsed else {
+            return;
+        };
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].module, "button");
+        assert_eq!(
+            pending,
+            BTreeSet::from(["checkbox".to_owned(), "slider".to_owned()])
+        );
+
+        let src = r"
+pub struct ButtonProps {
+    pub full_width: bool,
+}
+pub fn skra_button() {}
+fn private_helper() {}
+";
+        assert!(has_public_symbol(src, "ButtonProps"));
+        assert!(has_public_symbol(src, "full_width"));
+        assert!(has_public_symbol(src, "skra_button"));
+        assert!(!has_public_symbol(src, "private_helper"));
+        assert!(!has_public_symbol(src, "ButtonProp"));
     }
 }

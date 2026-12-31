@@ -35,7 +35,8 @@ specs/
 │   ├── 07-client-design-system-and-preferences.md
 │   ├── 08-automation-cli-ipc-and-mcp.md
 │   ├── 09-shell-and-macro-layout.md
-│   └── 10-record-editing.md
+│   ├── 10-record-editing.md
+│   └── 11-ui-components.md
 ├── roadmap/               # Phasen & Milestones
 │   └── roadmap.md
 ├── reviews/               # Strukturierte Codebase-Reviews, Red-Team-Audits & Verifikations-Logs
@@ -73,5 +74,6 @@ specs/
 - **Programmatische Schnittstellen & Automation-Security:** [specs/architecture/08-automation-cli-ipc-and-mcp.md](architecture/08-automation-cli-ipc-and-mcp.md) (`skra-action` Unified Action Bus, Compile-Time/CI-Parität, Engine-v6-Idempotency & Audit-Log, Desktop-IPC-Multiplexer, MCP `stdio`, opt-in Local HTTP & Android Automation).
 - **App Shell & Makro-Layout:** [specs/architecture/09-shell-and-macro-layout.md](architecture/09-shell-and-macro-layout.md) (Flächen-/Squircle-Optik, Titlebar-Modi inkl. Tiling-WM-Erkennung, anpassbare Sidebar, 5-Stufen-Responsive, 3-stufiges Lösch-Muster, Animationen).
 - **Record Editing & Eingabe-Grammatik:** [specs/architecture/10-record-editing.md](architecture/10-record-editing.md) (Hybrid-Klick im Grid, Live-Inspector, Row Pinning, Inline-Rechenausdrücke mit Shift-freier Vorschau, Validate-on-Commit + Pulse-Effekt, OCC-Rebase, Untertabellen & Bulk-Editing).
+- **Desktop UI-Komponenten-Referenz:** [specs/architecture/11-ui-components.md](architecture/11-ui-components.md) (abgenommene Primitives, API-Einstieg & strikte UX-Regeln; automatisch gegen Drift geprüft via `xtask desktop-check`).
 - **Markt- & Nutzerstudie:** [specs/research/00-synthesis.md](research/00-synthesis.md) (5 Einzelstudien).
 - **Roadmap:** [specs/roadmap/roadmap.md](roadmap/roadmap.md) (M0, **M1 Storage Core**, **M2 Query Engine & Import/Export**, **M3 QuickJS-ng Sandbox, Formel-DAG, `.d.ts` & Sync-Core**, sowie **M4 Shared Contracts, `skra-render` Render-IR/Charts, `skra-ffi` UniFFI & Android-NDK-Gate** umgesetzt → nächster Milestone: **M5 Desktop-App**).
